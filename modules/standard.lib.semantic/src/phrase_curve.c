@@ -431,6 +431,9 @@ static const BasicWord *ro_lookup_any(const char *word)
 /* Irregular Romanian forms (key: diacritics-free, lowercase) -> base word
  * (written as in the dictionary). */
 static const char *const RO_IRREGULAR[][2] = {
+    /* colloquial "net" = internet ("n-am net", "a picat netul"); the
+     * English headword "net" (mesh) sits next to television on the chart */
+    {"net", "internet"}, {"netul", "internet"}, {"netului", "internet"},
     /* a fi */
     {"esti", "fi"}, {"e", "fi"}, {"suntem", "fi"}, {"sunteti", "fi"},
     {"eram", "fi"}, {"erai", "fi"}, {"erati", "fi"}, {"fiind", "fi"},
@@ -746,10 +749,34 @@ static int next_token(const char **pp, const char *end, int hyphens,
 /*  Language detection / selection                                        */
 /* ====================================================================== */
 
+static void fold_key(const char *t, char *key, size_t cap);
+
+/* Words that exist only in Romanian (not in English), so they settle the
+ * language of a short phrase where ambiguous words ("am", "net", "are") tie. */
+static const char *const RO_MARKER_WORDS[] = {
+    "nu", "nici", "foarte", "pentru", "acasa", "daca", "dupa", "multumesc"
+};
+
+static int is_ro_marker(const char *tok, size_t tl)
+{
+    char buf[24], key[24];
+    size_t i;
+
+    if (tl == 0 || tl >= sizeof buf)
+        return 0;
+    memcpy(buf, tok, tl);
+    buf[tl] = '\0';
+    fold_key(buf, key, sizeof key);
+    for (i = 0; i < sizeof RO_MARKER_WORDS / sizeof *RO_MARKER_WORDS; i++)
+        if (strcmp(key, RO_MARKER_WORDS[i]) == 0)
+            return 1;
+    return 0;
+}
+
 const char *phrase_detect_language(const char *phrase)
 {
     int en = 0, ro = 0;
-    const char *p, *end, *tok;
+    const char *p, *end, *tok, *q;
     size_t tl;
 
     if (!phrase)
@@ -777,6 +804,8 @@ const char *phrase_detect_language(const char *phrase)
                 weak = 1;                      /* â î (also in French) */
         }
         ro += strong ? 3 : weak ? 1 : 0;
+        if (is_ro_marker(tok, tl))
+            ro += 2;
 
         if (ascii && tl < 32) {
             if (lookup_exact(tok, tl))
@@ -786,6 +815,22 @@ const char *phrase_detect_language(const char *phrase)
         }
         if (find_word_ro(tok, tl, &q))
             ro += q == 2 ? 2 : 1;
+    }
+    /* Romanian elisions: a lone n / m / s / l glued with a hyphen to a word
+     * that starts with a vowel ("n-am", "m-am", "s-a", "l-am") */
+    for (q = phrase; q + 2 < end; q++) {
+        unsigned char before = q == phrase ? ' ' : (unsigned char)q[-1];
+        unsigned char after = (unsigned char)q[2];
+
+        if (q[1] == '-' && (q[0] == 'n' || q[0] == 'm' || q[0] == 's' ||
+                            q[0] == 'l' || q[0] == 'N' || q[0] == 'M' ||
+                            q[0] == 'S' || q[0] == 'L') &&
+            !(before >= 0x80 || is_letter((char)before) ||
+              (before >= '0' && before <= '9')) &&
+            (after >= 0x80 || after == 'a' || after == 'e' || after == 'i' ||
+             after == 'o' || after == 'u' || after == 'A' || after == 'E' ||
+             after == 'I' || after == 'O' || after == 'U'))
+            ro += 3;      /* vowel next: n-am, m-a, s-au (not "s-curve") */
     }
     return ro > en ? "ro" : "en";
 }
