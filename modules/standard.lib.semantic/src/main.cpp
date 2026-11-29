@@ -46,7 +46,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 7)
         if (PARAMETERS_COUNT > 3) {
             SET_NUMBER(3, 0)
         }
-        RETURN_NUMBER(-1);
+        RETURN_STRING("");
         return 0;
     }
 
@@ -118,7 +118,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_curve_similarity_bestmatch, 2, 6)
             SET_NUMBER(3, 0)
         }
 
-        RETURN_NUMBER(-1);
+        RETURN_STRING("");
         return 0;
     }
 
