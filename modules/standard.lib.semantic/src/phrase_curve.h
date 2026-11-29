@@ -1,0 +1,323 @@
+#ifndef PHRASE_CURVE_H
+#define PHRASE_CURVE_H
+
+#include <stddef.h>
+
+typedef struct {
+    double x;
+    double y;
+} Point;
+
+/* Kind of a control point (Curve.kind): nouns win over verbs, verbs over the
+ * rest, as in the weights below. Unknown words are CURVE_KIND_OTHER. */
+#define CURVE_KIND_OTHER 0
+#define CURVE_KIND_NOUN  1
+#define CURVE_KIND_VERB  2
+
+typedef struct {
+    Point  *pts;     /* sampled polyline along the curve                  */
+    double *w;       /* importance weight of every point in pts (same n); */
+                     /* NULL is allowed and means weight 1.0 everywhere   */
+    unsigned char *dom; /* domain id of every point in pts (same n): 0 =  */
+                     /* none (not a noun/verb, or "general" domain), 255  */
+                     /* = word not in the dictionary (virtual point);     */
+                     /* NULL is allowed and means 0 everywhere            */
+    unsigned char *kind; /* CURVE_KIND_* of every control point (n_ctrl    */
+                     /* entries, not n); NULL = unknown                   */
+    char  **word;    /* text of the word(s) of every control point as     */
+                     /* written in the phrase (n_ctrl malloc'd strings);  */
+                     /* NULL = not available                              */
+    size_t  n;       /* number of sampled points in pts                   */
+    size_t  n_ctrl;  /* number of words (control points) it passes through */
+} Curve;
+
+/* ------------------------------------------------------------------ */
+/* Part-of-speech weighting                                           */
+/* ------------------------------------------------------------------ */
+/*
+ * When two curves / polylines are compared, the distance at each point is
+ * weighted by the importance of the word it comes from, so a mismatch on a
+ * noun costs a little more than a mismatch on a verb, which costs a little
+ * more than one on any other word. The weight comes from the part_of_speach
+ * mask of the dictionary entry; a word that can be several things gets the
+ * highest weight among its parts of speech (noun > verb > rest).
+ * A noun used in its exact dictionary form ("house", not "houses", and for
+ * Romanian a dictionary-form match, not one found by suffix stripping)
+ * weighs even more (CURVE_WEIGHT_EXACT_NOUN).
+ * Between two words the weight is interpolated linearly along the curve.
+ * Set all of them to 1.0 to switch the weighting off.
+ */
+#define CURVE_WEIGHT_EXACT_NOUN 1.70  /* exact noun: "even more"          */
+#define CURVE_WEIGHT_NOUN  1.30   /* "a little bit more" */
+#define CURVE_WEIGHT_VERB  1.15   /* "half a bit more"   */
+#define CURVE_WEIGHT_OTHER 1.00
+
+/*
+ * Domain bonus: every dictionary word has a usage domain (the `domain` field
+ * of english_words[]: technology, food, law, ...). When two points that are
+ * compared are both nouns or verbs and belong to the same domain (anything
+ * but "general"), the weight of that pair is multiplied by this factor, so
+ * agreement (or disagreement) between words from the same field of use
+ * counts more. Set to 1.0 to switch it off.
+ */
+#define CURVE_DOMAIN_BONUS 1.30
+
+/*
+ * Words that are not in the dictionary are not dropped: each one becomes a
+ * virtual point at (CURVE_UNKNOWN_X, CURVE_UNKNOWN_Y), in the middle of the
+ * plane (the chart spans roughly 4..842 on both axes; no dictionary word
+ * lies closer than ~13 units to this spot), with the standard weight
+ * CURVE_WEIGHT_OTHER and no domain. A phrase in which no word at all is
+ * known still produces an empty curve.
+ */
+#define CURVE_UNKNOWN_X 401.0
+#define CURVE_UNKNOWN_Y 423.0
+
+/*
+ * Small penalty for unknown words: when a point that comes from an unknown
+ * word is compared with any other point (known or unknown), this many chart
+ * units are added to their distance, because nothing is known about the
+ * word. With CURVE_SIMILARITY_SCALE 150 a pair of fully unknown phrases tops
+ * out at about exp(-15/150) = 0.90. Set to 0.0 to switch it off.
+ */
+#define CURVE_UNKNOWN_PENALTY 15.0
+
+/* Samples generated per spline segment (between two consecutive words). */
+#define CURVE_SAMPLES_PER_SEGMENT 16
+
+/* Number of points both curves are resampled to when compared (only used for
+ * hand-built curves that carry no word layout). */
+#define CURVE_COMPARE_POINTS 128
+
+/* Distance (in chart units) at which similarity drops to 1/e (~0.37), for the
+ * point-based fallback comparison of hand-built curves. */
+#define CURVE_SIMILARITY_SCALE 150.0
+
+/* ------------------------------------------------------------------ */
+/* Language selection                                                 */
+/* ------------------------------------------------------------------ */
+/*
+ * Every function that reads a phrase takes a `lang` argument:
+ *
+ *   NULL            detect the language of the phrase (see
+ *                   phrase_detect_language()); falls back to "en"
+ *   "auto"          same as NULL
+ *   "" or "en"      English
+ *   "ro"            Romanian (UTF-8 input; diacritics optional, comma-below
+ *                   and cedilla s/t forms accepted, case-insensitive)
+ *   "ro-RO", "RO"   accepted too (only the first two letters count)
+ *   anything else   English
+ *
+ * Both languages are looked up in the same table (english_words[]): the
+ * English headword is `word`, the Romanian one is `word_ro`, and both map
+ * to the same coordinates, so phrases in different languages that mean the
+ * same thing produce (nearly) the same curve.
+ */
+
+/*
+ * Guesses the language of `phrase`: returns "ro" or "en" (a static string,
+ * never NULL). Returns "en" when the phrase has no recognizable words or
+ * when English and Romanian score the same.
+ */
+const char *phrase_detect_language(const char *phrase);
+
+/* ------------------------------------------------------------------ */
+/* Numbers                                                            */
+/* ------------------------------------------------------------------ */
+/*
+ * Runs of digits are words too. The dictionary has an entry for every whole
+ * number 0..100 written in digits ("42"), and the written-out numerals
+ * (zero..twenty, thirty..ninety, hundred, thousand, million; unu, doi, ...,
+ * douăzeci, sută, ...) sit next to the digits they stand for. All of them are
+ * grouped in one area of the chart, next to "number" / "număr" and "figure" /
+ * "cifră", ordered by value in a 6-column zigzag: close values are close on
+ * the chart (42 ~ 43), distant values are far apart (1 ~ 100), and "5",
+ * "five" and "cinci" are neighbours. "twenty-one", "twenty one" and
+ * "douăzeci și unu" are read as the single number 21; leading zeros ("007")
+ * and ordinal suffixes ("21st") are accepted. Numbers above 100, and
+ * letter-and-digit tokens such as "mp3", are not in the dictionary: they are
+ * unknown words that match only an identical token.
+ */
+
+/* ------------------------------------------------------------------ */
+/* Spline curve                                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Splits `phrase` into words (anything that is neither a letter nor a digit
+ * is a separator, so punctuation is ignored), looks every word up (case-insensitively, with
+ * stemming for plurals, verb forms, ...) and builds a smooth Catmull-Rom
+ * curve that passes through the coordinates of the words, in phrase order.
+ *
+ * Words that are not in the table become the virtual point
+ * (CURVE_UNKNOWN_X, CURVE_UNKNOWN_Y) with the standard weight. If none of the
+ * words is in the table the curve is empty. Consecutive words that map to
+ * the same point (so also consecutive unknown words) are merged.
+ *
+ * Returns the number of control points (words used, unknown ones included;
+ * may be 0, in which case the curve is empty), or -1 on invalid arguments /
+ * out of memory.
+ * The curve must be released with curve_free().
+ */
+int phrase_to_curve(const char *phrase, Curve *out, const char *lang);
+
+void curve_free(Curve *c);
+
+/*
+ * Similarity between two curves, in [0, 1] (1 = same words or words that sit
+ * at the same place of the chart, 0 = nothing in common).
+ *
+ * Scored on the words (control points) of the two phrases, not on the
+ * sampled spline: every word is softly matched to its closest word in the
+ * other phrase (kernel exp(-distance/50) on the chart, boosted for words of
+ * the same domain), and the matches are also aligned in order (soft longest
+ * common subsequence), so paraphrases, filler words and a different number of
+ * words are handled, while word order still counts. Function words weigh
+ * little, nouns and verbs more (CURVE_WEIGHT_*). An identical unknown word
+ * (a name) on both sides is a perfect match; different unknown words are not.
+ * Inflected forms count as the same word: two forms of one dictionary entry
+ * (scoate / scoată / scos) score 1.0 minus a small penalty that grows with
+ * how different the written forms are, and two words that are NOT in the
+ * dictionary but share a long stem (at least 4 letters and 70% of the
+ * shorter word, diacritics ignored) count as variants of one word instead of
+ * as unrelated unknowns; identical unknown words (names) match exactly.
+ *
+ * Two different words that merely sit near each other on the chart count
+ * for less than their distance suggests (the kernel is squared), so a related
+ * noun cannot outweigh an exact match of another word. A word's second sense
+ * can be declared in english_word_links[] (english_words.h): linked headwords
+ * (root / radish) are related to the given degree however far apart they sit.
+ *
+ * Contradictions are penalised: the chart puts opposites (happy/sad,
+ * good/bad, hot/cold, big/small, male/female words) on opposite sides of its
+ * middle, so when a word without a counterpart sits in the same slot of the
+ * alignment as an unmatched word of the other phrase from the opposite pole
+ * ("the king is happy" / "the king is sad"), the score is divided by
+ * 1 + 2 * (share of the phrases' importance that is contradicted). Function
+ * words never count. Negation ("not fast" vs "slow") is not understood.
+ * Typical values: identical 1.0, paraphrase 0.5..0.9, unrelated < 0.15,
+ * same sentence with one opposite word 0.3..0.6.
+ * Curves not built by phrase_to_curve()/phrase_to_polyline() (no word
+ * layout) fall back to the point-based comparison (CURVE_COMPARE_POINTS,
+ * CURVE_SIMILARITY_SCALE). Returns 0 if either curve is empty.
+ */
+double curve_similarity(const Curve *a, const Curve *b);
+
+/* ------------------------------------------------------------------ */
+/* Straight-line (polyline) variant, with partial matching            */
+/* ------------------------------------------------------------------ */
+
+#define POLY_KEEP_ALL       0
+#define POLY_SKIP_STOPWORDS 1  /* ignore "the", "a", "and", "of", "to", ...
+                                  (works in every language: the check is
+                                  done on the English headword)           */
+
+/* Points per segment used internally when aligning two polylines. */
+#define POLY_ALIGN_POINTS_PER_SEGMENT 4
+
+/*
+ * Like phrase_to_curve(), but consecutive words are joined by straight
+ * lines instead of a spline. Curve.pts holds exactly the word coordinates
+ * (n == n_ctrl). With POLY_SKIP_STOPWORDS, common function words are
+ * dropped (if that would leave no words at all, they are kept). Unknown
+ * words become the virtual point CURVE_UNKNOWN_X/Y (see above).
+ * Returns the number of words used, 0 if none were found, -1 on error.
+ */
+int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
+                       int flags);
+
+/*
+ * Similarity in [0, 1] between a short and a long polyline: the phrase with
+ * fewer words is the pattern and is matched against the long one with the
+ * same soft word matching and ordered alignment as curve_similarity(), so
+ * word order is respected (with a reduced weight, since word order is free in
+ * many languages: "a ieșit rădăcina" / "rădăcina a ieșit") but the rest of the long phrase is (almost)
+ * ignored: only a small penalty applies for long-phrase words that the
+ * pattern does not cover (the credit for a matched word is bounded by the
+ * pattern's own weight). This is the function to use to find which of several
+ * passages a short query is about. Pattern words contradicted by an opposite word
+ * of the long phrase in the same slot (see curve_similarity()) lower the
+ * score. With the same number of words the score is symmetric. Returns 0 if
+ * either polyline is empty.
+ */
+double polyline_similarity(const Curve *a, const Curve *b);
+
+/* ------------------------------------------------------------------ */
+/* Best match in a list                                               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Compare `a` with each of the `count` curves in the array `list` and
+ * return the index of the one with the highest similarity, provided that
+ * similarity is strictly greater than `threshold` (e.g. 0.5). Returns -1 if
+ * no curve is over the threshold (or on invalid arguments / count == 0).
+ * On ties the lowest index wins. Empty curves never match.
+ * If best_score is not NULL, it receives the winning similarity (0.0 when
+ * the result is -1).
+ *
+ * curve_similarity_bestmatch()    scores with curve_similarity()
+ *                                 (whole curve against whole curve; build
+ *                                 the curves with phrase_to_curve())
+ * polyline_similarity_bestmatch() scores with polyline_similarity()
+ *                                 (best-matching stretch; build the curves
+ *                                 with phrase_to_polyline())
+ */
+int curve_similarity_bestmatch(const Curve *a, const Curve *list, size_t count,
+                               double threshold, double *best_score);
+int polyline_similarity_bestmatch(const Curve *a, const Curve *list, size_t count,
+                                  double threshold, double *best_score);
+
+/* ------------------------------------------------------------------ */
+/* Dictionary lookups                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Does `word` exist in the dictionary? Returns 1 if it does, 0 if not.
+ * Lookup is the same as the one used to build curves: case-insensitive,
+ * with stemming (plurals, verb forms, ...), and for Romanian also without
+ * diacritics. `language` is as described under "Language selection":
+ * NULL or "auto" detects the language of the word and falls back to "en".
+ *
+ * Letters are taken as the word; anything else around them (spaces,
+ * punctuation) is ignored. If the string actually holds several words,
+ * the result is 1 only if every one of them exists. Returns 0 for NULL or
+ * a string without letters.
+ */
+int phrase_word_exists(const char *word, const char *language);
+
+/*
+ * Fraction of the words of `phrase` that exist in the dictionary, in
+ * [0, 1]: 0 = none of them, 1 = all of them, 0.5 = half, 0.333 = a third...
+ * The phrase is split into words exactly as phrase_to_curve() does, and
+ * every occurrence counts (a repeated word counts each time). Returns 0.0
+ * for NULL or a phrase without words.
+ */
+double phrase_words_exists(const char *phrase, const char *language);
+
+/* ------------------------------------------------------------------ */
+/* SVG output                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Draws the plane and `curve_list_size` curves (from phrase_to_curve()) or
+ * polylines (from phrase_to_polyline()) and returns the result as a
+ * NUL-terminated SVG document in a malloc'd string; release it with free().
+ *
+ * The plane is a 850 x 850 canvas in chart units (x to the right, y
+ * downwards, as in the dictionary) with a grid every 100 units, and every
+ * dictionary word as a faint dot. Each curve is drawn as a solid thick line
+ * in its own colour. Every word (control point) of a curve is marked on the
+ * line: nouns with a full square, verbs with a full circle, all other words
+ * (and unknown words) with a small dot, and its text is written next to the
+ * marker, small, in the colour of the line. A curve built by hand without
+ * Curve.word / Curve.kind gets only a dot at its first point. A legend lists
+ * the curves as #1, #2, ... in list order, and the three marker shapes. Empty curves are skipped
+ * (they only keep their number). Numbers are written with '.' whatever the
+ * locale.
+ *
+ * Returns NULL on out of memory, or if curve_list is NULL while
+ * curve_list_size > 0. With curve_list_size == 0 only the plane is drawn.
+ */
+char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
+
+#endif

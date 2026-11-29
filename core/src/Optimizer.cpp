@@ -3356,7 +3356,7 @@ int Optimizer_Unserialize(struct Optimizer *self, PIFAlizator *PIFOwner, concept
         return -1;
     }
 
-    if (self->codeCount) {
+    if (self->codeCount > 0) {
         if (is_pooled) {
             self->CODE = (RuntimeOptimizedElement *)SHAlloc(sizeof(RuntimeOptimizedElement) * self->codeCount);
         } else {
