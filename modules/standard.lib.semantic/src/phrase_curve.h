@@ -29,7 +29,17 @@ typedef struct {
                      /* NULL = not available                              */
     size_t  n;       /* number of sampled points in pts                   */
     size_t  n_ctrl;  /* number of words (control points) it passes through */
+    unsigned char *pos; /* every part of speech each control point can be     */
+                     /* (n_ctrl entries): CURVE_POS_* bits ORed together, so  */
+                     /* a word that is both noun and verb has both bits      */
+                     /* (kind only keeps the strongest). 0 = unknown word.   */
+                     /* NULL = unknown (hand-built curve)                    */
 } Curve;
+
+/* Bits of Curve.pos (same values as BASIC_WORD_NOUN / BASIC_WORD_VERB of
+ * english_words.h). */
+#define CURVE_POS_NOUN 0x01
+#define CURVE_POS_VERB 0x02
 
 /* ------------------------------------------------------------------ */
 /* Part-of-speech weighting                                           */
@@ -243,6 +253,91 @@ int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
 double polyline_similarity(const Curve *a, const Curve *b);
 
 /* ------------------------------------------------------------------ */
+/* Best-segment variant of polyline_similarity()                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A short relevant fragment ("nu am internet") hidden in a long, chatty text
+ * ("nu am internet! atat am vrut sa spun, multumesc!") is diluted by the words
+ * around it. polyline_similarity_ex() therefore works in two steps:
+ *
+ *   1. the two whole texts are compared (this is polyline_similarity());
+ *   2. only if that score is below `segmentation_threshold`, stretches of
+ *      consecutive words (segments) are compared instead, and the best
+ *      score wins.
+ *
+ * Segments are taken from the text with more words (from both when the word
+ * counts are equal; the other text is always used whole). Segment length:
+ *   - from POLYSEG_MIN_WORDS (2: a segment is more than one word) up to
+ *     min(words of a, words of b), but at most POLYSEG_MAX_WORDS;
+ *   - exception: when one of the texts has a single word, segments have
+ *     exactly one word;
+ *   - the stretch equal to the whole text is not a segment.
+ * A segment must start and end with a content word (not "cu", "de", "si",
+ * "the", ...); function words inside a segment are fine. Exceptions that may
+ * stand at either end because they carry the meaning: "nu" and "da"
+ * (POLYSEG_KEEP_WORDS in phrase_curve.c), so "nu am internet" is a valid
+ * segment.
+ * With POLYSEG_NEED_NOUN_VERB a segment of two or more words must also
+ * contain at least one noun and one verb, which are two different words
+ * ("go" = noun or verb counts as one or the other, not both at once). The
+ * verb may be an auxiliary ("am", "sunt", "este", "is", "will": "nu am
+ * internet" = verb "am" + noun "internet"); the noun must be a content word,
+ * so "nu am" alone is not a segment. The parts of speech come from
+ * Curve.pos, so a word that can be several things counts for each of them. A single-word segment (the exception above) needs only
+ * to be a content word. Curves without Curve.pos are not checked.
+ *
+ * The result is never lower than the whole-text score.
+ */
+#define POLYSEG_MIN_WORDS     2
+#define POLYSEG_MAX_WORDS     8
+#define POLYSEG_NEED_NOUN_VERB 1   /* 0 = no part-of-speech condition */
+
+/* A segment is used only when its raw score beats the whole-text score by at
+ * least this much; otherwise the whole texts stay (segment_ratio = 1.0). */
+#define POLYSEG_MIN_GAIN      0.02
+
+/* Final score of a segment = (1 - POLYSEG_WHOLE_BLEND) * segment score +
+ * POLYSEG_WHOLE_BLEND * whole-text score. Breaks ties between candidates that
+ * share a generic word (every label starting with "probleme cu ...").
+ * 0.0 = pure segment score. */
+#define POLYSEG_WHOLE_BLEND   0.15
+
+/* Where the segment lies (filled by polyline_similarity_ex when not NULL):
+ * words [start, start + len) of `a` (in_a = 1) or of `b` (in_a = 0), counted
+ * in control points as returned by phrase_to_polyline(). When no segment was
+ * used (segment_ratio == 1.0) it is the whole of `a`: start 0, len = words
+ * of `a`, in_a = 1. */
+typedef struct {
+    size_t start;
+    size_t len;
+    int    in_a;
+    double whole;   /* score of the whole texts (what polyline_similarity()
+                       returns) */
+} PolySegment;
+
+/*
+ * Similarity in [0, 1] between two polylines, with segment search.
+ *
+ *   segmentation_threshold  segments are searched only when the whole-text
+ *                           score is below this value. <= 0 switches the
+ *                           search off (the result is exactly
+ *                           polyline_similarity()); > 1 always searches.
+ *   segment_ratio           (may be NULL) receives how much of its text the
+ *                           chosen segment is: 1.0 = the whole texts were
+ *                           compared (no segment used); 0.5 = a segment of
+ *                           50% of the words of one of the texts was used
+ *                           (words of the segment / words of the text it was
+ *                           taken from, always in (0, 1) for a segment).
+ *   seg                     (may be NULL) the position of the segment.
+ *
+ * Curves that are not polylines (splines) are compared whole.
+ */
+double polyline_similarity_ex(const Curve *a, const Curve *b,
+                              double segmentation_threshold,
+                              double *segment_ratio, PolySegment *seg);
+
+/* ------------------------------------------------------------------ */
 /* Best match in a list                                               */
 /* ------------------------------------------------------------------ */
 
@@ -266,6 +361,15 @@ int curve_similarity_bestmatch(const Curve *a, const Curve *list, size_t count,
                                double threshold, double *best_score);
 int polyline_similarity_bestmatch(const Curve *a, const Curve *list, size_t count,
                                   double threshold, double *best_score);
+
+/* Same as polyline_similarity_bestmatch() but scores every entry with
+ * polyline_similarity_ex(a, list[i], segmentation_threshold, ...). best_ratio
+ * and best_seg (both may be NULL) describe the winning entry. */
+int polyline_similarity_bestmatch_ex(const Curve *a, const Curve *list,
+                                     size_t count, double threshold,
+                                     double segmentation_threshold,
+                                     double *best_score, double *best_ratio,
+                                     PolySegment *best_seg);
 
 /* ------------------------------------------------------------------ */
 /* Dictionary lookups                                                 */

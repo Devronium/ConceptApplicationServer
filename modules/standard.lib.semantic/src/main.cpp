@@ -15,7 +15,7 @@ CONCEPT_DLL_API ON_DESTROY_CONTEXT MANAGEMENT_PARAMETERS {
     return 0;
 }
 //---------------------------------------------------------------------------
-CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 7)
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 8)
     T_STRING(phrase_polyline_similarity_bestmatch, 0)
     T_ARRAY(phrase_polyline_similarity_bestmatch, 1)
 
@@ -38,9 +38,15 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 7)
         flags = (int)PARAM_INT(5);
     }
 
-    Curve a;
+    NUMBER min_segment_len = 1;
     if (PARAMETERS_COUNT > 6) {
-        CREATE_ARRAY(PARAMETER(6));
+        T_NUMBER(phrase_polyline_similarity_bestmatch, 6)
+        min_segment_len = PARAM(6);
+    }
+
+    Curve a;
+    if (PARAMETERS_COUNT > 7) {
+        CREATE_ARRAY(PARAMETER(7));
     }
     if (phrase_to_polyline(PARAM(0), &a, lang, flags) <= 0) {
         if (PARAMETERS_COUNT > 3) {
@@ -66,10 +72,15 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 7)
             int words = phrase_to_polyline(str, &b, lang, flags);
             if (words >= 0) {
                 if (words > 0) {
-                    NUMBER n = polyline_similarity(&a, &b);
-                    if (n > threshold) {
-                        if (PARAMETERS_COUNT > 6)
-                            Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, PARAMETER(6), str, VARIABLE_NUMBER, "", n);
+                    double segment_ratio = 1.0;
+                    NUMBER n;
+                    if (min_segment_len < 1)
+                        n = polyline_similarity_ex(&a, &b, threshold, &segment_ratio, NULL);
+                    else
+                        n = polyline_similarity(&a, &b);
+                    if ((n > threshold) && (segment_ratio >= min_segment_len)) {
+                        if (PARAMETERS_COUNT > 7)
+                            Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, PARAMETER(7), str, VARIABLE_NUMBER, "", n);
 
                         if (similarity < n) {
                             similarity = n;

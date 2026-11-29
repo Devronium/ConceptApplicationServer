@@ -1,6 +1,10 @@
 #include "phrase_curve.h"
 #include "english_words.h"
 
+#if BASIC_WORD_NOUN != CURVE_POS_NOUN || BASIC_WORD_VERB != CURVE_POS_VERB
+#error "CURVE_POS_* must equal BASIC_WORD_NOUN / BASIC_WORD_VERB"
+#endif
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -890,6 +894,7 @@ typedef struct {
     double        *w;
     unsigned char *dom;
     unsigned char *kind;     /* CURVE_KIND_* of every point */
+    unsigned char *pos;      /* CURVE_POS_* bits of every point */
     char         **word;
     size_t         n, cap, known;
     int            err;
@@ -906,6 +911,7 @@ static void ctrl_free(Ctrl *c)
     free(c->w);
     free(c->dom);
     free(c->kind);
+    free(c->pos);
     free(c->word);
     memset(c, 0, sizeof *c);
 }
@@ -918,8 +924,9 @@ static int ctrl_init(Ctrl *c, size_t cap)
     c->w = malloc(cap * sizeof *c->w);
     c->dom = malloc(cap * sizeof *c->dom);
     c->kind = malloc(cap * sizeof *c->kind);
+    c->pos = malloc(cap * sizeof *c->pos);
     c->word = calloc(cap, sizeof *c->word);
-    if (!c->pts || !c->w || !c->dom || !c->kind || !c->word) {
+    if (!c->pts || !c->w || !c->dom || !c->kind || !c->pos || !c->word) {
         ctrl_free(c);
         return -1;
     }
@@ -946,7 +953,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
 {
     Point pt;
     double wt;
-    unsigned char dm, kd;
+    unsigned char dm, kd, pm;
     char *ws;
 
     if (c->err || (bw && skip_stop && is_stopword(bw->word)))
@@ -957,6 +964,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
         wt = word_weight(bw, exact);
         dm = word_domain(bw);
         kd = word_kind(bw);
+        pm = bw->part_of_speach & (CURVE_POS_NOUN | CURVE_POS_VERB);
         c->known++;
     } else {
         pt.x = CURVE_UNKNOWN_X;
@@ -964,6 +972,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
         wt = CURVE_WEIGHT_OTHER;
         dm = DOMAIN_UNKNOWN;
         kd = CURVE_KIND_OTHER;
+        pm = 0;
     }
     /* merge consecutive identical points (keep the heavier weight / kind;
      * the label becomes "first second") */
@@ -986,6 +995,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
         if (kd == CURVE_KIND_NOUN || (kd == CURVE_KIND_VERB &&
                                       c->kind[last] == CURVE_KIND_OTHER))
             c->kind[last] = kd;
+        c->pos[last] |= pm;
         return;
     }
     ws = malloc(tl + 1);
@@ -999,6 +1009,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     c->w[c->n] = wt;
     c->dom[c->n] = dm;
     c->kind[c->n] = kd;
+    c->pos[c->n] = pm;
     c->word[c->n] = ws;
     c->n++;
 }
@@ -1243,6 +1254,7 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
         out->w = c.w;
         out->dom = c.dom;
         out->kind = c.kind;
+        out->pos = c.pos;
         out->word = c.word;
         out->n = 1;
         out->n_ctrl = 1;
@@ -1280,6 +1292,7 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
     out->pts[out->n++] = c.pts[n_ctrl - 1];  /* end exactly on last word */
     out->n_ctrl = n_ctrl;
     out->kind = c.kind;                      /* per control point */
+    out->pos = c.pos;
     out->word = c.word;
     free(c.pts);
     free(c.w);
@@ -1313,6 +1326,7 @@ int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
     out->w = c.w;
     out->dom = c.dom;
     out->kind = c.kind;
+    out->pos = c.pos;
     out->word = c.word;
     out->n = c.n;
     out->n_ctrl = c.n;
@@ -1332,6 +1346,7 @@ void curve_free(Curve *c)
     free(c->w);
     free(c->dom);
     free(c->kind);
+    free(c->pos);
     free(c->word);
     memset(c, 0, sizeof *c);
 }
@@ -1683,13 +1698,13 @@ typedef struct {
     unsigned long long la, lb; /* cross-sense links this word is an end of */
 } Wd;
 
-static const char *const FN_WORDS[] = {   /* sorted by strcmp for bsearch: EN + RO */
+static const char *const FN_WORDS[] = {   /* sorted by strcmp for bsearch: EN + RO (also without diacritics) */
     "a", "al", "ale", "am", "an", "and", "are", "as", "at", "au", "be",
-    "been", "but", "by", "can", "ce", "cu", "c\xc4\x83", "dar", "de", "did",
+    "been", "but", "by", "ca", "can", "ce", "cu", "c\xc4\x83", "dar", "de", "did",
     "do", "does", "e", "ei", "este", "for", "from", "had", "has", "have",
-    "he", "her", "his", "i", "if", "il", "in", "is", "it", "its", "la",
+    "he", "her", "his", "i", "if", "il", "in", "intre", "is", "it", "its", "la",
     "le", "lor", "lui", "mai", "me", "mi", "my", "ne", "nu", "o", "of",
-    "on", "or", "our", "pe", "pentru", "sau", "se", "she", "so", "sunt",
+    "on", "or", "our", "pe", "pentru", "sa", "sau", "se", "she", "si", "so", "sunt",
     "s\xc4\x83", "ta", "than", "that", "the", "their", "them", "there",
     "they", "this", "ti", "to", "un", "us", "va", "v\xc4\x83", "was", "we",
     "were", "will", "with", "would", "you", "your", "\xc3\xael",
@@ -2149,6 +2164,159 @@ double polyline_similarity(const Curve *a, const Curve *b)
            (1.0 + CURVE_CONTRAST_STRENGTH * opp);
 }
 
+/* ---------- best segment ---------- */
+
+/* A window of c: words [start, start+len) as a Curve that shares c's
+ * arrays (no copy, nothing to free). Only for polylines (n == n_ctrl). */
+static Curve curve_view(const Curve *c, size_t start, size_t len)
+{
+    Curve v;
+
+    v.pts  = c->pts + start;
+    v.w    = c->w    ? c->w    + start : NULL;
+    v.dom  = c->dom  ? c->dom  + start : NULL;
+    v.kind = c->kind ? c->kind + start : NULL;
+    v.pos  = c->pos  ? c->pos  + start : NULL;
+    v.word = c->word ? c->word + start : NULL;
+    v.n = v.n_ctrl = len;
+    return v;
+}
+
+/* Best segment of `src` (lengths minw..maxw, never the whole of src) against
+ * `other`. Returns the best raw score (0 when there was no valid segment). */
+/* Function words that may stand at either end of a segment: "nu" (no / not)
+ * and "da" (yes) change the meaning of what follows or precedes them. Add
+ * more here (folded, lowercase, no diacritics). */
+static const char *const POLYSEG_KEEP_WORDS[] = { "nu", "da" };
+
+static int is_keep_word(const char *t)
+{
+    char key[8];
+    size_t i;
+
+    if (!t)
+        return 0;
+    fold_key(t, key, sizeof key);
+    for (i = 0; i < sizeof POLYSEG_KEEP_WORDS / sizeof *POLYSEG_KEEP_WORDS; i++)
+        if (strcmp(key, POLYSEG_KEEP_WORDS[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/* A function word that may not start or end a segment. */
+static int is_blocked_edge(const char *t)
+{
+    return is_function_text(t) && !is_keep_word(t);
+}
+
+static int window_has_noun_verb(const Curve *src, size_t st, size_t len)
+{
+    size_t k, cn = 0, cv = 0, cu = 0;   /* nouns, verbs, noun-or-verb words */
+
+    for (k = st; k < st + len; k++) {
+        int fn = src->word && is_function_text(src->word[k]);
+        /* auxiliaries ("am", "sunt", "is") are verbs; function words are
+         * never the noun ("nu" is listed as a noun in the dictionary) */
+        int nn = !fn && (src->pos[k] & CURVE_POS_NOUN) != 0;
+        int vv = (src->pos[k] & CURVE_POS_VERB) != 0;
+
+        cn += nn;
+        cv += vv;
+        cu += (nn || vv);
+    }
+    /* a noun and a verb that are two different words */
+    return cn >= 1 && cv >= 1 && cu >= 2;
+}
+
+static double best_window(const Curve *src, int src_is_a, const Curve *other,
+                          size_t minw, size_t maxw, int need_pos,
+                          size_t *out_st, size_t *out_len)
+{
+    size_t n = src->n_ctrl, len, st;
+    double best = 0.0;
+
+    *out_len = 0;
+    for (len = minw; len <= maxw && len <= n; len++) {
+        if (len == n)
+            continue;                 /* the whole text is not a segment */
+        for (st = 0; st + len <= n; st++) {
+            Curve win;
+            double s;
+
+            if (src->word &&
+                (is_blocked_edge(src->word[st]) ||
+                 is_blocked_edge(src->word[st + len - 1])))
+                continue;             /* must start and end on content words */
+            if (need_pos && src->pos && !window_has_noun_verb(src, st, len))
+                continue;             /* needs a noun and a verb */
+            win = curve_view(src, st, len);
+            s = src_is_a ? polyline_similarity(&win, other)
+                         : polyline_similarity(other, &win);
+            /* strictly better, or equal and longer */
+            if (s > best + 1e-9 ||
+                (*out_len && s > best - 1e-9 && len > *out_len)) {
+                best = s;
+                *out_st = st;
+                *out_len = len;
+            }
+        }
+    }
+    return best;
+}
+
+double polyline_similarity_ex(const Curve *a, const Curve *b,
+                              double segmentation_threshold,
+                              double *segment_ratio, PolySegment *seg)
+{
+    double whole, best = 0.0;
+    size_t na, nb, minn, minw, maxw, st = 0, len = 0, bst = 0, blen = 0;
+    int best_in_a = 1, need_pos;
+
+    whole = polyline_similarity(a, b);
+    if (segment_ratio)
+        *segment_ratio = 1.0;
+    if (seg) {
+        seg->start = 0;
+        seg->len = a ? a->n_ctrl : 0;
+        seg->in_a = 1;
+        seg->whole = whole;
+    }
+    if (!a || !b || a->n == 0 || b->n == 0 || !(whole < segmentation_threshold))
+        return whole;
+    if (a->n != a->n_ctrl || b->n != b->n_ctrl)   /* splines: no segments */
+        return whole;
+
+    na = a->n_ctrl;
+    nb = b->n_ctrl;
+    minn = na < nb ? na : nb;
+    maxw = minn < POLYSEG_MAX_WORDS ? minn : POLYSEG_MAX_WORDS;
+    minw = minn == 1 ? 1 : POLYSEG_MIN_WORDS;
+    if (maxw < minw)
+        return whole;
+    need_pos = POLYSEG_NEED_NOUN_VERB && minw >= 2;
+
+    /* segments come from the longer text (from both when equal) */
+    if (na >= nb) {
+        double s = best_window(a, 1, b, minw, maxw, need_pos, &st, &len);
+        if (len && s > best) { best = s; bst = st; blen = len; best_in_a = 1; }
+    }
+    if (nb >= na) {
+        double s = best_window(b, 0, a, minw, maxw, need_pos, &st, &len);
+        if (len && s > best) { best = s; bst = st; blen = len; best_in_a = 0; }
+    }
+    if (!blen || best < whole + POLYSEG_MIN_GAIN)
+        return whole;
+
+    if (segment_ratio)
+        *segment_ratio = (double)blen / (double)(best_in_a ? na : nb);
+    if (seg) {
+        seg->start = bst;
+        seg->len = blen;
+        seg->in_a = best_in_a;
+    }
+    return (1.0 - POLYSEG_WHOLE_BLEND) * best + POLYSEG_WHOLE_BLEND * whole;
+}
+
 /* ---------- best match in a list ---------- */
 
 static int bestmatch(double (*sim)(const Curve *, const Curve *),
@@ -2185,6 +2353,43 @@ int polyline_similarity_bestmatch(const Curve *a, const Curve *list, size_t coun
                                   double threshold, double *best_score)
 {
     return bestmatch(polyline_similarity, a, list, count, threshold, best_score);
+}
+
+int polyline_similarity_bestmatch_ex(const Curve *a, const Curve *list,
+                                     size_t count, double threshold,
+                                     double segmentation_threshold,
+                                     double *best_score, double *best_ratio,
+                                     PolySegment *best_seg)
+{
+    size_t i;
+    int best = -1;
+    double best_s = threshold;
+
+    if (best_score)
+        *best_score = 0.0;
+    if (best_ratio)
+        *best_ratio = 1.0;
+    if (best_seg)
+        memset(best_seg, 0, sizeof *best_seg);
+    if (!a || !list)
+        return -1;
+    for (i = 0; i < count; i++) {
+        PolySegment sg;
+        double ratio;
+        double s = polyline_similarity_ex(a, &list[i], segmentation_threshold,
+                                          &ratio, &sg);
+        if (s > best_s) {              /* strictly over the threshold; first wins ties */
+            best_s = s;
+            best = (int)i;
+            if (best_ratio)
+                *best_ratio = ratio;
+            if (best_seg)
+                *best_seg = sg;
+        }
+    }
+    if (best >= 0 && best_score)
+        *best_score = best_s;
+    return best;
 }
 
 /* ---------- dictionary lookups ---------- */
