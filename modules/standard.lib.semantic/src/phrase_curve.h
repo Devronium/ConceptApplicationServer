@@ -51,8 +51,8 @@ typedef struct {
  * more than one on any other word. The weight comes from the part_of_speach
  * mask of the dictionary entry; a word that can be several things gets the
  * highest weight among its parts of speech (noun > verb > rest).
- * A noun used in its exact dictionary form ("house", not "houses", and for
- * Romanian a dictionary-form match, not one found by suffix stripping)
+ * A noun used in its exact dictionary form ("house", not "houses", and in the
+ * other languages a dictionary-form match, not one found by stemming)
  * weighs even more (CURVE_WEIGHT_EXACT_NOUN).
  * Between two words the weight is interpolated linearly along the curve.
  * Set all of them to 1.0 to switch the weighting off.
@@ -115,19 +115,36 @@ typedef struct {
  *   "" or "en"      English
  *   "ro"            Romanian (UTF-8 input; diacritics optional, comma-below
  *                   and cedilla s/t forms accepted, case-insensitive)
+ *   "fr"            French   (l'homme, aujourd'hui, vingt-deux, ...)
+ *   "de"            German   (ä ö ü ß or ae oe ue ss; compounds such as
+ *                   Handschuh are split: the last part is the word)
+ *   "es"            Spanish  (¿ ¡ ñ and accents optional; veintiuno, ...)
+ *   "hu"            Hungarian (accents optional; case endings, possessives,
+ *                   verb endings, huszonegy, ...)
  *   "ro-RO", "RO"   accepted too (only the first two letters count)
  *   anything else   English
  *
- * Both languages are looked up in the same table (english_words[]): the
- * English headword is `word`, the Romanian one is `word_ro`, and both map
- * to the same coordinates, so phrases in different languages that mean the
- * same thing produce (nearly) the same curve.
+ * All the languages are looked up in the same table (english_words[]): the
+ * English headword is `word`, the others are `word_ro`, `word_fr`,
+ * `word_de`, `word_es` and `word_hu`, and all of them map to the same
+ * coordinates, so phrases in different languages that mean the same thing
+ * produce (nearly) the same curve. A phrase is read in one language; for
+ * mixed text pick the main language.
+ *
+ * Every language except English has its own stemmer: a table of irregular
+ * forms (suis -> être, ging -> gehen, tengo -> tener, vagyok -> van, ...)
+ * and suffix rules whose result must be a word of the dictionary
+ * (mangeons -> manger, Häuser -> Haus, hablaron -> hablar, házban -> ház).
  */
 
 /*
- * Guesses the language of `phrase`: returns "ro" or "en" (a static string,
- * never NULL). Returns "en" when the phrase has no recognizable words or
- * when English and Romanian score the same.
+ * Guesses the language of `phrase`: returns "en", "ro", "fr", "de", "es" or
+ * "hu" (a static string, never NULL). Every language is scored on its
+ * dictionary hits (an exact word counts more than a stemmed one), on words
+ * that exist only in that language and on typical letters and punctuation
+ * (ă ș ț, ß, ñ ¿ ¡, ő ű, French elisions such as l' d' j', Romanian n-am).
+ * Returns "en" when the phrase has no recognizable words or when English
+ * ties with another language: pass `lang` explicitly for one-word input.
  */
 const char *phrase_detect_language(const char *phrase);
 
@@ -378,8 +395,8 @@ int polyline_similarity_bestmatch_ex(const Curve *a, const Curve *list,
 /*
  * Does `word` exist in the dictionary? Returns 1 if it does, 0 if not.
  * Lookup is the same as the one used to build curves: case-insensitive,
- * with stemming (plurals, verb forms, ...), and for Romanian also without
- * diacritics. `language` is as described under "Language selection":
+ * with stemming (plurals, verb forms, ...), and for every language except
+ * English also without diacritics. `language` is as described under "Language selection":
  * NULL or "auto" detects the language of the word and falls back to "en".
  *
  * Letters are taken as the word; anything else around them (spaces,

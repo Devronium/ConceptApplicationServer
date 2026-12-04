@@ -9,7 +9,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { L_EN = 0, L_RO = 1 } Lang;
+typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_COUNT = 6 } Lang;
+
+/* The word of entry `b` in language L ("" when it has no equivalent). */
+static const char *lang_word(const BasicWord *b, Lang L)
+{
+    switch (L) {
+    case L_RO: return b->word_ro;
+    case L_FR: return b->word_fr;
+    case L_DE: return b->word_de;
+    case L_ES: return b->word_es;
+    case L_HU: return b->word_hu;
+    default:   return b->word;
+    }
+}
 
 /* Size of the square SVG canvas drawn by phrase_curves_to_svg(). */
 #define SVG_PLANE_SIZE_STR "850"
@@ -296,6 +309,10 @@ static unsigned lower_cp(unsigned cp)
         return cp + 32;                      /* À-Þ -> à-þ (incl. Â, Î) */
     switch (cp) {
     case 0x102: return 0x103;                /* Ă -> ă */
+    case 0x150: return 0x151;                /* Ő -> ő */
+    case 0x170: return 0x171;                /* Ű -> ű */
+    case 0x152: return 0x153;                /* Œ -> œ */
+    case 0x1E9E: return 0xDF;                /* ẞ -> ß */
     case 0x218: return 0x219;                /* Ș -> ș */
     case 0x21A: return 0x21B;                /* Ț -> ț */
     case 0x15E: case 0x15F: return 0x219;    /* Ş ş (cedilla) -> ș */
@@ -313,6 +330,8 @@ static char fold_cp(unsigned cp)
     };
     switch (cp) {
     case 0x103: return 'a';                  /* ă */
+    case 0x151: return 'o';                  /* ő */
+    case 0x171: return 'u';                  /* ű */
     case 0x219: return 's';                  /* ș */
     case 0x21B: return 't';                  /* ț */
     }
@@ -326,24 +345,42 @@ static char fold_cp(unsigned cp)
  *   fold == 1: diacritics removed (ă â î ș ț -> a a i s t)
  * Returns the length written (dst is NUL terminated), or 0 if it does not
  * fit. */
-static size_t ro_normalize(const char *src, size_t n, char *dst, size_t cap,
-                           int fold)
+static size_t lang_normalize(const char *src, size_t n, char *dst, size_t cap,
+                             int fold)
 {
     size_t i = 0, o = 0;
 
     while (i < n) {
         int l;
-        unsigned cp = utf8_decode(src + i, n - i, &l);
+        unsigned cp;
         char f;
 
+        if ((unsigned char)src[i] < 0x80) {   /* ASCII: lowercase only */
+            char ch = src[i++];
+
+            if (o + 5 > cap)
+                return 0;
+            dst[o++] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+            continue;
+        }
+        cp = utf8_decode(src + i, n - i, &l);
         i += (size_t)l;
         cp = lower_cp(cp);
+        if (cp == 0x2019 || cp == 0x2018)
+            cp = '\'';                      /* typographic apostrophe */
         if (o + 5 > cap)
             return 0;
-        if (fold && cp >= 0x80 && (f = fold_cp(cp)) != 0)
+        if (fold && cp == 0xDF) {            /* German sharp s -> ss */
+            dst[o++] = 's';
+            dst[o++] = 's';
+        } else if (fold && cp == 0x153) {    /* oe ligature -> oe */
+            dst[o++] = 'o';
+            dst[o++] = 'e';
+        } else if (fold && cp >= 0x80 && (f = fold_cp(cp)) != 0) {
             dst[o++] = f;
-        else
+        } else {
             o += utf8_encode(cp, dst + o);
+        }
     }
     dst[o] = '\0';
     return o;
@@ -361,72 +398,100 @@ static unsigned hash_bytes(const char *s, size_t n)
     return h;
 }
 
-static unsigned short ro_exact_table[HASH_SIZE];   /* normalized, diacritics kept */
-static unsigned short ro_fold_table[HASH_SIZE];    /* diacritics removed          */
-static int ro_ready = 0;
+static unsigned short lang_exact_table[L_COUNT][HASH_SIZE]; /* diacritics kept    */
+static unsigned short lang_fold_table[L_COUNT][HASH_SIZE];  /* diacritics removed */
+/* Full hash of the key stored in every slot above: a probe compares it first
+ * and only re-normalizes the dictionary word when the hashes are equal. */
+static unsigned lang_exact_h[L_COUNT][HASH_SIZE];
+static unsigned lang_fold_h[L_COUNT][HASH_SIZE];
+static int lang_ready[L_COUNT];
 
-static const BasicWord *ro_lookup(const unsigned short *table, const char *key,
-                                  size_t len, int fold)
+static const BasicWord *lang_lookup(Lang L, const unsigned short *table,
+                                    const char *key, size_t len, int fold)
 {
-    unsigned slot = hash_bytes(key, len) & HASH_MASK;
+    const unsigned *hs = fold ? lang_fold_h[L] : lang_exact_h[L];
+    unsigned h = hash_bytes(key, len);
+    unsigned slot = h & HASH_MASK;
 
     while (table[slot]) {
-        const BasicWord *bw = &english_words[table[slot] - 1];
-        char kb[64];
-        size_t kl = ro_normalize(bw->word_ro, strlen(bw->word_ro), kb,
-                                 sizeof kb, fold);
-        if (kl == len && memcmp(kb, key, len) == 0)
-            return bw;
+        if (hs[slot] == h) {
+            const BasicWord *bw = &english_words[table[slot] - 1];
+            const char *s = lang_word(bw, L);
+            char kb[64];
+            size_t kl = lang_normalize(s, strlen(s), kb, sizeof kb, fold);
+            if (kl == len && memcmp(kb, key, len) == 0)
+                return bw;
+        }
         slot = (slot + 1) & HASH_MASK;
     }
     return NULL;
 }
 
-static void ro_insert(unsigned short *table, size_t i, int fold)
+static void lang_insert(Lang L, unsigned short *table, size_t i, int fold)
 {
-    const char *s = english_words[i].word_ro;
+    const char *s = lang_word(&english_words[i], L);
     char key[64];
-    size_t len = ro_normalize(s, strlen(s), key, sizeof key, fold);
-    unsigned slot;
+    size_t len = lang_normalize(s, strlen(s), key, sizeof key, fold);
+    unsigned *hs = fold ? lang_fold_h[L] : lang_exact_h[L];
+    unsigned h, slot;
 
     if (len == 0)
         return;
-    slot = hash_bytes(key, len) & HASH_MASK;
+    h = hash_bytes(key, len);
+    slot = h & HASH_MASK;
     while (table[slot]) {
-        char kb[64];
-        const char *o = english_words[table[slot] - 1].word_ro;
-        size_t kl = ro_normalize(o, strlen(o), kb, sizeof kb, fold);
-        if (kl == len && memcmp(kb, key, len) == 0)
-            return;                    /* keep the first entry */
+        if (hs[slot] == h) {
+            char kb[64];
+            const char *o = lang_word(&english_words[table[slot] - 1], L);
+            size_t kl = lang_normalize(o, strlen(o), kb, sizeof kb, fold);
+            if (kl == len && memcmp(kb, key, len) == 0)
+                return;                /* keep the first entry */
+        }
         slot = (slot + 1) & HASH_MASK;
     }
     table[slot] = (unsigned short)(i + 1);
+    hs[slot] = h;
 }
 
-static void ro_build(void)
+static void lang_build_extra(Lang L);
+
+static void lang_build(Lang L)
 {
     size_t i;
     for (i = 0; i < ENGLISH_WORD_COUNT; i++) {
-        ro_insert(ro_exact_table, i, 0);
-        ro_insert(ro_fold_table, i, 1);
+        lang_insert(L, lang_exact_table[L], i, 0);
+        lang_insert(L, lang_fold_table[L], i, 1);
     }
-    ro_ready = 1;
+    lang_build_extra(L);
+    lang_ready[L] = 1;
 }
 
-/* Looks a dictionary-spelled Romanian word up (exact first, then folded). */
-static const BasicWord *ro_lookup_any(const char *word)
+/* Looks a dictionary-spelled word of language L up (exact first, then
+ * folded). */
+static const BasicWord *lang_lookup_any(Lang L, const char *word)
 {
     char norm[64], fold[64];
     size_t n = strlen(word);
-    size_t nl = ro_normalize(word, n, norm, sizeof norm, 0);
-    size_t fl = ro_normalize(word, n, fold, sizeof fold, 1);
+    size_t nl = lang_normalize(word, n, norm, sizeof norm, 0);
+    size_t fl = lang_normalize(word, n, fold, sizeof fold, 1);
     const BasicWord *bw;
 
     if (!nl || !fl)
         return NULL;
-    bw = ro_lookup(ro_exact_table, norm, nl, 0);
-    return bw ? bw : ro_lookup(ro_fold_table, fold, fl, 1);
+    if (!lang_ready[L])
+        lang_build(L);
+    bw = lang_lookup(L, lang_exact_table[L], norm, nl, 0);
+    return bw ? bw : lang_lookup(L, lang_fold_table[L], fold, fl, 1);
 }
+
+/* Suffix rule of a stemmer: strip `suf`, then append each replacement of
+ * `rep` in turn to the stem and look the result up (see lang_stem_lookup).
+ * alt != 0 also tries the language's stem alternations. */
+typedef struct {
+    const char *suf;
+    const char *rep[8];
+    int alt;
+} SufRule;
 
 /* Irregular Romanian forms (key: diacritics-free, lowercase) -> base word
  * (written as in the dictionary). */
@@ -487,11 +552,7 @@ static const char *const RO_IRREGULAR[][2] = {
  * tried (mese -> masa, fete -> fata, ferestre -> fereastra). The last rule
  * (empty suffix) just appends a verb/noun ending to the bare stem
  * (pun -> pune, las -> lasa, dorm -> dormi). */
-static const struct {
-    const char *suf;
-    const char *rep[6];
-    int alt;
-} RO_RULES[] = {
+static const SufRule RO_RULES[] = {
     {"urilor", {"", "u", NULL},                      0},
     {"urile",  {"", "u", NULL},                      0},
     {"ului",   {"", "u", NULL},                      0},
@@ -542,7 +603,8 @@ static const struct {
     {"",       {"e", "a", "i", NULL},                0}
 };
 
-static const BasicWord *ro_try(const char *stem, size_t sl, const char *add)
+static const BasicWord *lang_try(Lang L, const char *stem, size_t sl,
+                                 const char *add)
 {
     char c[64];
     size_t al = strlen(add);
@@ -551,7 +613,12 @@ static const BasicWord *ro_try(const char *stem, size_t sl, const char *add)
         return NULL;
     memcpy(c, stem, sl);
     memcpy(c + sl, add, al);
-    return ro_lookup(ro_fold_table, c, sl + al, 1);
+    return lang_lookup(L, lang_fold_table[L], c, sl + al, 1);
+}
+
+static const BasicWord *ro_try(const char *stem, size_t sl, const char *add)
+{
+    return lang_try(L_RO, stem, sl, add);
 }
 
 /* Stem alternations seen in plurals / feminines. Only used together with
@@ -612,27 +679,78 @@ static const BasicWord *ro_try_alt(const char *stem, size_t sl,
     return NULL;
 }
 
-static const BasicWord *ro_stem_lookup(const char *f, size_t len)
+/* Spanish stem changes of conjugated verbs, undone before the infinitive
+ * ending is appended: vowel  ie->e (pienso: pensar), ue->o (puedo: poder),
+ * i->e (pido: pedir), u->o (durmio: dormir); consonant  zc->c (conozco),
+ * qu->c (busque), gu->g (llegue), c->z (empiece), j->g (escojo). */
+static size_t sub_last(const char *stem, size_t sl, const char *from,
+                       const char *to, int at_end, char *out, size_t cap)
 {
-    size_t r, k;
+    size_t fl = strlen(from), tl = strlen(to), p;
 
-    for (r = 0; r < sizeof RO_RULES / sizeof *RO_RULES; r++) {
-        size_t sl = strlen(RO_RULES[r].suf), stem;
+    if (fl > sl)
+        return 0;
+    if (at_end) {
+        if (memcmp(stem + sl - fl, from, fl) != 0)
+            return 0;
+        p = sl - fl;
+    } else {
+        for (p = sl - fl + 1; p > 0; p--)
+            if (memcmp(stem + p - 1, from, fl) == 0)
+                break;
+        if (p == 0 || sl - (p - 1) > 4 + fl)
+            return 0;
+        p--;
+    }
+    if (sl - fl + tl + 1 > cap)
+        return 0;
+    memcpy(out, stem, p);
+    memcpy(out + p, to, tl);
+    memcpy(out + p + tl, stem + p + fl, sl - p - fl);
+    return sl - fl + tl;
+}
 
-        if (len < sl + 2 || (sl == 0 && len < 3))
-            continue;
-        if (sl && memcmp(f + len - sl, RO_RULES[r].suf, sl) != 0)
-            continue;
-        stem = len - sl;
-        for (k = 0; RO_RULES[r].rep[k]; k++) {      /* pass 1: plain stem */
-            const BasicWord *bw = ro_try(f, stem, RO_RULES[r].rep[k]);
-            if (bw)
-                return bw;
+static const BasicWord *es_try_alt(const char *stem, size_t sl, const char *add)
+{
+    static const char *const V[][2] = {
+        {"", ""}, {"ie", "e"}, {"ue", "o"}, {"i", "e"}, {"u", "o"}
+    };
+    static const char *const K[][2] = {
+        {"", ""}, {"zc", "c"}, {"qu", "c"}, {"gu", "g"}, {"c", "z"}, {"j", "g"}
+    };
+    size_t v, k;
+
+    if (strcmp(add, "ar") != 0 && strcmp(add, "er") != 0 &&
+        strcmp(add, "ir") != 0)
+        return NULL;
+    for (v = 0; v < 5; v++) {
+        char a[64];
+        size_t al;
+
+        if (v == 0) {
+            memcpy(a, stem, sl);
+            al = sl;
+        } else {
+            al = sub_last(stem, sl, V[v][0], V[v][1], 0, a, sizeof a);
+            if (!al)
+                continue;
         }
-        if (!RO_RULES[r].alt)
-            continue;
-        for (k = 0; RO_RULES[r].rep[k]; k++) {      /* pass 2: vowel/consonant alternations */
-            const BasicWord *bw = ro_try_alt(f, stem, RO_RULES[r].rep[k]);
+        for (k = 0; k < 6; k++) {
+            char b[64];
+            size_t bl;
+            const BasicWord *bw;
+
+            if (v == 0 && k == 0)
+                continue;                  /* the plain stem was tried */
+            if (k == 0) {
+                memcpy(b, a, al);
+                bl = al;
+            } else {
+                bl = sub_last(a, al, K[k][0], K[k][1], 1, b, sizeof b);
+                if (!bl)
+                    continue;
+            }
+            bw = lang_try(L_ES, b, bl, add);
             if (bw)
                 return bw;
         }
@@ -640,43 +758,1050 @@ static const BasicWord *ro_stem_lookup(const char *f, size_t len)
     return NULL;
 }
 
+typedef struct {
+    const char *const (*irr)[2];
+    const SufRule *rules;
+    size_t nrules;
+} LangInfo;
+
+static const char *const FR_IRREGULAR[][2] = {
+    {"suis", "être"}, {"es", "être"}, {"est", "être"}, {"sommes", "être"}, {"etes", "être"},
+    {"sont", "être"}, {"etais", "être"}, {"etait", "être"}, {"etions", "être"}, {"etiez", "être"},
+    {"etaient", "être"}, {"serai", "être"}, {"seras", "être"}, {"sera", "être"}, {"serons", "être"},
+    {"serez", "être"}, {"seront", "être"}, {"serais", "être"}, {"serait", "être"},
+    {"seraient", "être"}, {"soit", "être"}, {"sois", "être"}, {"soyez", "être"}, {"soyons", "être"},
+    {"soient", "être"}, {"fut", "être"}, {"furent", "être"}, {"etant", "être"}, {"ai", "avoir"},
+    {"as", "avoir"}, {"a", "avoir"}, {"avons", "avoir"}, {"avez", "avoir"}, {"ont", "avoir"},
+    {"avais", "avoir"}, {"avait", "avoir"}, {"avions", "avoir"}, {"aviez", "avoir"},
+    {"avaient", "avoir"}, {"aurai", "avoir"}, {"auras", "avoir"}, {"aura", "avoir"},
+    {"aurons", "avoir"}, {"aurez", "avoir"}, {"auront", "avoir"}, {"aurais", "avoir"},
+    {"aurait", "avoir"}, {"auraient", "avoir"}, {"aie", "avoir"}, {"aies", "avoir"},
+    {"ait", "avoir"}, {"ayez", "avoir"}, {"ayons", "avoir"}, {"aient", "avoir"}, {"eus", "avoir"},
+    {"eut", "avoir"}, {"eumes", "avoir"}, {"eurent", "avoir"}, {"ayant", "avoir"}, {"eue", "avoir"},
+    {"eues", "avoir"}, {"vais", "aller"}, {"vas", "aller"}, {"va", "aller"}, {"allons", "aller"},
+    {"allez", "aller"}, {"vont", "aller"}, {"allais", "aller"}, {"allait", "aller"},
+    {"allions", "aller"}, {"alliez", "aller"}, {"allaient", "aller"}, {"irai", "aller"},
+    {"iras", "aller"}, {"ira", "aller"}, {"irons", "aller"}, {"irez", "aller"}, {"iront", "aller"},
+    {"irais", "aller"}, {"irait", "aller"}, {"iraient", "aller"}, {"aille", "aller"},
+    {"ailles", "aller"}, {"aillent", "aller"}, {"allant", "aller"}, {"fais", "faire"},
+    {"faisons", "faire"}, {"faites", "faire"}, {"font", "faire"}, {"faisais", "faire"},
+    {"faisait", "faire"}, {"faisions", "faire"}, {"faisiez", "faire"}, {"faisaient", "faire"},
+    {"ferai", "faire"}, {"feras", "faire"}, {"fera", "faire"}, {"ferons", "faire"},
+    {"ferez", "faire"}, {"feront", "faire"}, {"ferais", "faire"}, {"ferait", "faire"},
+    {"feraient", "faire"}, {"fasse", "faire"}, {"fasses", "faire"}, {"fassent", "faire"},
+    {"faisant", "faire"}, {"faite", "faire"}, {"peux", "pouvoir"}, {"peut", "pouvoir"},
+    {"pouvons", "pouvoir"}, {"pouvez", "pouvoir"}, {"peuvent", "pouvoir"}, {"pouvais", "pouvoir"},
+    {"pouvait", "pouvoir"}, {"pouvions", "pouvoir"}, {"pouviez", "pouvoir"},
+    {"pouvaient", "pouvoir"}, {"pourrai", "pouvoir"}, {"pourras", "pouvoir"}, {"pourra", "pouvoir"},
+    {"pourrons", "pouvoir"}, {"pourrez", "pouvoir"}, {"pourront", "pouvoir"},
+    {"pourrais", "pouvoir"}, {"pourrait", "pouvoir"}, {"pourraient", "pouvoir"},
+    {"puisse", "pouvoir"}, {"puisses", "pouvoir"}, {"puissent", "pouvoir"}, {"pouvant", "pouvoir"},
+    {"veux", "désirer"}, {"veut", "désirer"}, {"voulons", "désirer"}, {"voulez", "désirer"},
+    {"veulent", "désirer"}, {"voulais", "désirer"}, {"voulait", "désirer"}, {"voulions", "désirer"},
+    {"vouliez", "désirer"}, {"voulaient", "désirer"}, {"voudrai", "désirer"},
+    {"voudras", "désirer"}, {"voudra", "désirer"}, {"voudrons", "désirer"}, {"voudrez", "désirer"},
+    {"voudront", "désirer"}, {"voudrais", "désirer"}, {"voudrait", "désirer"},
+    {"voudraient", "désirer"}, {"veuille", "désirer"}, {"veuillent", "désirer"},
+    {"voulant", "désirer"}, {"voulu", "désirer"}, {"vouloir", "désirer"}, {"dois", "devoir"},
+    {"doit", "devoir"}, {"devons", "devoir"}, {"devez", "devoir"}, {"doivent", "devoir"},
+    {"devais", "devoir"}, {"devait", "devoir"}, {"devions", "devoir"}, {"deviez", "devoir"},
+    {"devaient", "devoir"}, {"devrai", "devoir"}, {"devras", "devoir"}, {"devra", "devoir"},
+    {"devrons", "devoir"}, {"devrez", "devoir"}, {"devront", "devoir"}, {"devrais", "devoir"},
+    {"devrait", "devoir"}, {"devraient", "devoir"}, {"doive", "devoir"}, {"devant", "devoir"},
+    {"sais", "savoir"}, {"sait", "savoir"}, {"savons", "savoir"}, {"savez", "savoir"},
+    {"savent", "savoir"}, {"savais", "savoir"}, {"savait", "savoir"}, {"savions", "savoir"},
+    {"saviez", "savoir"}, {"savaient", "savoir"}, {"saurai", "savoir"}, {"sauras", "savoir"},
+    {"saura", "savoir"}, {"saurons", "savoir"}, {"saurez", "savoir"}, {"sauront", "savoir"},
+    {"saurais", "savoir"}, {"saurait", "savoir"}, {"sauraient", "savoir"}, {"sache", "savoir"},
+    {"saches", "savoir"}, {"sachant", "savoir"}, {"su", "savoir"}, {"viens", "venir"},
+    {"vient", "venir"}, {"venons", "venir"}, {"venez", "venir"}, {"viennent", "venir"},
+    {"venais", "venir"}, {"venait", "venir"}, {"venions", "venir"}, {"veniez", "venir"},
+    {"venaient", "venir"}, {"viendrai", "venir"}, {"viendras", "venir"}, {"viendra", "venir"},
+    {"viendrons", "venir"}, {"viendrez", "venir"}, {"viendront", "venir"}, {"viendrais", "venir"},
+    {"viendrait", "venir"}, {"vienne", "venir"}, {"viennes", "venir"}, {"venant", "venir"},
+    {"vois", "voir"}, {"voit", "voir"}, {"voyons", "voir"}, {"voyez", "voir"}, {"voient", "voir"},
+    {"voyais", "voir"}, {"voyait", "voir"}, {"voyions", "voir"}, {"voyiez", "voir"},
+    {"voyaient", "voir"}, {"verrai", "voir"}, {"verras", "voir"}, {"verra", "voir"},
+    {"verrons", "voir"}, {"verrez", "voir"}, {"verront", "voir"}, {"verrais", "voir"},
+    {"verrait", "voir"}, {"voie", "voir"}, {"voyant", "voir"}, {"prends", "prendre"},
+    {"prend", "prendre"}, {"prenons", "prendre"}, {"prenez", "prendre"}, {"prennent", "prendre"},
+    {"prenais", "prendre"}, {"prenait", "prendre"}, {"prenions", "prendre"}, {"preniez", "prendre"},
+    {"prenaient", "prendre"}, {"prendrai", "prendre"}, {"prendras", "prendre"},
+    {"prendra", "prendre"}, {"prendrons", "prendre"}, {"prendrez", "prendre"},
+    {"prendront", "prendre"}, {"prendrais", "prendre"}, {"prendrait", "prendre"},
+    {"prenne", "prendre"}, {"prennes", "prendre"}, {"prenant", "prendre"}, {"dis", "dire"},
+    {"disons", "dire"}, {"dites", "dire"}, {"disent", "dire"}, {"disais", "dire"},
+    {"disait", "dire"}, {"disions", "dire"}, {"disiez", "dire"}, {"disaient", "dire"},
+    {"dirai", "dire"}, {"diras", "dire"}, {"dira", "dire"}, {"dirons", "dire"}, {"direz", "dire"},
+    {"diront", "dire"}, {"dirais", "dire"}, {"dirait", "dire"}, {"dise", "dire"},
+    {"disant", "dire"}, {"mets", "mettre"}, {"met", "mettre"}, {"mettons", "mettre"},
+    {"mettez", "mettre"}, {"mettent", "mettre"}, {"mettais", "mettre"}, {"mettait", "mettre"},
+    {"mettions", "mettre"}, {"mettiez", "mettre"}, {"mettaient", "mettre"}, {"mettrai", "mettre"},
+    {"mettras", "mettre"}, {"mettra", "mettre"}, {"mettrons", "mettre"}, {"mettrez", "mettre"},
+    {"mettront", "mettre"}, {"mettrais", "mettre"}, {"mettrait", "mettre"}, {"mette", "mettre"},
+    {"mettes", "mettre"}, {"mis", "mettre"}, {"mise", "mettre"}, {"mettant", "mettre"},
+    {"pars", "partir"}, {"part", "partir"}, {"partons", "partir"}, {"partez", "partir"},
+    {"partent", "partir"}, {"partais", "partir"}, {"partait", "partir"}, {"partions", "partir"},
+    {"partiez", "partir"}, {"partaient", "partir"}, {"partirai", "partir"}, {"partiras", "partir"},
+    {"partira", "partir"}, {"partirons", "partir"}, {"partirez", "partir"}, {"partiront", "partir"},
+    {"partirais", "partir"}, {"partirait", "partir"}, {"parte", "partir"}, {"partant", "partir"},
+    {"ecris", "écrire"}, {"ecrit", "écrire"}, {"ecrivons", "écrire"}, {"ecrivez", "écrire"},
+    {"ecrivent", "écrire"}, {"ecrivais", "écrire"}, {"ecrivait", "écrire"}, {"ecrivions", "écrire"},
+    {"ecriviez", "écrire"}, {"ecrivaient", "écrire"}, {"ecrirai", "écrire"}, {"ecriras", "écrire"},
+    {"ecrira", "écrire"}, {"ecrirait", "écrire"}, {"ecrive", "écrire"}, {"ecrivant", "écrire"},
+    {"lis", "lire"}, {"lit", "lire"}, {"lisons", "lire"}, {"lisez", "lire"}, {"lisent", "lire"},
+    {"lisais", "lire"}, {"lisait", "lire"}, {"lisions", "lire"}, {"lisiez", "lire"},
+    {"lisaient", "lire"}, {"lirai", "lire"}, {"liras", "lire"}, {"lira", "lire"},
+    {"lirait", "lire"}, {"lise", "lire"}, {"lisant", "lire"}, {"lu", "lire"}, {"lue", "lire"},
+    {"crois", "croire"}, {"croit", "croire"}, {"croyons", "croire"}, {"croyez", "croire"},
+    {"croient", "croire"}, {"croyais", "croire"}, {"croyait", "croire"}, {"croyions", "croire"},
+    {"croyiez", "croire"}, {"croyaient", "croire"}, {"croirai", "croire"}, {"croiras", "croire"},
+    {"croira", "croire"}, {"croirait", "croire"}, {"croie", "croire"}, {"croyant", "croire"},
+    {"cru", "croire"}, {"crue", "croire"}, {"vis", "vivre"}, {"vit", "vivre"}, {"vivons", "vivre"},
+    {"vivez", "vivre"}, {"vivent", "vivre"}, {"vivais", "vivre"}, {"vivait", "vivre"},
+    {"vivions", "vivre"}, {"viviez", "vivre"}, {"vivaient", "vivre"}, {"vivrai", "vivre"},
+    {"vivras", "vivre"}, {"vivra", "vivre"}, {"vivrait", "vivre"}, {"vive", "vivre"},
+    {"vivant", "vivre"}, {"vecu", "vivre"}, {"meurs", "mourir"}, {"meurt", "mourir"},
+    {"mourons", "mourir"}, {"mourez", "mourir"}, {"meurent", "mourir"}, {"mourais", "mourir"},
+    {"mourait", "mourir"}, {"mourrai", "mourir"}, {"mourra", "mourir"}, {"mourrait", "mourir"},
+    {"meure", "mourir"}, {"mourant", "mourir"}, {"recois", "recevoir"}, {"recoit", "recevoir"},
+    {"recevons", "recevoir"}, {"recevez", "recevoir"}, {"recoivent", "recevoir"},
+    {"recevais", "recevoir"}, {"recevait", "recevoir"}, {"recevrai", "recevoir"},
+    {"recevra", "recevoir"}, {"recevrait", "recevoir"}, {"recoive", "recevoir"},
+    {"recevant", "recevoir"}, {"recu", "recevoir"}, {"recue", "recevoir"}, {"suit", "suivre"},
+    {"suivons", "suivre"}, {"suivez", "suivre"}, {"suivent", "suivre"}, {"suivais", "suivre"},
+    {"suivait", "suivre"}, {"suivrai", "suivre"}, {"suivra", "suivre"}, {"suivrait", "suivre"},
+    {"suive", "suivre"}, {"suivant", "suivre"}, {"suivi", "suivre"}, {"ecoute", "écouter"},
+    {"ecoutes", "écouter"}, {"ecoutons", "écouter"}, {"ecoutez", "écouter"},
+    {"ecoutent", "écouter"}, {"les", "le"}, {"la", "le"}, {"l", "le"}, {"une", "un"}, {"au", "à"},
+    {"aux", "à"}, {"ces", "ceci"}, {"cet", "ceci"}, {"cette", "ceci"}, {"ce", "ceci"}, {"j", "je"},
+    {"vous", "tu"}, {"te", "tu"}, {"t", "tu"}, {"elles", "ils"}, {"me", "moi"}, {"m", "moi"},
+    {"se", "soi"}, {"s", "soi"}, {"ne", "pas"}, {"n", "pas"}, {"d", "de"}, {"qu", "que"},
+    {"jusqu", "que"}, {"lorsqu", "que"}, {"puisqu", "que"}, {"quoiqu", "que"}, {"belle", "beau"},
+    {"belles", "beau"}, {"bel", "beau"}, {"beaux", "beau"}, {"nouvelle", "nouveau"},
+    {"nouvelles", "nouveau"}, {"nouveaux", "nouveau"}, {"nouvel", "nouveau"}, {"vieille", "vieux"},
+    {"vieilles", "vieux"}, {"vieil", "vieux"}, {"folle", "fou"}, {"folles", "fou"}, {"fous", "fou"},
+    {"blanche", "blanc"}, {"blanches", "blanc"}, {"blancs", "blanc"}, {"longue", "long"},
+    {"longues", "long"}, {"longs", "long"}, {"fraiche", "frais"}, {"fraiches", "frais"},
+    {"douce", "doux"}, {"douces", "doux"}, {"fausse", "faux"}, {"fausses", "faux"},
+    {"grosse", "gros"}, {"grosses", "gros"}, {"yeux", "œil"}, {"bonne", "bon"}, {"bonnes", "bon"},
+    {"bons", "bon"}, {"mauvaise", "mauvais"}, {"mauvaises", "mauvais"}, {"heureuse", "heureux"},
+    {"heureuses", "heureux"}, {NULL, NULL}
+};
+
+static const char *const DE_IRREGULAR[][2] = {
+    {"bin", "sein"}, {"bist", "sein"}, {"ist", "sein"}, {"sind", "sein"}, {"seid", "sein"},
+    {"war", "sein"}, {"warst", "sein"}, {"waren", "sein"}, {"wart", "sein"}, {"gewesen", "sein"},
+    {"sei", "sein"}, {"seist", "sein"}, {"seien", "sein"}, {"ware", "sein"}, {"seiend", "sein"},
+    {"habe", "haben"}, {"hast", "haben"}, {"hat", "haben"}, {"habt", "haben"}, {"hatte", "haben"},
+    {"hattest", "haben"}, {"hatten", "haben"}, {"hattet", "haben"}, {"gehabt", "haben"},
+    {"habend", "haben"}, {"werde", "werden"}, {"wirst", "werden"}, {"wird", "werden"},
+    {"werdet", "werden"}, {"wurde", "werden"}, {"wurdest", "werden"}, {"wurden", "werden"},
+    {"wurdet", "werden"}, {"geworden", "werden"}, {"kann", "können"}, {"kannst", "können"},
+    {"konnt", "können"}, {"konnte", "können"}, {"konntest", "können"}, {"konnten", "können"},
+    {"konntet", "können"}, {"gekonnt", "können"}, {"muss", "müssen"}, {"musst", "müssen"},
+    {"musste", "müssen"}, {"musstest", "müssen"}, {"mussten", "müssen"}, {"musstet", "müssen"},
+    {"gemusst", "müssen"}, {"will", "wollen"}, {"willst", "wollen"}, {"wollt", "wollen"},
+    {"wollte", "wollen"}, {"wolltest", "wollen"}, {"wollten", "wollen"}, {"wolltet", "wollen"},
+    {"gewollt", "wollen"}, {"sollst", "soll"}, {"sollt", "soll"}, {"sollte", "soll"},
+    {"solltest", "soll"}, {"sollten", "soll"}, {"solltet", "soll"}, {"sollen", "soll"},
+    {"gesollt", "soll"}, {"darf", "dürfen"}, {"darfst", "dürfen"}, {"durft", "dürfen"},
+    {"durfte", "dürfen"}, {"durftest", "dürfen"}, {"durften", "dürfen"}, {"durftet", "dürfen"},
+    {"gedurft", "dürfen"}, {"weiss", "wissen"}, {"weisst", "wissen"}, {"wisst", "wissen"},
+    {"wusste", "wissen"}, {"wusstest", "wissen"}, {"wussten", "wissen"}, {"wusstet", "wissen"},
+    {"gewusst", "wissen"}, {"geht", "gehen"}, {"gehst", "gehen"}, {"ging", "gehen"},
+    {"gingst", "gehen"}, {"gingen", "gehen"}, {"gingt", "gehen"}, {"gegangen", "gehen"},
+    {"gehend", "gehen"}, {"kommt", "kommen"}, {"kommst", "kommen"}, {"kam", "kommen"},
+    {"kamst", "kommen"}, {"kamen", "kommen"}, {"kamt", "kommen"}, {"gekommen", "kommen"},
+    {"kommend", "kommen"}, {"gibt", "geben"}, {"gibst", "geben"}, {"gebt", "geben"},
+    {"gab", "geben"}, {"gabst", "geben"}, {"gaben", "geben"}, {"gabt", "geben"},
+    {"gegeben", "geben"}, {"gebend", "geben"}, {"nimmt", "nehmen"}, {"nimmst", "nehmen"},
+    {"nehmt", "nehmen"}, {"nahm", "nehmen"}, {"nahmst", "nehmen"}, {"nahmen", "nehmen"},
+    {"nahmt", "nehmen"}, {"genommen", "nehmen"}, {"nehmend", "nehmen"}, {"sieht", "sehen"},
+    {"siehst", "sehen"}, {"seht", "sehen"}, {"sah", "sehen"}, {"sahst", "sehen"},
+    {"sahen", "sehen"}, {"saht", "sehen"}, {"gesehen", "sehen"}, {"sehend", "sehen"},
+    {"isst", "essen"}, {"esst", "essen"}, {"ass", "essen"}, {"assen", "essen"},
+    {"gegessen", "essen"}, {"essend", "essen"}, {"fahrt", "fahren"}, {"fahrst", "fahren"},
+    {"fuhr", "fahren"}, {"fuhrst", "fahren"}, {"fuhren", "fahren"}, {"gefahren", "fahren"},
+    {"liest", "lesen"}, {"lest", "lesen"}, {"las", "lesen"}, {"lasen", "lesen"},
+    {"gelesen", "lesen"}, {"lesend", "lesen"}, {"spricht", "sprechen"}, {"sprichst", "sprechen"},
+    {"sprecht", "sprechen"}, {"sprach", "sprechen"}, {"sprachen", "sprechen"},
+    {"gesprochen", "sprechen"}, {"fand", "finden"}, {"fandst", "finden"}, {"fanden", "finden"},
+    {"gefunden", "finden"}, {"findend", "finden"}, {"brachte", "bringen"}, {"brachtest", "bringen"},
+    {"brachten", "bringen"}, {"gebracht", "bringen"}, {"bringend", "bringen"}, {"dachte", "denken"},
+    {"dachtest", "denken"}, {"dachten", "denken"}, {"gedacht", "denken"}, {"denkend", "denken"},
+    {"stand", "stehen"}, {"standen", "stehen"}, {"gestanden", "stehen"}, {"stehend", "stehen"},
+    {"sass", "sitzen"}, {"sassen", "sitzen"}, {"gesessen", "sitzen"}, {"sitzend", "sitzen"},
+    {"schrieb", "schreiben"}, {"schriebst", "schreiben"}, {"schrieben", "schreiben"},
+    {"geschrieben", "schreiben"}, {"schreibend", "schreiben"}, {"lasst", "lassen"},
+    {"liess", "lassen"}, {"liessen", "lassen"}, {"gelassen", "lassen"}, {"lassend", "lassen"},
+    {"tue", "tun"}, {"tust", "tun"}, {"tut", "tun"}, {"tat", "tun"}, {"tatest", "tun"},
+    {"taten", "tun"}, {"getan", "tun"}, {"die", "der"}, {"das", "der"}, {"den", "der"},
+    {"dem", "der"}, {"des", "der"}, {"eine", "ein"}, {"einen", "ein"}, {"einem", "ein"},
+    {"einer", "ein"}, {"eines", "ein"}, {"mich", "ich"}, {"mir", "ich"}, {"dich", "du"},
+    {"dir", "du"}, {"ihn", "er"}, {"ihm", "er"}, {"ihnen", "sie"}, {"uns", "wir"}, {"euch", "ihr"},
+    {"im", "in"}, {"ins", "in"}, {"zum", "zu"}, {"zur", "zu"}, {"vom", "von"}, {"beim", "bei"},
+    {"furs", "für"}, {"aufs", "auf"}, {"ums", "um"}, {"nich", "nicht"}, {"besser", "gut"},
+    {"beste", "gut"}, {"besten", "gut"}, {"bester", "gut"}, {"besseren", "gut"}, {"mehr", "viel"},
+    {"meisten", "viel"}, {"meiste", "viel"}, {"grosser", "groß"}, {"grosste", "groß"},
+    {"grossten", "groß"}, {"manner", "Mann"}, {"kinder", "Kind"}, {"hauser", "Haus"},
+    {"frauen", "Frau"}, {"bucher", "Buch"}, {NULL, NULL}
+};
+
+static const char *const ES_IRREGULAR[][2] = {
+    {"soy", "ser"}, {"eres", "ser"}, {"es", "ser"}, {"somos", "ser"}, {"sois", "ser"},
+    {"son", "ser"}, {"era", "ser"}, {"eras", "ser"}, {"eramos", "ser"}, {"erais", "ser"},
+    {"eran", "ser"}, {"fui", "ser"}, {"fuiste", "ser"}, {"fue", "ser"}, {"fuimos", "ser"},
+    {"fuisteis", "ser"}, {"fueron", "ser"}, {"sere", "ser"}, {"seras", "ser"}, {"sera", "ser"},
+    {"seremos", "ser"}, {"seran", "ser"}, {"seria", "ser"}, {"serias", "ser"}, {"serian", "ser"},
+    {"sea", "ser"}, {"seas", "ser"}, {"seamos", "ser"}, {"sean", "ser"}, {"siendo", "ser"},
+    {"sido", "ser"}, {"estoy", "estar"}, {"estas", "estar"}, {"esta", "estar"},
+    {"estamos", "estar"}, {"estais", "estar"}, {"estan", "estar"}, {"estaba", "estar"},
+    {"estabas", "estar"}, {"estabamos", "estar"}, {"estaban", "estar"}, {"estuve", "estar"},
+    {"estuviste", "estar"}, {"estuvo", "estar"}, {"estuvieron", "estar"}, {"estare", "estar"},
+    {"estara", "estar"}, {"estaria", "estar"}, {"este", "estar"}, {"estes", "estar"},
+    {"esten", "estar"}, {"estando", "estar"}, {"estado", "estar"}, {"voy", "ir"}, {"vas", "ir"},
+    {"va", "ir"}, {"vamos", "ir"}, {"vais", "ir"}, {"van", "ir"}, {"iba", "ir"}, {"ibas", "ir"},
+    {"ibamos", "ir"}, {"iban", "ir"}, {"ire", "ir"}, {"iras", "ir"}, {"ira", "ir"},
+    {"iremos", "ir"}, {"iran", "ir"}, {"iria", "ir"}, {"vaya", "ir"}, {"vayas", "ir"},
+    {"vayan", "ir"}, {"yendo", "ir"}, {"ido", "ir"}, {"he", "haber"}, {"has", "haber"},
+    {"ha", "haber"}, {"hemos", "haber"}, {"habeis", "haber"}, {"han", "haber"}, {"habia", "haber"},
+    {"habias", "haber"}, {"habian", "haber"}, {"habra", "haber"}, {"habria", "haber"},
+    {"haya", "haber"}, {"hayan", "haber"}, {"habiendo", "haber"}, {"habido", "haber"},
+    {"tengo", "tener"}, {"tienes", "tener"}, {"tiene", "tener"}, {"tenemos", "tener"},
+    {"teneis", "tener"}, {"tienen", "tener"}, {"tenia", "tener"}, {"tenias", "tener"},
+    {"tenian", "tener"}, {"tuve", "tener"}, {"tuviste", "tener"}, {"tuvo", "tener"},
+    {"tuvieron", "tener"}, {"tendre", "tener"}, {"tendra", "tener"}, {"tendria", "tener"},
+    {"tenga", "tener"}, {"tengas", "tener"}, {"tengan", "tener"}, {"teniendo", "tener"},
+    {"tenido", "tener"}, {"hago", "hacer"}, {"haces", "hacer"}, {"hace", "hacer"},
+    {"hacemos", "hacer"}, {"haceis", "hacer"}, {"hacen", "hacer"}, {"hacia", "hacer"},
+    {"hacias", "hacer"}, {"hacian", "hacer"}, {"hice", "hacer"}, {"hizo", "hacer"},
+    {"hicieron", "hacer"}, {"hare", "hacer"}, {"hara", "hacer"}, {"haria", "hacer"},
+    {"haga", "hacer"}, {"hagas", "hacer"}, {"hagan", "hacer"}, {"haciendo", "hacer"},
+    {"hecho", "hacer"}, {"puedo", "poder"}, {"puedes", "poder"}, {"puede", "poder"},
+    {"podemos", "poder"}, {"podeis", "poder"}, {"pueden", "poder"}, {"podia", "poder"},
+    {"podias", "poder"}, {"podian", "poder"}, {"pude", "poder"}, {"pudo", "poder"},
+    {"pudieron", "poder"}, {"podre", "poder"}, {"podra", "poder"}, {"podria", "poder"},
+    {"pueda", "poder"}, {"puedas", "poder"}, {"puedan", "poder"}, {"pudiendo", "poder"},
+    {"podido", "poder"}, {"quiero", "querer"}, {"quieres", "querer"}, {"quiere", "querer"},
+    {"queremos", "querer"}, {"quereis", "querer"}, {"quieren", "querer"}, {"queria", "querer"},
+    {"querias", "querer"}, {"querian", "querer"}, {"quise", "querer"}, {"quiso", "querer"},
+    {"quisieron", "querer"}, {"querre", "querer"}, {"querra", "querer"}, {"querria", "querer"},
+    {"quiera", "querer"}, {"quieran", "querer"}, {"queriendo", "querer"}, {"querido", "querer"},
+    {"digo", "decir"}, {"dices", "decir"}, {"dice", "decir"}, {"decimos", "decir"},
+    {"decis", "decir"}, {"dicen", "decir"}, {"decia", "decir"}, {"decias", "decir"},
+    {"decian", "decir"}, {"dije", "decir"}, {"dijo", "decir"}, {"dijeron", "decir"},
+    {"dire", "decir"}, {"dira", "decir"}, {"diria", "decir"}, {"diga", "decir"}, {"digas", "decir"},
+    {"digan", "decir"}, {"diciendo", "decir"}, {"dicho", "decir"}, {"vengo", "venir"},
+    {"vienes", "venir"}, {"viene", "venir"}, {"venimos", "venir"}, {"venis", "venir"},
+    {"vienen", "venir"}, {"venia", "venir"}, {"venias", "venir"}, {"venian", "venir"},
+    {"vine", "venir"}, {"vino", "venir"}, {"vinieron", "venir"}, {"vendre", "venir"},
+    {"vendra", "venir"}, {"vendria", "venir"}, {"venga", "venir"}, {"vengan", "venir"},
+    {"viniendo", "venir"}, {"venido", "venir"}, {"veo", "ver"}, {"ves", "ver"}, {"ve", "ver"},
+    {"vemos", "ver"}, {"veis", "ver"}, {"ven", "ver"}, {"veia", "ver"}, {"veias", "ver"},
+    {"veian", "ver"}, {"vi", "ver"}, {"vio", "ver"}, {"vieron", "ver"}, {"vere", "ver"},
+    {"vera", "ver"}, {"veria", "ver"}, {"vea", "ver"}, {"vean", "ver"}, {"viendo", "ver"},
+    {"visto", "ver"}, {"doy", "dar"}, {"das", "dar"}, {"da", "dar"}, {"damos", "dar"},
+    {"dais", "dar"}, {"dan", "dar"}, {"daba", "dar"}, {"dabas", "dar"}, {"daban", "dar"},
+    {"di", "dar"}, {"dio", "dar"}, {"dieron", "dar"}, {"dare", "dar"}, {"dara", "dar"},
+    {"daria", "dar"}, {"de", "dar"}, {"den", "dar"}, {"dando", "dar"}, {"dado", "dar"},
+    {"se", "saber"}, {"sabes", "saber"}, {"sabe", "saber"}, {"sabemos", "saber"},
+    {"sabeis", "saber"}, {"saben", "saber"}, {"sabia", "saber"}, {"sabias", "saber"},
+    {"sabian", "saber"}, {"supe", "saber"}, {"supo", "saber"}, {"supieron", "saber"},
+    {"sabre", "saber"}, {"sabra", "saber"}, {"sabria", "saber"}, {"sepa", "saber"},
+    {"sepan", "saber"}, {"sabiendo", "saber"}, {"sabido", "saber"}, {"pongo", "poner"},
+    {"pones", "poner"}, {"pone", "poner"}, {"ponemos", "poner"}, {"poneis", "poner"},
+    {"ponen", "poner"}, {"ponia", "poner"}, {"ponias", "poner"}, {"ponian", "poner"},
+    {"puse", "poner"}, {"puso", "poner"}, {"pusieron", "poner"}, {"pondre", "poner"},
+    {"pondra", "poner"}, {"pondria", "poner"}, {"ponga", "poner"}, {"pongan", "poner"},
+    {"poniendo", "poner"}, {"puesto", "poner"}, {"salgo", "salir"}, {"sales", "salir"},
+    {"sale", "salir"}, {"salimos", "salir"}, {"salis", "salir"}, {"salen", "salir"},
+    {"salia", "salir"}, {"salias", "salir"}, {"salian", "salir"}, {"sali", "salir"},
+    {"salio", "salir"}, {"salieron", "salir"}, {"saldre", "salir"}, {"saldra", "salir"},
+    {"saldria", "salir"}, {"salga", "salir"}, {"salgan", "salir"}, {"saliendo", "salir"},
+    {"salido", "salir"}, {"leo", "leer"}, {"lees", "leer"}, {"lee", "leer"}, {"leemos", "leer"},
+    {"leeis", "leer"}, {"leen", "leer"}, {"leia", "leer"}, {"leias", "leer"}, {"leian", "leer"},
+    {"lei", "leer"}, {"leyo", "leer"}, {"leyeron", "leer"}, {"leere", "leer"}, {"leeria", "leer"},
+    {"lea", "leer"}, {"lean", "leer"}, {"leyendo", "leer"}, {"leido", "leer"}, {"oigo", "oír"},
+    {"oyes", "oír"}, {"oye", "oír"}, {"oimos", "oír"}, {"ois", "oír"}, {"oyen", "oír"},
+    {"oia", "oír"}, {"oyo", "oír"}, {"oyeron", "oír"}, {"oire", "oír"}, {"oiga", "oír"},
+    {"oyendo", "oír"}, {"oido", "oír"}, {"la", "el"}, {"los", "el"}, {"las", "el"}, {"lo", "el"},
+    {"una", "un"}, {"unos", "un"}, {"unas", "un"}, {"del", "de"}, {"al", "a"}, {"me", "yo"},
+    {"nos", "nosotros"}, {"te", "tú"}, {"ti", "tú"}, {"les", "ellos"}, {"ellas", "ellos"},
+    {"estos", "este"}, {"esa", "ese"}, {"esos", "ese"}, {"esas", "ese"}, {"mis", "mi"},
+    {"tus", "tu"}, {"sus", "su"}, {"nuestra", "nuestro"}, {"nuestros", "nuestro"},
+    {"nuestras", "nuestro"}, {"mucha", "mucho"}, {"muchos", "mucho"}, {"muchas", "mucho"},
+    {"buena", "bueno"}, {"buenos", "bueno"}, {"buenas", "bueno"}, {"buen", "bueno"},
+    {"mejores", "mejor"}, {"mala", "malo"}, {"malos", "malo"}, {"malas", "malo"}, {"mal", "malo"},
+    {"gran", "grande"}, {"grandes", "grande"}, {NULL, NULL}
+};
+
+static const char *const HU_IRREGULAR[][2] = {
+    {"vagyok", "van"}, {"vagy", "van"}, {"vagyunk", "van"}, {"vagytok", "van"}, {"vannak", "van"},
+    {"volt", "van"}, {"voltam", "van"}, {"voltal", "van"}, {"voltunk", "van"}, {"voltatok", "van"},
+    {"voltak", "van"}, {"lesz", "van"}, {"leszek", "van"}, {"leszel", "van"}, {"leszunk", "van"},
+    {"lesznek", "van"}, {"lett", "van"}, {"lettem", "van"}, {"legyen", "van"}, {"lenni", "van"},
+    {"megyek", "megy"}, {"mesz", "megy"}, {"megyunk", "megy"}, {"mentek", "megy"},
+    {"mennek", "megy"}, {"ment", "megy"}, {"mentem", "megy"}, {"mentel", "megy"},
+    {"mentunk", "megy"}, {"menni", "megy"}, {"menjen", "megy"}, {"jovok", "jön"}, {"jossz", "jön"},
+    {"jovunk", "jön"}, {"jottok", "jön"}, {"jonnek", "jön"}, {"jott", "jön"}, {"jottem", "jön"},
+    {"jottel", "jön"}, {"jottunk", "jön"}, {"jonni", "jön"}, {"jojjon", "jön"}, {"teszek", "tesz"},
+    {"teszel", "tesz"}, {"teszunk", "tesz"}, {"tesztek", "tesz"}, {"tesznek", "tesz"},
+    {"tett", "tesz"}, {"tettem", "tesz"}, {"tettel", "tesz"}, {"tettunk", "tesz"},
+    {"tenni", "tesz"}, {"tegyen", "tesz"}, {"veszek", "vesz"}, {"veszel", "vesz"},
+    {"veszunk", "vesz"}, {"vesztek", "vesz"}, {"vesznek", "vesz"}, {"vett", "vesz"},
+    {"vettem", "vesz"}, {"vettel", "vesz"}, {"vettunk", "vesz"}, {"venni", "vesz"},
+    {"vegyen", "vesz"}, {"eszem", "eszik"}, {"eszel", "eszik"}, {"eszunk", "eszik"},
+    {"esztek", "eszik"}, {"esznek", "eszik"}, {"evett", "eszik"}, {"ettem", "eszik"},
+    {"ettel", "eszik"}, {"ettunk", "eszik"}, {"enni", "eszik"}, {"egyen", "eszik"},
+    {"alszom", "alszik"}, {"alszol", "alszik"}, {"alszunk", "alszik"}, {"alszotok", "alszik"},
+    {"alszanak", "alszik"}, {"aludt", "alszik"}, {"aludtam", "alszik"}, {"aludni", "alszik"},
+    {"latok", "lát"}, {"latsz", "lát"}, {"latunk", "lát"}, {"lattok", "lát"}, {"latnak", "lát"},
+    {"latott", "lát"}, {"lattam", "lát"}, {"lattal", "lát"}, {"lattunk", "lát"}, {"latni", "lát"},
+    {"latja", "lát"}, {"engem", "én"}, {"nekem", "én"}, {"velem", "én"}, {"tolem", "én"},
+    {"hozzam", "én"}, {"nalam", "én"}, {"teged", "te"}, {"neked", "te"}, {"veled", "te"},
+    {"toled", "te"}, {"hozzad", "te"}, {"nalad", "te"}, {"ot", "ő"}, {"neki", "ő"}, {"vele", "ő"},
+    {"tole", "ő"}, {"hozza", "ő"}, {"nala", "ő"}, {"minket", "mi"}, {"nekunk", "mi"},
+    {"velunk", "mi"}, {"oket", "ők"}, {"nekik", "ők"}, {"veluk", "ők"}, {"ezt", "ez"},
+    {"ennek", "ez"}, {"ebben", "ez"}, {"erre", "ez"}, {"ezzel", "ez"}, {"ettol", "ez"},
+    {"innen", "ez"}, {"azt", "az"}, {"annak", "az"}, {"abban", "az"}, {"arra", "az"},
+    {"azzal", "az"}, {"attol", "az"}, {"onnan", "az"}, {"egyet", "egy"}, {"egyik", "egy"},
+    {"egyetlen", "egy"}, {"jobb", "jó"}, {"legjobb", "jó"}, {"tobb", "sok"}, {"legtobb", "sok"},
+    {"nagyobb", "nagy"}, {"legnagyobb", "nagy"}, {"kisebb", "kicsi"}, {"legkisebb", "kicsi"},
+    {"kis", "kicsi"}, {"szebb", "szép"}, {"legszebb", "szép"}, {"jobban", "jól"}, {"sem", "nem"},
+    {"se", "nem"}, {NULL, NULL}
+};
+
+static const SufRule FR_RULES[] = {
+    {"issaient", {"ir", NULL}, 0},
+    {"issions", {"ir", NULL}, 0},
+    {"eraient", {"er", NULL}, 0},
+    {"iraient", {"ir", NULL}, 0},
+    {"issiez", {"ir", NULL}, 0},
+    {"issais", {"ir", NULL}, 0},
+    {"issait", {"ir", NULL}, 0},
+    {"issant", {"ir", NULL}, 0},
+    {"issons", {"ir", NULL}, 0},
+    {"issent", {"ir", NULL}, 0},
+    {"erions", {"er", NULL}, 0},
+    {"irions", {"ir", NULL}, 0},
+    {"raient", {"re", "r", NULL}, 0},
+    {"trices", {"teur", NULL}, 0},
+    {"iennes", {"ien", NULL}, 0},
+    {"issez", {"ir", NULL}, 0},
+    {"eriez", {"er", NULL}, 0},
+    {"erais", {"er", NULL}, 0},
+    {"erait", {"er", NULL}, 0},
+    {"erons", {"er", NULL}, 0},
+    {"eront", {"er", NULL}, 0},
+    {"iriez", {"ir", NULL}, 0},
+    {"irais", {"ir", NULL}, 0},
+    {"irait", {"ir", NULL}, 0},
+    {"irons", {"ir", NULL}, 0},
+    {"iront", {"ir", NULL}, 0},
+    {"rions", {"re", "r", NULL}, 0},
+    {"aient", {"er", "re", "ir", "r", NULL}, 0},
+    {"euses", {"eux", "eur", NULL}, 0},
+    {"trice", {"teur", NULL}, 0},
+    {"ienne", {"ien", NULL}, 0},
+    {"onnes", {"on", NULL}, 0},
+    {"ettes", {"et", NULL}, 0},
+    {"elles", {"el", NULL}, 0},
+    {"antes", {"ant", NULL}, 0},
+    {"entes", {"ent", NULL}, 0},
+    {"ement", {"e", "", NULL}, 0},
+    {"erez", {"er", NULL}, 0},
+    {"erai", {"er", NULL}, 0},
+    {"eras", {"er", NULL}, 0},
+    {"irez", {"ir", NULL}, 0},
+    {"irai", {"ir", NULL}, 0},
+    {"iras", {"ir", NULL}, 0},
+    {"riez", {"re", "r", NULL}, 0},
+    {"rais", {"re", "r", NULL}, 0},
+    {"rait", {"re", "r", NULL}, 0},
+    {"rons", {"re", "r", NULL}, 0},
+    {"ront", {"re", "r", NULL}, 0},
+    {"ions", {"er", "re", "ir", "r", NULL}, 0},
+    {"eaux", {"eau", NULL}, 0},
+    {"euse", {"eux", "eur", NULL}, 0},
+    {"ives", {"if", NULL}, 0},
+    {"onne", {"on", NULL}, 0},
+    {"ette", {"et", NULL}, 0},
+    {"elle", {"el", NULL}, 0},
+    {"eres", {"er", NULL}, 0},
+    {"ales", {"al", NULL}, 0},
+    {"ante", {"ant", NULL}, 0},
+    {"ente", {"ent", NULL}, 0},
+    {"ment", {"", "e", NULL}, 0},
+    {"ira", {"ir", NULL}, 0},
+    {"rez", {"re", "r", NULL}, 0},
+    {"rai", {"re", "r", NULL}, 0},
+    {"ras", {"re", "r", NULL}, 0},
+    {"iez", {"er", "re", "ir", "r", NULL}, 0},
+    {"ais", {"er", "re", "ir", "r", NULL}, 0},
+    {"ait", {"er", "re", "ir", "r", NULL}, 0},
+    {"ons", {"er", "re", "ir", "r", NULL}, 0},
+    {"ent", {"er", "ir", "re", NULL}, 0},
+    {"ant", {"er", "re", "ir", "r", NULL}, 0},
+    {"aux", {"al", "ail", NULL}, 0},
+    {"ive", {"if", NULL}, 0},
+    {"ere", {"er", NULL}, 0},
+    {"ale", {"al", NULL}, 0},
+    {"ues", {"u", "re", "oir", NULL}, 0},
+    {"ies", {"ir", "", NULL}, 0},
+    {"ees", {"er", "", NULL}, 0},
+    {"ra", {"re", "r", NULL}, 0},
+    {"ez", {"er", "re", "ir", "r", NULL}, 0},
+    {"ue", {"u", "re", "oir", NULL}, 0},
+    {"us", {"u", "re", "oir", NULL}, 0},
+    {"ie", {"ir", "", NULL}, 0},
+    {"is", {"ir", "", "re", NULL}, 0},
+    {"it", {"ir", "re", NULL}, 0},
+    {"ee", {"er", "", NULL}, 0},
+    {"es", {"", "er", "r", "re", NULL}, 0},
+    {"u", {"re", "oir", NULL}, 0},
+    {"i", {"ir", NULL}, 0},
+    {"e", {"", "er", "r", NULL}, 0},
+    {"s", {"", "er", "re", "ir", NULL}, 0},
+    {"x", {"", NULL}, 0},
+    {"t", {"", "er", "re", "ir", NULL}, 0},
+};
+
+static const SufRule DE_RULES[] = {
+    {"sten", {"", NULL}, 0},
+    {"ster", {"", NULL}, 0},
+    {"stes", {"", NULL}, 0},
+    {"stem", {"", NULL}, 0},
+    {"test", {"en", "n", NULL}, 0},
+    {"ste", {"", NULL}, 0},
+    {"tet", {"en", "n", NULL}, 0},
+    {"ten", {"en", "n", NULL}, 0},
+    {"est", {"en", "n", "", NULL}, 0},
+    {"end", {"en", "n", NULL}, 0},
+    {"nen", {"", NULL}, 0},
+    {"ern", {"", NULL}, 0},
+    {"te", {"en", "n", NULL}, 0},
+    {"en", {"", "e", "en", NULL}, 0},
+    {"er", {"", "e", NULL}, 0},
+    {"em", {"", NULL}, 0},
+    {"es", {"", "e", NULL}, 0},
+    {"st", {"en", "n", "", NULL}, 0},
+    {"et", {"en", "n", NULL}, 0},
+    {"e", {"", "en", "n", NULL}, 0},
+    {"n", {"", "e", NULL}, 0},
+    {"s", {"", NULL}, 0},
+    {"t", {"en", "n", "", NULL}, 0},
+};
+
+static const SufRule ES_RULES[] = {
+    {"abamos", {"ar", NULL}, 1},
+    {"aremos", {"ar", NULL}, 1},
+    {"amente", {"o", "a", NULL}, 0},
+    {"iendo", {"er", "ir", NULL}, 1},
+    {"yendo", {"er", "ir", NULL}, 1},
+    {"abais", {"ar", NULL}, 1},
+    {"iamos", {"er", "ir", NULL}, 1},
+    {"areis", {"ar", NULL}, 1},
+    {"ieron", {"er", "ir", NULL}, 1},
+    {"yeron", {"er", "ir", NULL}, 1},
+    {"mente", {"", NULL}, 0},
+    {"ando", {"ar", NULL}, 1},
+    {"ados", {"ar", NULL}, 1},
+    {"adas", {"ar", NULL}, 1},
+    {"idos", {"er", "ir", NULL}, 1},
+    {"idas", {"er", "ir", NULL}, 1},
+    {"aban", {"ar", NULL}, 1},
+    {"abas", {"ar", NULL}, 1},
+    {"iais", {"er", "ir", NULL}, 1},
+    {"aran", {"ar", "", NULL}, 1},
+    {"aras", {"ar", "", NULL}, 1},
+    {"aron", {"ar", NULL}, 1},
+    {"aste", {"ar", NULL}, 1},
+    {"iste", {"er", "ir", NULL}, 1},
+    {"amos", {"ar", "er", "ir", NULL}, 1},
+    {"emos", {"ar", "er", "ir", NULL}, 1},
+    {"imos", {"ar", "er", "ir", NULL}, 1},
+    {"ones", {"on", NULL}, 0},
+    {"itos", {"o", NULL}, 0},
+    {"itas", {"a", NULL}, 0},
+    {"ado", {"ar", NULL}, 1},
+    {"ada", {"ar", NULL}, 1},
+    {"ido", {"er", "ir", NULL}, 1},
+    {"ida", {"er", "ir", NULL}, 1},
+    {"aba", {"ar", NULL}, 1},
+    {"ian", {"er", "ir", NULL}, 1},
+    {"ias", {"er", "ir", NULL}, 1},
+    {"ara", {"ar", "", NULL}, 1},
+    {"ais", {"ar", "er", "ir", NULL}, 1},
+    {"eis", {"ar", "er", "ir", NULL}, 1},
+    {"ces", {"z", "", NULL}, 0},
+    {"ora", {"or", NULL}, 0},
+    {"ito", {"o", "a", "", NULL}, 0},
+    {"ita", {"a", "o", "", NULL}, 0},
+    {"ia", {"er", "ir", "", NULL}, 1},
+    {"io", {"er", "ir", NULL}, 1},
+    {"yo", {"er", "ir", NULL}, 1},
+    {"an", {"ar", "er", "ir", "", NULL}, 1},
+    {"en", {"ar", "er", "ir", "", NULL}, 1},
+    {"es", {"", "e", "ar", "er", "ir", NULL}, 1},
+    {"as", {"a", "o", "", "ar", "er", "ir", NULL}, 1},
+    {"os", {"o", "", NULL}, 0},
+    {"a", {"o", "", "ar", "er", "ir", NULL}, 1},
+    {"e", {"ar", "er", "ir", "", "o", NULL}, 1},
+    {"o", {"ar", "er", "ir", "", NULL}, 1},
+    {"i", {"er", "ir", NULL}, 1},
+    {"s", {"", NULL}, 0},
+};
+
+static const SufRule HU_RULES[] = {
+    {"okkent", {"", "a", "e", NULL}, 0},
+    {"ekkent", {"", "a", "e", NULL}, 0},
+    {"akkent", {"", "a", "e", NULL}, 0},
+    {"okban", {"", "a", "e", NULL}, 0},
+    {"okben", {"", "a", "e", NULL}, 0},
+    {"okbol", {"", "a", "e", NULL}, 0},
+    {"okrol", {"", "a", "e", NULL}, 0},
+    {"okhoz", {"", "a", "e", NULL}, 0},
+    {"okhez", {"", "a", "e", NULL}, 0},
+    {"oktol", {"", "a", "e", NULL}, 0},
+    {"oknak", {"", "a", "e", NULL}, 0},
+    {"oknek", {"", "a", "e", NULL}, 0},
+    {"okval", {"", "a", "e", NULL}, 0},
+    {"okvel", {"", "a", "e", NULL}, 0},
+    {"okert", {"", "a", "e", NULL}, 0},
+    {"ekban", {"", "a", "e", NULL}, 0},
+    {"ekben", {"", "a", "e", NULL}, 0},
+    {"ekbol", {"", "a", "e", NULL}, 0},
+    {"ekrol", {"", "a", "e", NULL}, 0},
+    {"ekhoz", {"", "a", "e", NULL}, 0},
+    {"ekhez", {"", "a", "e", NULL}, 0},
+    {"ektol", {"", "a", "e", NULL}, 0},
+    {"eknak", {"", "a", "e", NULL}, 0},
+    {"eknek", {"", "a", "e", NULL}, 0},
+    {"ekval", {"", "a", "e", NULL}, 0},
+    {"ekvel", {"", "a", "e", NULL}, 0},
+    {"ekert", {"", "a", "e", NULL}, 0},
+    {"akban", {"", "a", "e", NULL}, 0},
+    {"akben", {"", "a", "e", NULL}, 0},
+    {"akbol", {"", "a", "e", NULL}, 0},
+    {"akrol", {"", "a", "e", NULL}, 0},
+    {"akhoz", {"", "a", "e", NULL}, 0},
+    {"akhez", {"", "a", "e", NULL}, 0},
+    {"aktol", {"", "a", "e", NULL}, 0},
+    {"aknak", {"", "a", "e", NULL}, 0},
+    {"aknek", {"", "a", "e", NULL}, 0},
+    {"akval", {"", "a", "e", NULL}, 0},
+    {"akvel", {"", "a", "e", NULL}, 0},
+    {"akert", {"", "a", "e", NULL}, 0},
+    {"kkent", {"", "a", "e", NULL}, 0},
+    {"jatok", {"", "a", "e", "ik", NULL}, 0},
+    {"jetek", {"", "a", "e", "ik", NULL}, 0},
+    {"tatok", {"", "ik", "a", "e", NULL}, 0},
+    {"janak", {"", "ik", "a", "e", NULL}, 0},
+    {"jenek", {"", "ik", "a", "e", NULL}, 0},
+    {"abban", {"", NULL}, 0},
+    {"ebben", {"", NULL}, 0},
+    {"okba", {"", "a", "e", NULL}, 0},
+    {"okbe", {"", "a", "e", NULL}, 0},
+    {"okra", {"", "a", "e", NULL}, 0},
+    {"okre", {"", "a", "e", NULL}, 0},
+    {"okon", {"", "a", "e", NULL}, 0},
+    {"oken", {"", "a", "e", NULL}, 0},
+    {"okig", {"", "a", "e", NULL}, 0},
+    {"okul", {"", "a", "e", NULL}, 0},
+    {"okot", {"", "a", "e", NULL}, 0},
+    {"oket", {"", "a", "e", NULL}, 0},
+    {"okat", {"", "a", "e", NULL}, 0},
+    {"ekba", {"", "a", "e", NULL}, 0},
+    {"ekbe", {"", "a", "e", NULL}, 0},
+    {"ekra", {"", "a", "e", NULL}, 0},
+    {"ekre", {"", "a", "e", NULL}, 0},
+    {"ekon", {"", "a", "e", NULL}, 0},
+    {"eken", {"", "a", "e", NULL}, 0},
+    {"ekig", {"", "a", "e", NULL}, 0},
+    {"ekul", {"", "a", "e", NULL}, 0},
+    {"ekot", {"", "a", "e", NULL}, 0},
+    {"eket", {"", "a", "e", NULL}, 0},
+    {"ekat", {"", "a", "e", NULL}, 0},
+    {"akba", {"", "a", "e", NULL}, 0},
+    {"akbe", {"", "a", "e", NULL}, 0},
+    {"akra", {"", "a", "e", NULL}, 0},
+    {"akre", {"", "a", "e", NULL}, 0},
+    {"akon", {"", "a", "e", NULL}, 0},
+    {"aken", {"", "a", "e", NULL}, 0},
+    {"akig", {"", "a", "e", NULL}, 0},
+    {"akul", {"", "a", "e", NULL}, 0},
+    {"akot", {"", "a", "e", NULL}, 0},
+    {"aket", {"", "a", "e", NULL}, 0},
+    {"akat", {"", "a", "e", NULL}, 0},
+    {"kban", {"", "a", "e", NULL}, 0},
+    {"kben", {"", "a", "e", NULL}, 0},
+    {"kbol", {"", "a", "e", NULL}, 0},
+    {"krol", {"", "a", "e", NULL}, 0},
+    {"khoz", {"", "a", "e", NULL}, 0},
+    {"khez", {"", "a", "e", NULL}, 0},
+    {"ktol", {"", "a", "e", NULL}, 0},
+    {"knak", {"", "a", "e", NULL}, 0},
+    {"knek", {"", "a", "e", NULL}, 0},
+    {"kval", {"", "a", "e", NULL}, 0},
+    {"kvel", {"", "a", "e", NULL}, 0},
+    {"kert", {"", "a", "e", NULL}, 0},
+    {"kent", {"", "a", "e", NULL}, 0},
+    {"zzel", {"", "z", NULL}, 0},
+    {"ssal", {"", "s", NULL}, 0},
+    {"ssel", {"", "s", NULL}, 0},
+    {"nnal", {"", "n", NULL}, 0},
+    {"nnel", {"", "n", NULL}, 0},
+    {"llal", {"", "l", NULL}, 0},
+    {"llel", {"", "l", NULL}, 0},
+    {"ggal", {"", "g", NULL}, 0},
+    {"ggel", {"", "g", NULL}, 0},
+    {"tunk", {"", "ik", "a", "e", NULL}, 0},
+    {"anak", {"", "ik", "a", "e", NULL}, 0},
+    {"enek", {"", "ik", "a", "e", NULL}, 0},
+    {"okt", {"", "a", "e", NULL}, 0},
+    {"ekt", {"", "a", "e", NULL}, 0},
+    {"akt", {"", "a", "e", NULL}, 0},
+    {"kba", {"", "a", "e", NULL}, 0},
+    {"kbe", {"", "a", "e", NULL}, 0},
+    {"kra", {"", "a", "e", NULL}, 0},
+    {"kre", {"", "a", "e", NULL}, 0},
+    {"kon", {"", "a", "e", NULL}, 0},
+    {"ken", {"", "a", "e", NULL}, 0},
+    {"kig", {"", "a", "e", NULL}, 0},
+    {"kul", {"", "a", "e", NULL}, 0},
+    {"kot", {"", "a", "e", NULL}, 0},
+    {"ket", {"", "a", "e", NULL}, 0},
+    {"kat", {"", "a", "e", NULL}, 0},
+    {"ban", {"", "a", "e", NULL}, 0},
+    {"ben", {"", "a", "e", NULL}, 0},
+    {"bol", {"", "a", "e", NULL}, 0},
+    {"rol", {"", "a", "e", NULL}, 0},
+    {"hoz", {"", "a", "e", NULL}, 0},
+    {"hez", {"", "a", "e", NULL}, 0},
+    {"tol", {"", "a", "e", NULL}, 0},
+    {"nak", {"", "a", "e", "ik", NULL}, 0},
+    {"nek", {"", "a", "e", "ik", NULL}, 0},
+    {"val", {"", "a", "e", NULL}, 0},
+    {"vel", {"", "a", "e", NULL}, 0},
+    {"ert", {"", "a", "e", NULL}, 0},
+    {"zal", {"", "z", NULL}, 0},
+    {"zel", {"", "z", NULL}, 0},
+    {"sal", {"", "s", NULL}, 0},
+    {"sel", {"", "s", NULL}, 0},
+    {"nal", {"", "n", NULL}, 0},
+    {"nel", {"", "n", NULL}, 0},
+    {"lal", {"", "l", NULL}, 0},
+    {"lel", {"", "l", NULL}, 0},
+    {"gal", {"", "g", NULL}, 0},
+    {"gel", {"", "g", NULL}, 0},
+    {"obb", {"", "a", "e", NULL}, 0},
+    {"ebb", {"", "a", "e", NULL}, 0},
+    {"abb", {"", "a", "e", NULL}, 0},
+    {"unk", {"", "a", "e", "ik", NULL}, 0},
+    {"tok", {"", "a", "e", "ik", NULL}, 0},
+    {"tek", {"", "a", "e", "ik", NULL}, 0},
+    {"juk", {"", "a", "e", "ik", NULL}, 0},
+    {"jak", {"", "a", "e", "ik", NULL}, 0},
+    {"jek", {"", "a", "e", "ik", NULL}, 0},
+    {"asz", {"", "ik", "a", "e", NULL}, 0},
+    {"esz", {"", "ik", "a", "e", NULL}, 0},
+    {"tam", {"", "ik", "a", "e", NULL}, 0},
+    {"tem", {"", "ik", "a", "e", NULL}, 0},
+    {"tal", {"", "ik", "a", "e", NULL}, 0},
+    {"tel", {"", "ik", "a", "e", NULL}, 0},
+    {"ott", {"", "ik", "a", "e", NULL}, 0},
+    {"ett", {"", "ik", "a", "e", NULL}, 0},
+    {"ani", {"", "ik", "a", "e", NULL}, 0},
+    {"eni", {"", "ik", "a", "e", NULL}, 0},
+    {"jon", {"", "ik", "a", "e", NULL}, 0},
+    {"kt", {"", "a", "e", NULL}, 0},
+    {"ba", {"", "a", "e", NULL}, 0},
+    {"be", {"", "a", "e", NULL}, 0},
+    {"ra", {"", "a", "e", NULL}, 0},
+    {"re", {"", "a", "e", NULL}, 0},
+    {"on", {"", "a", "e", NULL}, 0},
+    {"en", {"", "a", "e", NULL}, 0},
+    {"ig", {"", "a", "e", NULL}, 0},
+    {"ul", {"", "a", "e", NULL}, 0},
+    {"ot", {"", "a", "e", NULL}, 0},
+    {"et", {"", "a", "e", NULL}, 0},
+    {"at", {"", "a", "e", NULL}, 0},
+    {"bb", {"", "a", "e", NULL}, 0},
+    {"ok", {"", "a", "e", "ik", NULL}, 0},
+    {"ek", {"", "a", "e", "ik", NULL}, 0},
+    {"ak", {"", "a", "e", "ik", NULL}, 0},
+    {"uk", {"", "a", "e", "ik", NULL}, 0},
+    {"ja", {"", "a", "e", "ik", NULL}, 0},
+    {"je", {"", "a", "e", "ik", NULL}, 0},
+    {"am", {"", "a", "e", "ik", NULL}, 0},
+    {"em", {"", "a", "e", "ik", NULL}, 0},
+    {"om", {"", "a", "e", "ik", NULL}, 0},
+    {"ad", {"", "a", "e", "ik", NULL}, 0},
+    {"ed", {"", "a", "e", "ik", NULL}, 0},
+    {"od", {"", "a", "e", "ik", NULL}, 0},
+    {"ol", {"", "ik", "a", "e", NULL}, 0},
+    {"el", {"", "ik", "a", "e", NULL}, 0},
+    {"sz", {"", "ik", "a", "e", NULL}, 0},
+    {"ni", {"", "ik", "a", "e", NULL}, 0},
+    {"na", {"", "ik", "a", "e", NULL}, 0},
+    {"ne", {"", "ik", "a", "e", NULL}, 0},
+    {"va", {"", "ik", "a", "e", NULL}, 0},
+    {"ve", {"", "ik", "a", "e", NULL}, 0},
+    {"an", {"", "a", "e", NULL}, 0},
+    {"t", {"", "a", "e", "ik", NULL}, 0},
+    {"k", {"", "a", "e", "ik", NULL}, 0},
+    {"o", {"", "ik", "a", "e", NULL}, 0},
+    {"m", {"", "ik", "a", "e", NULL}, 0},
+    {"d", {"", "ik", "a", "e", NULL}, 0},
+};
+
+static const LangInfo LANG_INFO[L_COUNT] = {
+    { NULL, NULL, 0 },
+    { RO_IRREGULAR, RO_RULES, sizeof RO_RULES / sizeof *RO_RULES },
+    { FR_IRREGULAR, FR_RULES, sizeof FR_RULES / sizeof *FR_RULES },
+    { DE_IRREGULAR, DE_RULES, sizeof DE_RULES / sizeof *DE_RULES },
+    { ES_IRREGULAR, ES_RULES, sizeof ES_RULES / sizeof *ES_RULES },
+    { HU_IRREGULAR, HU_RULES, sizeof HU_RULES / sizeof *HU_RULES }
+};
+
+/* Lookup accelerators of the stemmers, built together with the language's
+ * hash tables (lang_build): the suffix rules grouped by the last byte of
+ * their suffix (empty-suffix rules are in every group, original order kept),
+ * and a hash set of the irregular forms. */
+#define RULE_IDX_CAP 4096
+#define IRR_HASH_BITS 11
+#define IRR_HASH_SIZE (1u << IRR_HASH_BITS)
+static unsigned short lang_rule_idx[L_COUNT][RULE_IDX_CAP];
+static unsigned short lang_rule_off[L_COUNT][257];
+static unsigned short lang_irr_tab[L_COUNT][IRR_HASH_SIZE];   /* index + 1 */
+
+static void lang_build_extra(Lang L)
+{
+    const LangInfo *li = &LANG_INFO[L];
+    size_t b, r, n = 0, i;
+    unsigned short *idx = lang_rule_idx[L];
+
+    for (b = 0; b < 256; b++) {
+        lang_rule_off[L][b] = (unsigned short)n;
+        for (r = 0; r < li->nrules; r++) {
+            size_t sl = strlen(li->rules[r].suf);
+
+            if ((sl == 0 || (unsigned char)li->rules[r].suf[sl - 1] == b) &&
+                n < RULE_IDX_CAP)
+                idx[n++] = (unsigned short)r;
+        }
+    }
+    lang_rule_off[L][256] = (unsigned short)n;
+    if (li->irr)
+        for (i = 0; li->irr[i][0]; i++) {
+            unsigned slot = hash_bytes(li->irr[i][0], strlen(li->irr[i][0])) &
+                            (IRR_HASH_SIZE - 1u);
+            int dup = 0;
+
+            while (lang_irr_tab[L][slot]) {
+                if (strcmp(li->irr[lang_irr_tab[L][slot] - 1][0],
+                           li->irr[i][0]) == 0) {
+                    dup = 1;                 /* the first entry wins */
+                    break;
+                }
+                slot = (slot + 1) & (IRR_HASH_SIZE - 1u);
+            }
+            if (!dup)
+                lang_irr_tab[L][slot] = (unsigned short)(i + 1);
+        }
+}
+
+/* The irregular entry of language L for the folded word f[0..len), or NULL
+ * (same result as scanning li->irr with strcmp, first match wins). */
+static const char *const *lang_irr_find(Lang L, const char *f, size_t len)
+{
+    const LangInfo *li = &LANG_INFO[L];
+    unsigned slot = hash_bytes(f, len) & (IRR_HASH_SIZE - 1u);
+
+    while (lang_irr_tab[L][slot]) {
+        const char *const *e = li->irr[lang_irr_tab[L][slot] - 1];
+
+        if (strlen(e[0]) == len && memcmp(e[0], f, len) == 0)
+            return e;
+        slot = (slot + 1) & (IRR_HASH_SIZE - 1u);
+    }
+    return NULL;
+}
+
+static const BasicWord *lang_alt(Lang L, const char *stem, size_t sl,
+                                 const char *add)
+{
+    if (L == L_RO)
+        return ro_try_alt(stem, sl, add);
+    if (L == L_ES)
+        return es_try_alt(stem, sl, add);
+    return NULL;
+}
+
+/* Suffix stripping on a folded word `f`: for every rule whose suffix the
+ * word ends with, the stem + each replacement is looked up. */
+static const BasicWord *lang_stem_lookup(Lang L, const char *f, size_t len)
+{
+    const LangInfo *li = &LANG_INFO[L];
+    const unsigned short *bk;
+    size_t bi, be, k;
+
+    if (len == 0)
+        return NULL;
+    /* only the rules whose suffix ends with the last byte of the word (and
+     * the empty-suffix rules), in their original order */
+    bk = lang_rule_idx[L];
+    bi = lang_rule_off[L][(unsigned char)f[len - 1]];
+    be = lang_rule_off[L][(unsigned char)f[len - 1] + 1];
+    for (; bi < be; bi++) {
+        const SufRule *ru = &li->rules[bk[bi]];
+        size_t sl = strlen(ru->suf), stem;
+
+        if (len < sl + 2 || (sl == 0 && len < 3))
+            continue;
+        if (sl && memcmp(f + len - sl, ru->suf, sl) != 0)
+            continue;
+        stem = len - sl;
+        for (k = 0; ru->rep[k]; k++) {            /* pass 1: plain stem */
+            const BasicWord *bw = lang_try(L, f, stem, ru->rep[k]);
+            if (bw)
+                return bw;
+        }
+        if (!ru->alt)
+            continue;
+        for (k = 0; ru->rep[k]; k++) {            /* pass 2: stem alternations */
+            const BasicWord *bw = lang_alt(L, f, stem, ru->rep[k]);
+            if (bw)
+                return bw;
+        }
+    }
+    return NULL;
+}
+
+/* Folded word -> entry: dictionary form (*q = 2), irregular form or suffix
+ * stripping (*q = 1). */
+static const BasicWord *lang_resolve_fold(Lang L, const char *fold, size_t fl,
+                                          int *q)
+{
+    const char *const *ie;
+    const BasicWord *bw;
+
+    bw = lang_lookup(L, lang_fold_table[L], fold, fl, 1);
+    if (bw) {
+        *q = 2;
+        return bw;
+    }
+    *q = 1;
+    ie = lang_irr_find(L, fold, fl);                  /* irregular forms */
+    if (ie) {
+        bw = lang_lookup_any(L, ie[1]);
+        if (bw)
+            return bw;
+    }
+    return lang_stem_lookup(L, fold, fl);             /* suffix stripping */
+}
+
+/* German compounds: Wasserhahn = Wasser + Hahn. The last part (the head) is
+ * returned; the first part may carry a linking s / n / e / es / en / er. */
+static const BasicWord *de_compound(const char *f, size_t fl)
+{
+    size_t cut;
+
+    if (fl < 7)
+        return NULL;
+    for (cut = fl - 3; cut >= 3; cut--) {
+        static const char *const LINK[] = { "", "s", "n", "e", "es", "en", "er" };
+        const BasicWord *head;
+        size_t k;
+        int q;
+
+        head = lang_resolve_fold(L_DE, f + cut, fl - cut, &q);
+        if (!head)
+            continue;
+        for (k = 0; k < sizeof LINK / sizeof *LINK; k++) {
+            size_t ll = strlen(LINK[k]);
+
+            if (cut < 3 + ll || memcmp(f + cut - ll, LINK[k], ll) != 0)
+                continue;
+            if (lang_lookup(L_DE, lang_fold_table[L_DE], f, cut - ll, 1))
+                return head;
+        }
+    }
+    return NULL;
+}
+
+/* Language specific last attempts. */
+static const BasicWord *lang_fallback(Lang L, const char *f, size_t fl, int *q)
+{
+    const BasicWord *bw;
+
+    if (L == L_DE) {
+        char v[64];
+        size_t i, o = 0;
+        int changed = 0;
+
+        if (fl > 5 && f[0] == 'g' && f[1] == 'e') {    /* gemacht, gesehen */
+            bw = lang_stem_lookup(L_DE, f + 2, fl - 2);
+            if (bw)
+                return bw;
+        }
+        for (i = 0; i < fl && o + 1 < sizeof v; i++) { /* ae oe ue -> a o u */
+            if (i + 1 < fl && f[i + 1] == 'e' &&
+                (f[i] == 'a' || f[i] == 'o' || f[i] == 'u') &&
+                !(f[i] == 'u' && i > 0 && f[i - 1] == 'q')) {
+                v[o++] = f[i];
+                i++;
+                changed = 1;
+            } else {
+                v[o++] = f[i];
+            }
+        }
+        v[o] = '\0';
+        if (changed) {
+            bw = lang_resolve_fold(L_DE, v, o, q);
+            if (bw)
+                return bw;
+            if (o > 6) {
+                bw = de_compound(v, o);
+                if (bw)
+                    return bw;
+            }
+        }
+        return de_compound(f, fl);
+    }
+    if (L == L_HU && fl > 6 && memcmp(f, "leg", 3) == 0)   /* legnagyobb */
+        return lang_resolve_fold(L_HU, f + 3, fl - 3, q);
+    return NULL;
+}
+
 /* quality (optional): 2 = dictionary form (with or without diacritics),
- * 1 = found through irregular table / stemming. */
-static const BasicWord *find_word_ro(const char *w, size_t len, int *quality)
+ * 1 = found through irregular table / stemming / compound splitting. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define PC_TLS _Thread_local
+#elif defined(__GNUC__)
+#define PC_TLS __thread
+#elif defined(_MSC_VER)
+#define PC_TLS __declspec(thread)
+#else
+#define PC_TLS
+#endif
+
+/* Memo of find_word_lang(): the result is a pure function of (language,
+ * written token), and the same words come back all the time (function words,
+ * the same word tried by the five detectors, a word seen again in the next
+ * phrase), so the last results are kept in a small direct-mapped cache
+ * (per thread). Tokens longer than MEMO_KEY_MAX bytes are not cached. */
+#define MEMO_BITS    11
+#define MEMO_SIZE    (1u << MEMO_BITS)
+#define MEMO_KEY_MAX 40
+typedef struct {
+    unsigned       h;
+    unsigned short idx1;        /* dictionary entry + 1, 0 = not found */
+    unsigned char  len, L, q;   /* len == 0: slot unused               */
+    char           key[MEMO_KEY_MAX];
+} LangMemo;
+static PC_TLS LangMemo lang_memo[MEMO_SIZE];
+
+static const BasicWord *find_word_lang_slow(Lang L, const char *w, size_t len,
+                                            int *quality);
+
+static const BasicWord *find_word_lang(Lang L, const char *w, size_t len,
+                                       int *quality)
+{
+    unsigned h, x;
+    LangMemo *m, *m1;
+    const BasicWord *bw;
+    int q = 0;
+
+    if (L == L_EN || len == 0 || len > MEMO_KEY_MAX)
+        return find_word_lang_slow(L, w, len, quality);
+    h = hash_bytes(w, len) ^ ((unsigned)L * 0x9E3779B9u);
+    x = h;                                 /* murmur3 finalizer: the low  */
+    x ^= x >> 16;                          /* bits of FNV alone are weak  */
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16;
+    m = &lang_memo[x & (MEMO_SIZE - 1u)];
+    m1 = &lang_memo[(x & (MEMO_SIZE - 1u)) ^ 1u];      /* 2-way */
+    if (!(m->len == len && m->L == (unsigned char)L && m->h == h &&
+          memcmp(m->key, w, len) == 0)) {
+        if (m1->len == len && m1->L == (unsigned char)L && m1->h == h &&
+            memcmp(m1->key, w, len) == 0) {
+            m = m1;
+        } else {
+            LangMemo tmp;
+
+            bw = find_word_lang_slow(L, w, len, &q);
+            *m1 = *m;                      /* the old entry becomes way 2 */
+            tmp.h = h;
+            tmp.len = (unsigned char)len;
+            tmp.L = (unsigned char)L;
+            tmp.q = (unsigned char)q;
+            tmp.idx1 = bw ? (unsigned short)(bw - english_words + 1) : 0;
+            memcpy(tmp.key, w, len);
+            *m = tmp;
+            if (quality)
+                *quality = q;
+            return bw;
+        }
+    }
+    if (quality)
+        *quality = m->q;
+    return m->idx1 ? &english_words[m->idx1 - 1] : NULL;
+}
+
+static const BasicWord *find_word_lang_slow(Lang L, const char *w, size_t len,
+                                            int *quality)
 {
     char norm[64], fold[64];
-    size_t nl, fl, i;
+    size_t nl, fl;
     const BasicWord *bw;
+    int q = 0;
 
     if (quality)
         *quality = 0;
-    if (!ro_ready)
-        ro_build();
+    if (L == L_EN)
+        return find_word_en_q(w, len, quality);
+    if (!lang_ready[L])
+        lang_build(L);
     if (len == 0 || len >= 60)
         return NULL;
-    nl = ro_normalize(w, len, norm, sizeof norm, 0);
-    fl = ro_normalize(w, len, fold, sizeof fold, 1);
+    nl = lang_normalize(w, len, norm, sizeof norm, 0);
+    fl = lang_normalize(w, len, fold, sizeof fold, 1);
     if (!nl || !fl)
         return NULL;
 
-    bw = ro_lookup(ro_exact_table, norm, nl, 0);        /* 1. exact spelling */
-    if (!bw)
-        bw = ro_lookup(ro_fold_table, fold, fl, 1);     /* 2. ignoring diacritics */
+    bw = lang_lookup(L, lang_exact_table[L], norm, nl, 0);   /* exact spelling */
     if (bw) {
         if (quality)
             *quality = 2;
         return bw;
     }
-    for (i = 0; RO_IRREGULAR[i][0]; i++)               /* 3. irregular forms */
-        if (strcmp(fold, RO_IRREGULAR[i][0]) == 0) {
-            bw = ro_lookup_any(RO_IRREGULAR[i][1]);
-            if (bw && quality)
-                *quality = 1;
-            return bw;
+    if (L == L_DE) {                    /* große must not become Größe */
+        size_t k;
+        for (k = 0; k < len && (unsigned char)w[k] < 0x80; k++)
+            ;
+        if (k < len && lang_lookup(L, lang_fold_table[L], fold, fl, 1)) {
+            bw = lang_stem_lookup(L, fold, fl);     /* inflection of a shorter word */
+            if (!bw) {
+                const char *const *ie = lang_irr_find(L, fold, fl);
+                if (ie)
+                    bw = lang_lookup_any(L, ie[1]);
+            }
+            if (bw) {
+                if (quality)
+                    *quality = 1;
+                return bw;
+            }
         }
-    bw = ro_stem_lookup(fold, fl);                      /* 4. suffix stripping */
+    }
+    bw = lang_resolve_fold(L, fold, fl, &q);                 /* the rest */
+    if (!bw)
+        bw = lang_fallback(L, fold, fl, &q);
     if (bw && quality)
-        *quality = 1;
+        *quality = q;
     return bw;
 }
 
@@ -703,6 +1828,8 @@ static int is_tok_cp(unsigned cp)
     return is_letter_cp(cp) || (cp >= '0' && cp <= '9');
 }
 
+/* hyphens: bit 0 = a hyphen between letters joins them into one token,
+ * bit 1 = so does an apostrophe (l'homme, aujourd'hui). */
 static int next_token(const char **pp, const char *end, int hyphens,
                       const char **tok, size_t *tlen)
 {
@@ -728,11 +1855,13 @@ static int next_token(const char **pp, const char *end, int hyphens,
         cp = utf8_decode(p, (size_t)(end - p), &l);
         if (is_tok_cp(cp))
             continue;
-        if (hyphens && cp == '-' && p + 1 < end) {
+        if ((((hyphens & 1) && cp == '-') ||
+             ((hyphens & 2) && (cp == '\'' || cp == 0x2019))) &&
+            p + l < end) {
             int l2;
-            unsigned cp2 = utf8_decode(p + 1, (size_t)(end - (p + 1)), &l2);
+            unsigned cp2 = utf8_decode(p + l, (size_t)(end - (p + l)), &l2);
             if (is_tok_cp(cp2)) {
-                p += 1;
+                p += l;
                 cp = cp2;
                 l = l2;
                 continue;
@@ -751,71 +1880,174 @@ static int next_token(const char **pp, const char *end, int hyphens,
 
 static void fold_key(const char *t, char *key, size_t cap);
 
-/* Words that exist only in Romanian (not in English), so they settle the
- * language of a short phrase where ambiguous words ("am", "net", "are") tie. */
-static const char *const RO_MARKER_WORDS[] = {
-    "nu", "nici", "foarte", "pentru", "acasa", "daca", "dupa", "multumesc"
+/* Words that exist in only one language (not in English, and in no other
+ * supported one), so they settle the language of a short phrase where
+ * ambiguous words ("am", "net", "are") tie. Folded, lowercase. */
+static const char *const MARKER_WORDS[L_COUNT][32] = {
+    { NULL },
+    { "nu", "nici", "foarte", "pentru", "acasa", "daca", "dupa", "multumesc", NULL },
+    { "le", "les", "une", "des", "est", "dans", "pour", "avec", "pas", "qui",
+      "sont", "mais", "nous", "vous", "je", "il", "elle", "cette", "bonjour",
+      "merci", "oui", NULL },
+    { "der", "das", "und", "ist", "nicht", "ich", "mit", "auf", "zu", "von",
+      "auch", "sich", "aber", "wir", "bitte", "danke", "nein", "kein", "keine",
+      "eine", "einen", "haben", "sind", "werden", NULL },
+    { "los", "las", "una", "que", "por", "para", "con", "pero", "muy", "como",
+      "esta", "estoy", "tengo", "hay", "gracias", "hola", "buenos", "buenas",
+      "usted", "tambien", "quiero", NULL },
+    { "egy", "nem", "hogy", "az", "es", "vagyok", "mar", "ez", "csak", "kerem",
+      "koszonom", "szeretnek", "szia", "nincs", "volt", "lesz", "kell",
+      "szeretnem", "nagyon", "igen", NULL }
 };
 
-static int is_ro_marker(const char *tok, size_t tl)
+/* Folded key of a token for the marker lists (the same for every language):
+ * returns 0 when the token cannot be a marker word (empty or too long). */
+static int marker_key(const char *tok, size_t tl, char key[24])
 {
-    char buf[24], key[24];
-    size_t i;
+    char buf[24];
 
     if (tl == 0 || tl >= sizeof buf)
         return 0;
     memcpy(buf, tok, tl);
     buf[tl] = '\0';
-    fold_key(buf, key, sizeof key);
-    for (i = 0; i < sizeof RO_MARKER_WORDS / sizeof *RO_MARKER_WORDS; i++)
-        if (strcmp(key, RO_MARKER_WORDS[i]) == 0)
+    fold_key(buf, key, 24);
+    {   /* fold_key only knows Romanian letters: fold the rest as well */
+        char k2[24];
+        if (lang_normalize(buf, tl, k2, sizeof k2, 1))
+            memcpy(key, k2, strlen(k2) + 1);
+    }
+    return 1;
+}
+
+static int is_marker_key(Lang L, const char *key)
+{
+    size_t i;
+
+    if (L == L_EN)
+        return 0;
+    for (i = 0; MARKER_WORDS[L][i]; i++)
+        if (strcmp(key, MARKER_WORDS[L][i]) == 0)
             return 1;
     return 0;
 }
 
+/* French elision: l' d' j' n' m' s' c' t' qu' + letter, the apostrophe
+ * preceded by a non-letter or by the previous word's end only when the
+ * elided word is that short (so "don't" and "o'clock" do not count). */
+static int count_fr_elisions(const char *phrase, const char *end)
+{
+    const char *q;
+    int n = 0;
+
+    for (q = phrase; q < end; q++) {
+        size_t al;
+        unsigned char before, nx;
+        int ok = 0;
+
+        if (*q == '\'' )
+            al = 1;
+        else if ((unsigned char)q[0] == 0xE2 && q + 2 < end &&
+                 (unsigned char)q[1] == 0x80 && (unsigned char)q[2] == 0x99)
+            al = 3;
+        else
+            continue;
+        if (q == phrase || q + al >= end)
+            continue;
+        nx = (unsigned char)q[al];
+        if (!(is_letter((char)nx) || nx >= 0x80))
+            continue;
+        before = (unsigned char)q[-1];
+        if (strchr("ldjnmsctLDJNMSCT", (char)before) &&
+            (q - 1 == phrase || !(is_letter(q[-2]) || (unsigned char)q[-2] >= 0x80)))
+            ok = 1;
+        else if ((before == 'u' || before == 'U') && q - 2 >= phrase &&
+                 (q[-2] == 'q' || q[-2] == 'Q') &&
+                 (q - 2 == phrase || !is_letter(q[-3])))
+            ok = 1;
+        if (ok)
+            n++;
+    }
+    return n;
+}
+
+static int compound_number(Lang L, const char *tok, size_t tl);
+static int compound_number_f(Lang L, const char *f, size_t fl);
+
 const char *phrase_detect_language(const char *phrase)
 {
-    int en = 0, ro = 0;
+    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu" };
+    int sc[L_COUNT] = { 0 };
     const char *p, *end, *tok, *q;
     size_t tl;
+    int best = 0, L;
 
     if (!phrase)
         return "en";
-    if (!ro_ready)
-        ro_build();
     end = phrase + strlen(phrase);
     p = phrase;
     while (next_token(&p, end, 0, &tok, &tl)) {
         size_t i = 0;
-        int ascii = 1, strong = 0, weak = 0, q;
+        int ascii = 1, qv;
 
         if (has_digit(tok, tl))
             continue;                          /* numbers say nothing */
 
-        while (i < tl) {                       /* Romanian-only letters? */
+        while (i < tl) {                       /* letters of one language */
             int l;
             unsigned cp = lower_cp(utf8_decode(tok + i, tl - i, &l));
             i += (size_t)l;
             if (cp >= 0x80)
                 ascii = 0;
-            if (cp == 0x103 || cp == 0x219 || cp == 0x21B)
-                strong = 1;                    /* ă ș ț */
-            else if (cp == 0xE2 || cp == 0xEE)
-                weak = 1;                      /* â î (also in French) */
+            switch (cp) {
+            case 0x103: case 0x219: case 0x21B:   /* ă ș ț */
+                sc[L_RO] += 3; break;
+            case 0xE2:                             /* â */
+                sc[L_RO] += 1; break;
+            case 0xEE:                             /* î */
+                sc[L_RO] += 1; sc[L_FR] += 1; break;
+            case 0xE0: case 0xE8: case 0xEA: case 0xEB: case 0xEF: case 0xF4:
+            case 0xFB: case 0xF9: case 0xE7: case 0x153: case 0xFF:
+                sc[L_FR] += 1; break;              /* à è ê ë ï ô û ù ç œ ÿ */
+            case 0xDF:                             /* ß */
+                sc[L_DE] += 3; break;
+            case 0xE4:                             /* ä */
+                sc[L_DE] += 1; break;
+            case 0xF6: case 0xFC:                  /* ö ü */
+                sc[L_DE] += 1; sc[L_HU] += 1; break;
+            case 0xF1:                             /* ñ */
+                sc[L_ES] += 3; break;
+            case 0x151: case 0x171:                /* ő ű */
+                sc[L_HU] += 4; break;
+            }
         }
-        ro += strong ? 3 : weak ? 1 : 0;
-        if (is_ro_marker(tok, tl))
-            ro += 2;
 
         if (ascii && tl < 32) {
             if (lookup_exact(tok, tl))
-                en += 2;
+                sc[L_EN] += 2;
             else if (find_word_en(tok, tl))
-                en += 1;
+                sc[L_EN] += 1;
         }
-        if (find_word_ro(tok, tl, &q))
-            ro += q == 2 ? 2 : 1;
+        {
+            char fb[64];
+            size_t fbl = lang_normalize(tok, tl, fb, sizeof fb, 1);
+            char mk[24];
+            int has_mk = marker_key(tok, tl, mk);
+
+            for (L = L_RO; L < L_COUNT; L++) {
+                if (find_word_lang((Lang)L, tok, tl, &qv))
+                    sc[L] += qv == 2 ? 2 : 1;
+                if (has_mk && is_marker_key((Lang)L, mk))
+                    sc[L] += 2;
+                if (fbl && compound_number_f((Lang)L, fb, fbl) > 0)   /* huszonegy ... */
+                    sc[L] += 2;
+            }
+        }
     }
+    for (q = phrase; q + 1 < end; q++)         /* ¿ ¡ open Spanish questions */
+        if ((unsigned char)q[0] == 0xC2 &&
+            ((unsigned char)q[1] == 0xBF || (unsigned char)q[1] == 0xA1))
+            sc[L_ES] += 4;
+    sc[L_FR] += 3 * count_fr_elisions(phrase, end);
     /* Romanian elisions: a lone n / m / s / l glued with a hyphen to a word
      * that starts with a vowel ("n-am", "m-am", "s-a", "l-am") */
     for (q = phrase; q + 2 < end; q++) {
@@ -830,9 +2062,12 @@ const char *phrase_detect_language(const char *phrase)
             (after >= 0x80 || after == 'a' || after == 'e' || after == 'i' ||
              after == 'o' || after == 'u' || after == 'A' || after == 'E' ||
              after == 'I' || after == 'O' || after == 'U'))
-            ro += 3;      /* vowel next: n-am, m-a, s-au (not "s-curve") */
+            sc[L_RO] += 3;  /* vowel next: n-am, m-a, s-au (not "s-curve") */
     }
-    return ro > en ? "ro" : "en";
+    for (L = 1; L < L_COUNT; L++)              /* English wins ties */
+        if (sc[L] > sc[best])
+            best = L;
+    return CODE[best];
 }
 
 static int lang_is(const char *s, const char *code)
@@ -841,33 +2076,29 @@ static int lang_is(const char *s, const char *code)
            (s[2] == '\0' || s[2] == '-' || s[2] == '_');
 }
 
+static Lang lang_from_code(const char *s)
+{
+    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu" };
+    int L;
+
+    for (L = 0; L < L_COUNT; L++)
+        if (lang_is(s, CODE[L]))
+            return (Lang)L;
+    return L_EN;                               /* "en" and anything unknown */
+}
+
 static Lang resolve_lang(const char *phrase, const char *lang)
 {
     if (!lang || (lower(lang[0]) == 'a' && word_equals(lang, strlen(lang), "auto")))
-        return strcmp(phrase_detect_language(phrase), "ro") == 0 ? L_RO : L_EN;
+        return lang_from_code(phrase_detect_language(phrase));
     if (lang[0] == '\0')
         return L_EN;
-    if (lang_is(lang, "ro"))
-        return L_RO;
-    return L_EN;                               /* "en" and anything unknown */
+    return lang_from_code(lang);
 }
 
 /* ====================================================================== */
 /*  Curves                                                                */
 /* ====================================================================== */
-
-static Point catmull_rom(Point p0, Point p1, Point p2, Point p3, double t)
-{
-    double t2 = t * t, t3 = t2 * t;
-    Point r;
-    r.x = 0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * t +
-                 (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 +
-                 (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-    r.y = 0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * t +
-                 (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 +
-                 (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-    return r;
-}
 
 /* ---------- word collection (shared) ---------- */
 
@@ -889,6 +2120,19 @@ static int is_stopword(const char *w)
         if (word_equals(w, strlen(w), STOPWORDS[i]))
             return 1;
     return 0;
+}
+
+/* Per dictionary entry facts that never change, computed on first use:
+ * 0 = not computed yet, else bit 0 = computed, bit 1 = stop word. */
+static unsigned char entry_stop[ENGLISH_WORD_COUNT];
+
+static int entry_is_stopword(const BasicWord *bw)
+{
+    unsigned char *e = &entry_stop[bw - english_words];
+
+    if (!*e)
+        *e = (unsigned char)(1 | (is_stopword(bw->word) ? 2 : 0));
+    return (*e & 2) != 0;
 }
 
 /* Importance weight of a dictionary entry (see CURVE_WEIGHT_* in the header). */
@@ -919,7 +2163,21 @@ static const char *const DOMAIN_NAMES[] = {
  * dictionary (see CURVE_UNKNOWN_PENALTY). */
 #define DOMAIN_UNKNOWN 255
 
+static unsigned char word_domain_slow(const BasicWord *bw);
+
+/* word_domain() result per entry + 1 (0 = not computed yet). */
+static unsigned char entry_dom[ENGLISH_WORD_COUNT];
+
 static unsigned char word_domain(const BasicWord *bw)
+{
+    unsigned char *e = &entry_dom[bw - english_words];
+
+    if (!*e)
+        *e = (unsigned char)(word_domain_slow(bw) + 1);
+    return (unsigned char)(*e - 1);
+}
+
+static unsigned char word_domain_slow(const BasicWord *bw)
 {
     size_t i;
 
@@ -1001,7 +2259,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     unsigned char dm, kd, pm;
     char *ws;
 
-    if (c->err || (bw && skip_stop && is_stopword(bw->word)))
+    if (c->err || (bw && skip_stop && entry_is_stopword(bw)))
         return;
     if (bw) {
         pt.x = bw->x;
@@ -1153,8 +2411,146 @@ static int is_ro_and(const char *t, size_t n)
 {
     char buf[16];
 
-    return ro_normalize(t, n, buf, sizeof buf, 1) == 2 && buf[0] == 's' &&
+    return lang_normalize(t, n, buf, sizeof buf, 1) == 2 && buf[0] == 's' &&
            buf[1] == 'i';
+}
+
+/* Connector word of compound numerals: Romanian "si", French "et",
+ * Spanish "y". */
+static int is_connector(Lang L, const char *t, size_t n)
+{
+    char buf[16];
+
+    if (L == L_RO)
+        return is_ro_and(t, n);
+    if (!lang_normalize(t, n, buf, sizeof buf, 1))
+        return 0;
+    return (L == L_FR && strcmp(buf, "et") == 0) ||
+           (L == L_ES && strcmp(buf, "y") == 0);
+}
+
+/* Length of the separator (hyphen, apostrophe, typographic apostrophe) at s,
+ * or 0. */
+static size_t sep_len(const char *s, const char *e)
+{
+    if (*s == '-' || *s == '\'')
+        return 1;
+    if (e - s >= 3 && (unsigned char)s[0] == 0xE2 &&
+        (unsigned char)s[1] == 0x80 && (unsigned char)s[2] == 0x99)
+        return 3;
+    return 0;
+}
+
+static int has_sep(const char *t, size_t n)
+{
+    const char *e = t + n;
+
+    for (; t < e; t++)
+        if (sep_len(t, e))
+            return 1;
+    return 0;
+}
+
+/* One written-out numeral of 21..99 that is a single token: German
+ * "einundzwanzig", Hungarian "huszonegy", Spanish "veintidos", French
+ * "vingt-deux" / "quatre-vingt-dix-sept". Returns the value or 0. */
+static int compound_number_f(Lang L, const char *f, size_t fl);
+
+static int compound_number(Lang L, const char *tok, size_t tl)
+{
+    char f[64];
+    size_t fl = lang_normalize(tok, tl, f, sizeof f, 1);
+
+    if (!fl)
+        return 0;
+    return compound_number_f(L, f, fl);
+}
+
+/* f[0..fl): the token already folded (lang_normalize(..., fold = 1)). */
+static int compound_number_f(Lang L, const char *f, size_t fl)
+{
+    size_t i, k;
+
+    if (L == L_DE) {
+        static const struct { const char *w; int v; } U[] = {
+            {"ein", 1}, {"zwei", 2}, {"drei", 3}, {"vier", 4}, {"funf", 5},
+            {"sechs", 6}, {"sieben", 7}, {"acht", 8}, {"neun", 9} };
+        static const struct { const char *w; int v; } T[] = {
+            {"zwanzig", 20}, {"dreissig", 30}, {"vierzig", 40}, {"funfzig", 50},
+            {"sechzig", 60}, {"siebzig", 70}, {"achtzig", 80}, {"neunzig", 90} };
+
+        for (i = 0; i < 9; i++) {
+            size_t ul = strlen(U[i].w);
+            if (fl > ul + 3 && memcmp(f, U[i].w, ul) == 0 &&
+                memcmp(f + ul, "und", 3) == 0)
+                for (k = 0; k < 8; k++)
+                    if (strlen(T[k].w) == fl - ul - 3 &&
+                        memcmp(f + ul + 3, T[k].w, fl - ul - 3) == 0)
+                        return T[k].v + U[i].v;
+        }
+    } else if (L == L_HU) {
+        static const struct { const char *w; int v; } T[] = {
+            {"huszon", 20}, {"harminc", 30}, {"negyven", 40}, {"otven", 50},
+            {"hatvan", 60}, {"hetven", 70}, {"nyolcvan", 80}, {"kilencven", 90} };
+        static const struct { const char *w; int v; } U[] = {
+            {"egy", 1}, {"ketto", 2}, {"harom", 3}, {"negy", 4}, {"ot", 5},
+            {"hat", 6}, {"het", 7}, {"nyolc", 8}, {"kilenc", 9} };
+
+        for (i = 0; i < 8; i++) {
+            size_t tl2 = strlen(T[i].w);
+            if (fl > tl2 && memcmp(f, T[i].w, tl2) == 0)
+                for (k = 0; k < 9; k++)
+                    if (strlen(U[k].w) == fl - tl2 &&
+                        memcmp(f + tl2, U[k].w, fl - tl2) == 0)
+                        return T[i].v + U[k].v;
+        }
+    } else if (L == L_ES) {
+        static const struct { const char *w; int v; } U[] = {
+            {"un", 1}, {"uno", 1}, {"dos", 2}, {"tres", 3}, {"cuatro", 4},
+            {"cinco", 5}, {"seis", 6}, {"siete", 7}, {"ocho", 8}, {"nueve", 9} };
+
+        if (fl > 6 && memcmp(f, "veinti", 6) == 0)
+            for (k = 0; k < 10; k++)
+                if (strlen(U[k].w) == fl - 6 && memcmp(f + 6, U[k].w, fl - 6) == 0)
+                    return 20 + U[k].v;
+    } else if (L == L_FR && memchr(f, '-', fl)) {
+        int v[8], n = 0, base, idx, m, total;
+        const char *s = f, *fe = f + fl;
+
+        while (s < fe && n < 8) {
+            const char *h = memchr(s, '-', (size_t)(fe - s));
+            size_t pl = h ? (size_t)(h - s) : (size_t)(fe - s);
+            int qq = 0, val;
+
+            if (pl == 2 && memcmp(s, "et", 2) == 0) {
+                s += pl + 1;
+                continue;
+            }
+            val = numeral_value(find_word_lang(L_FR, s, pl, &qq));
+            if (val < 0)
+                return 0;
+            v[n++] = val;
+            s += pl + 1;
+        }
+        if (n >= 2 && v[0] == 4 && v[1] == 20) {
+            base = 80;
+            idx = 2;
+        } else if (n >= 2 && is_tens(v[0]) && v[0] <= 60) {
+            base = v[0];
+            idx = 1;
+        } else {
+            return 0;
+        }
+        m = n - idx;
+        if (m == 1 && v[idx] >= 1 && v[idx] <= (base >= 60 ? 19 : 9))
+            total = base + v[idx];
+        else if (m == 2 && v[idx] == 10 && v[idx + 1] >= 1 && v[idx + 1] <= 9)
+            total = base + 10 + v[idx + 1];
+        else
+            return 0;
+        return total <= 100 ? total : 0;
+    }
+    return 0;
 }
 
 /* Splits phrase into words, looks them up and fills *c (points, weights,
@@ -1209,8 +2605,9 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
     } else {
         const char *end = phrase + strlen(phrase), *tok;
         size_t tl;
+        int tf = lang == L_RO ? 1 : 3;           /* token joiners (see next_token) */
 
-        while (next_token(&p, end, 1, &tok, &tl)) {
+        while (next_token(&p, end, tf, &tok, &tl)) {
             int q = 0, isnum = 0, v;
             const BasicWord *bw;
 
@@ -1221,39 +2618,64 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                     continue;
                 }
             }
-            bw = find_word_ro(tok, tl, &q);
+            bw = find_word_lang(lang, tok, tl, &q);
+            if (!bw) {                           /* einundzwanzig, vingt-deux */
+                int cv = compound_number(lang, tok, tl);
+
+                if (cv > 0 && number_entry(cv)) {
+                    push_point(c, tok, tl, number_entry(cv), 1, skip_stop);
+                    continue;
+                }
+            }
             v = numeral_value(bw);
-            if (bw && is_tens(v)) {              /* "douăzeci și unu" */
-                const char *p2 = p, *t2, *t3;
-                size_t l2, l3;
+            if (bw && is_tens(v) &&
+                (lang == L_RO || lang == L_FR || lang == L_ES)) {
+                const char *p2 = p, *t2, *t3 = NULL;     /* "douăzeci și unu",
+                                                            "vingt et un", "treinta y uno" */
+                size_t l2, l3 = 0;
 
-                if (next_token(&p2, end, 1, &t2, &l2) &&
-                    gap_is_blank(tok + tl, t2) && is_ro_and(t2, l2) &&
-                    next_token(&p2, end, 1, &t3, &l3) &&
-                    gap_is_blank(t2 + l2, t3)) {
-                    int q3 = 0, u = numeral_value(find_word_ro(t3, l3, &q3));
+                if (next_token(&p2, end, tf, &t2, &l2) &&
+                    gap_is_blank(tok + tl, t2)) {
+                    int ok = 0;
 
-                    if (u >= 1 && u <= 9 && number_entry(v + u)) {
-                        push_point(c, tok, (size_t)(t3 + l3 - tok),
-                                   number_entry(v + u), 1, skip_stop);
-                        p = p2;
-                        continue;
+                    if (is_connector(lang, t2, l2)) {
+                        ok = next_token(&p2, end, tf, &t3, &l3) &&
+                             gap_is_blank(t2 + l2, t3);
+                    } else if (lang == L_FR) {   /* "vingt deux" */
+                        t3 = t2;
+                        l3 = l2;
+                        ok = 1;
+                    }
+                    if (ok) {
+                        int q3 = 0, u = numeral_value(find_word_lang(lang, t3, l3, &q3));
+
+                        if (u >= 1 && u <= 9 && number_entry(v + u)) {
+                            push_point(c, tok, (size_t)(t3 + l3 - tok),
+                                       number_entry(v + u), 1, skip_stop);
+                            p = p2;
+                            continue;
+                        }
                     }
                 }
             }
             if (bw) {
                 push_point(c, tok, tl, bw, q == 2, skip_stop);
-            } else if (memchr(tok, '-', tl)) {   /* "dă-mi" -> "dă", "mi" */
+            } else if (has_sep(tok, tl)) {       /* "dă-mi", "l'homme" */
                 const char *r = tok, *te = tok + tl;
+
                 while (r < te) {
-                    const char *h = memchr(r, '-', (size_t)(te - r));
-                    size_t pl = h ? (size_t)(h - r) : (size_t)(te - r);
+                    const char *h = r;
+                    size_t sl = 0, pl;
+
+                    while (h < te && !(sl = sep_len(h, te)))
+                        h++;
+                    pl = (size_t)(h - r);
                     if (pl) {
                         int pq = 0;
-                        const BasicWord *pb = find_word_ro(r, pl, &pq);
+                        const BasicWord *pb = find_word_lang(lang, r, pl, &pq);
                         push_point(c, r, pl, pb, pq == 2, skip_stop);
                     }
-                    r += pl + 1;
+                    r = h + sl;
                 }
             } else {                              /* unknown word */
                 push_point(c, tok, tl, NULL, 0, skip_stop);
@@ -1319,17 +2741,39 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
         ctrl_free(&c);
         return -1;
     }
-    for (i = 0; i + 1 < n_ctrl; i++) {
-        Point p0 = c.pts[i > 0 ? i - 1 : 0];
-        Point p1 = c.pts[i];
-        Point p2 = c.pts[i + 1];
-        Point p3 = c.pts[i + 2 < n_ctrl ? i + 2 : n_ctrl - 1];
+    {
+        double T1[CURVE_SAMPLES_PER_SEGMENT], T2[CURVE_SAMPLES_PER_SEGMENT],
+               T3[CURVE_SAMPLES_PER_SEGMENT];
         int s;
+
         for (s = 0; s < CURVE_SAMPLES_PER_SEGMENT; s++) {
-            double t = (double)s / CURVE_SAMPLES_PER_SEGMENT;
-            out->w[out->n] = c.w[i] + t * (c.w[i + 1] - c.w[i]);
-            out->dom[out->n] = t < 0.5 ? c.dom[i] : c.dom[i + 1];
-            out->pts[out->n++] = catmull_rom(p0, p1, p2, p3, t);
+            T1[s] = (double)s / CURVE_SAMPLES_PER_SEGMENT;
+            T2[s] = T1[s] * T1[s];
+            T3[s] = T2[s] * T1[s];
+        }
+        for (i = 0; i + 1 < n_ctrl; i++) {
+            Point p0 = c.pts[i > 0 ? i - 1 : 0];
+            Point p1 = c.pts[i];
+            Point p2 = c.pts[i + 1];
+            Point p3 = c.pts[i + 2 < n_ctrl ? i + 2 : n_ctrl - 1];
+            /* the per-segment coefficients of catmull_rom(), once */
+            double ax = 2.0 * p1.x, bx = -p0.x + p2.x,
+                   cx = 2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x,
+                   dx = -p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x;
+            double ay = 2.0 * p1.y, by = -p0.y + p2.y,
+                   cy = 2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y,
+                   dy = -p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y;
+            double w0 = c.w[i], dw = c.w[i + 1] - c.w[i];
+            unsigned char d0 = c.dom[i], d1 = c.dom[i + 1];
+            size_t o = out->n;
+
+            for (s = 0; s < CURVE_SAMPLES_PER_SEGMENT; s++, o++) {
+                out->w[o] = w0 + T1[s] * dw;
+                out->dom[o] = T1[s] < 0.5 ? d0 : d1;
+                out->pts[o].x = 0.5 * (ax + bx * T1[s] + cx * T2[s] + dx * T3[s]);
+                out->pts[o].y = 0.5 * (ay + by * T1[s] + cy * T2[s] + dy * T3[s]);
+            }
+            out->n = o;
         }
     }
     out->w[out->n] = c.w[n_ctrl - 1];
@@ -1743,17 +3187,32 @@ typedef struct {
     unsigned long long la, lb; /* cross-sense links this word is an end of */
 } Wd;
 
-static const char *const FN_WORDS[] = {   /* sorted by strcmp for bsearch: EN + RO (also without diacritics) */
-    "a", "al", "ale", "am", "an", "and", "are", "as", "at", "au", "be",
-    "been", "but", "by", "ca", "can", "ce", "cu", "c\xc4\x83", "dar", "de", "did",
-    "do", "does", "e", "ei", "este", "for", "from", "had", "has", "have",
-    "he", "her", "his", "i", "if", "il", "in", "intre", "is", "it", "its", "la",
-    "le", "lor", "lui", "mai", "me", "mi", "my", "ne", "nu", "o", "of",
-    "on", "or", "our", "pe", "pentru", "sa", "sau", "se", "she", "si", "so", "sunt",
-    "s\xc4\x83", "ta", "than", "that", "the", "their", "them", "there",
-    "they", "this", "ti", "to", "un", "us", "va", "v\xc4\x83", "was", "we",
-    "were", "will", "with", "would", "you", "your", "\xc3\xael",
-    "\xc3\xaen", "\xc3\xaentre", "\xc8\x99i", "\xc8\x9bi"
+static const char *const FN_WORDS[] = {
+    "a", "aber", "ai", "al", "ale", "am", "an", "and", "are", "as", "at", "au", "auch", "aus",
+    "aux", "avec", "avez", "avons", "az", "azok", "be", "been", "bei", "bis", "bist", "but",
+    "by", "ca", "can", "ce", "ces", "cette", "chez", "con", "csak", "cu", "că", "d", "dans",
+    "dar", "das", "dass", "de", "dein", "del", "dem", "denn", "der", "des", "desde", "dich",
+    "did", "dir", "do", "does", "donc", "du", "durch", "e", "egy", "ei", "ein", "eine", "einem",
+    "einen", "einer", "eines", "el", "ella", "ellas", "elle", "elles", "ellos", "en", "entre",
+    "er", "eres", "es", "est", "esta", "estan", "este", "estoy", "está", "están", "et", "etes",
+    "euch", "ez", "ezek", "fel", "for", "from", "für", "gegen", "ha", "haben", "had",
+    "han", "has", "hasta", "hatte", "have", "hay", "he", "hemos", "her", "his", "hogy", "i",
+    "ich", "if", "ihm", "ihn", "ihnen", "ihr", "il", "ils", "im", "in", "intre", "is", "ist",
+    "it", "its", "itt", "j", "je", "kein", "keine", "kell", "ki", "l", "la", "las", "le",
+    "lehet", "les", "lesz", "leur", "leurs", "lo", "lor", "los", "lui", "m", "ma", "mai",
+    "mais", "mar", "mas", "me", "meg", "mein", "menos", "mes", "mi", "mich", "mir", "mit",
+    "mon", "muy", "my", "már", "más", "még", "n", "nach", "ne", "nem", "ni", "nicht", "nincs",
+    "noch", "nos", "nosotros", "notre", "nous", "nu", "nuestro", "nur", "o", "ob", "oder", "of",
+    "ohne", "ok", "on", "ont", "or", "ott", "ou", "our", "para", "pas", "pe", "pedig", "pentru",
+    "pero", "por", "porque", "qu", "que", "qui", "s", "sa", "sans", "sau", "schon", "se",
+    "sehr", "sein", "sem", "ses", "she", "si", "sich", "sind", "so", "sobre", "sommes",
+    "somos", "sont", "sous", "soy", "su", "suis", "sunt", "sur", "să", "t", "ta", "tambien",
+    "también", "te", "tes", "than", "that", "the", "their", "them", "there", "they", "this",
+    "ti", "to", "tu", "tú", "uber", "um", "un", "una", "unas", "und", "une", "unos", "uns",
+    "unser", "unter", "us", "va", "vagy", "vers", "volt", "von", "vor", "vos", "votre", "vous",
+    "vă", "waren", "was", "we", "weil", "wenn", "werden", "were", "will", "wir", "wird", "with",
+    "would", "y", "ya", "yo", "you", "your", "zu", "à", "át", "él", "én", "és", "êtes", "îl",
+    "în", "între", "über", "ő", "ők", "și", "ți",
 };
 
 static int fn_cmp(const void *k, const void *e)
@@ -2471,8 +3930,9 @@ static void count_words(const char *phrase, Lang lang, size_t *total,
     } else {
         const char *end = phrase + strlen(phrase), *tok;
         size_t tl;
+        int tf = lang == L_RO ? 1 : 3;
 
-        while (next_token(&p, end, 1, &tok, &tl)) {
+        while (next_token(&p, end, tf, &tok, &tl)) {
             int isnum = 0;
 
             if (has_digit(tok, tl) && (find_number(tok, tl, &isnum) || isnum ||
@@ -2480,20 +3940,26 @@ static void count_words(const char *phrase, Lang lang, size_t *total,
                 (*total)++;
                 if (find_number(tok, tl, &isnum))
                     (*found)++;
-            } else if (find_word_ro(tok, tl, NULL)) {
+            } else if (find_word_lang(lang, tok, tl, NULL) ||
+                       compound_number(lang, tok, tl) > 0) {
                 (*total)++;
                 (*found)++;
-            } else if (memchr(tok, '-', tl)) {
+            } else if (has_sep(tok, tl)) {
                 const char *q = tok, *te = tok + tl;
+
                 while (q < te) {
-                    const char *h = memchr(q, '-', (size_t)(te - q));
-                    size_t pl = h ? (size_t)(h - q) : (size_t)(te - q);
+                    const char *h = q;
+                    size_t sl = 0, pl;
+
+                    while (h < te && !(sl = sep_len(h, te)))
+                        h++;
+                    pl = (size_t)(h - q);
                     if (pl) {
                         (*total)++;
-                        if (find_word_ro(q, pl, NULL))
+                        if (find_word_lang(lang, q, pl, NULL))
                             (*found)++;
                     }
-                    q += pl + 1;
+                    q = h + sl;
                 }
             } else {
                 (*total)++;
