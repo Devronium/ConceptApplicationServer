@@ -121,12 +121,19 @@ typedef struct {
  *   "es"            Spanish  (¿ ¡ ñ and accents optional; veintiuno, ...)
  *   "hu"            Hungarian (accents optional; case endings, possessives,
  *                   verb endings, huszonegy, ...)
+ *   "sv"            Swedish  (å ä ö optional; definite and plural endings,
+ *                   verb forms, compounds such as fotbollsplan, tjugoett)
+ *   "tr"            Turkish  (ç ğ ı İ ö ş ü optional; agglutinative: plural,
+ *                   possessive and case suffixes, verb tenses, consonant
+ *                   softening kitap -> kitabı, yirmi bir, ...)
+ *   "nl"            Dutch    (ë ï optional; plurals, diminutives, gewerkt,
+ *                   mannen -> man, huizen -> huis, eenentwintig, ...)
  *   "ro-RO", "RO"   accepted too (only the first two letters count)
  *   anything else   English
  *
  * All the languages are looked up in the same table (english_words[]): the
  * English headword is `word`, the others are `word_ro`, `word_fr`,
- * `word_de`, `word_es` and `word_hu`, and all of them map to the same
+ * `word_de`, `word_es`, `word_hu`, `word_sv`, `word_tr` and `word_nl`, and all of them map to the same
  * coordinates, so phrases in different languages that mean the same thing
  * produce (nearly) the same curve. A phrase is read in one language; for
  * mixed text pick the main language.
@@ -138,11 +145,11 @@ typedef struct {
  */
 
 /*
- * Guesses the language of `phrase`: returns "en", "ro", "fr", "de", "es" or
- * "hu" (a static string, never NULL). Every language is scored on its
+ * Guesses the language of `phrase`: returns "en", "ro", "fr", "de", "es",
+ * "hu", "sv", "tr" or "nl" (a static string, never NULL). Every language is scored on its
  * dictionary hits (an exact word counts more than a stemmed one), on words
  * that exist only in that language and on typical letters and punctuation
- * (ă ș ț, ß, ñ ¿ ¡, ő ű, French elisions such as l' d' j', Romanian n-am).
+ * (ă ș ț, ß, ñ ¿ ¡, ő ű, å, ğ ı İ, French elisions such as l' d' j', Romanian n-am).
  * Returns "en" when the phrase has no recognizable words or when English
  * ties with another language: pass `lang` explicitly for one-word input.
  */

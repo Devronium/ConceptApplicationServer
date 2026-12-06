@@ -9,7 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_COUNT = 6 } Lang;
+typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_SV = 6, L_TR = 7, L_NL = 8,
+       L_COUNT = 9 } Lang;
 
 /* The word of entry `b` in language L ("" when it has no equivalent). */
 static const char *lang_word(const BasicWord *b, Lang L)
@@ -20,6 +21,9 @@ static const char *lang_word(const BasicWord *b, Lang L)
     case L_DE: return b->word_de;
     case L_ES: return b->word_es;
     case L_HU: return b->word_hu;
+    case L_SV: return b->word_sv;
+    case L_TR: return b->word_tr;
+    case L_NL: return b->word_nl;
     default:   return b->word;
     }
 }
@@ -309,6 +313,8 @@ static unsigned lower_cp(unsigned cp)
         return cp + 32;                      /* À-Þ -> à-þ (incl. Â, Î) */
     switch (cp) {
     case 0x102: return 0x103;                /* Ă -> ă */
+    case 0x11E: return 0x11F;                /* Ğ -> ğ */
+    case 0x130: return 'i';                  /* İ -> i (Turkish) */
     case 0x150: return 0x151;                /* Ő -> ő */
     case 0x170: return 0x171;                /* Ű -> ű */
     case 0x152: return 0x153;                /* Œ -> œ */
@@ -330,6 +336,8 @@ static char fold_cp(unsigned cp)
     };
     switch (cp) {
     case 0x103: return 'a';                  /* ă */
+    case 0x11F: return 'g';                  /* ğ */
+    case 0x131: return 'i';                  /* ı */
     case 0x151: return 'o';                  /* ő */
     case 0x171: return 'u';                  /* ű */
     case 0x219: return 's';                  /* ș */
@@ -1456,13 +1464,350 @@ static const SufRule HU_RULES[] = {
     {"d", {"", "ik", "a", "e", NULL}, 0},
 };
 
+/* ---------- Swedish ---------- */
+
+static const char *const SV_IRREGULAR[][2] = {
+    {"ar", "vara"}, {"varit", "vara"}, {"har", "ha"}, {"hade", "ha"}, {"haft", "ha"},
+    {"gor", "göra"}, {"gjorde", "göra"}, {"gjort", "göra"}, {"gar", "gå"}, {"gick", "gå"},
+    {"gatt", "gå"}, {"kom", "komma"}, {"kommit", "komma"}, {"ser", "se"}, {"sag", "se"},
+    {"sett", "se"}, {"tar", "ta"}, {"tog", "ta"}, {"tagit", "ta"}, {"ger", "ge"}, {"gav", "ge"},
+    {"givit", "ge"}, {"fick", "få"}, {"fatt", "få"}, {"sade", "säga"}, {"sa", "säga"},
+    {"sagt", "säga"}, {"star", "stå"}, {"stod", "stå"}, {"statt", "stå"}, {"satt", "sitta"},
+    {"suttit", "sitta"}, {"vet", "veta"}, {"visste", "veta"}, {"vetat", "veta"},
+    {"kan", "kunna"}, {"kunde", "kunna"}, {"kunnat", "kunna"}, {"vill", "vilja"},
+    {"ville", "vilja"}, {"velat", "vilja"}, {"blir", "bli"}, {"blev", "bli"}, {"blivit", "bli"},
+    {"skrev", "skriva"}, {"skrivit", "skriva"}, {"at", "äta"}, {"atit", "äta"},
+    {"holl", "hålla"}, {"fotter", "fot"}, {"bocker", "bok"}, {"broder", "bror"},
+    {"dottrar", "dotter"}, {"modrar", "mor"}, {"kor", "ko"}, {"ogon", "öga"}, {"oron", "öra"},
+    {"moss", "mus"}, {"gass", "gås"}, {"mitt", "min"}, {"mina", "min"}, {"ditt", "din"},
+    {"dina", "din"}, {"vart", "vår"}, {"battre", "bra"}, {"bast", "bra"}, {"mindre", "lite"},
+    {"minst", "lite"}, {"mer", "mycket"}, {"mest", "mycket"}, {"fler", "många"},
+    {"flest", "många"}, {"gamla", "gammal"}, {"aldre", "gammal"}, {"aldst", "gammal"},
+    {"storre", "stor"}, {"storst", "stor"}, {"sjuk", "sjuk"}, {"man", "man"},
+    {"barnen", "barn"}, {"barnet", "barn"}, {"ogat", "öga"}, {"orat", "öra"}, {"trodde", "tro"},
+    {"tror", "tro"}, {"lagger", "lägga"}, {"lade", "lägga"}, {"lagt", "lägga"},
+    {"sant", "sann"}, {"gott", "god"}, {"godare", "god"}, {NULL, NULL}
+};
+
+static const SufRule SV_RULES[] = {
+    {"erna", {"", "e", NULL}, 0},
+    {"orna", {"a", NULL}, 0},
+    {"arna", {"", "a", NULL}, 0},
+    {"ande", {"a", "", NULL}, 0},
+    {"ende", {"a", "", NULL}, 0},
+    {"ades", {"a", NULL}, 0},
+    {"ade", {"a", "e", NULL}, 0},
+    {"dde", {"", NULL}, 0},
+    {"aste", {"", NULL}, 0},
+    {"are", {"", NULL}, 0},
+    {"ast", {"", NULL}, 0},
+    {"an", {"a", NULL}, 0},
+    {"ar", {"", "a", NULL}, 0},
+    {"er", {"", "a", "e", NULL}, 0},
+    {"or", {"a", "", NULL}, 0},
+    {"en", {"", "e", NULL}, 0},
+    {"et", {"", NULL}, 0},
+    {"te", {"a", "", NULL}, 0},
+    {"de", {"", "a", NULL}, 0},
+    {"it", {"a", "", NULL}, 0},
+    {"as", {"a", "", NULL}, 0},
+    {"n", {"", NULL}, 0},
+    {"t", {"", NULL}, 0},
+    {"d", {"", NULL}, 0},
+    {"s", {"", NULL}, 0},
+    {"a", {"", NULL}, 0},
+    {"e", {"a", "", NULL}, 0},
+};
+
+/* ---------- Dutch ---------- */
+
+static const char *const NL_IRREGULAR[][2] = {
+    {"ben", "zijn"}, {"bent", "zijn"}, {"is", "zijn"}, {"was", "zijn"}, {"waren", "zijn"},
+    {"geweest", "zijn"}, {"heb", "hebben"}, {"hebt", "hebben"}, {"heeft", "hebben"},
+    {"had", "hebben"}, {"hadden", "hebben"}, {"gehad", "hebben"}, {"ga", "gaan"},
+    {"gaat", "gaan"}, {"ging", "gaan"}, {"gingen", "gaan"}, {"gegaan", "gaan"},
+    {"kom", "komen"}, {"komt", "komen"}, {"kwam", "komen"}, {"kwamen", "komen"},
+    {"gekomen", "komen"}, {"kan", "kunnen"}, {"kunt", "kunnen"}, {"kon", "kunnen"},
+    {"konden", "kunnen"}, {"zal", "zullen"}, {"zult", "zullen"}, {"zou", "zullen"},
+    {"zouden", "zullen"}, {"wil", "willen"}, {"wilt", "willen"}, {"wilde", "willen"},
+    {"wou", "willen"}, {"moet", "moeten"}, {"moest", "moeten"}, {"moesten", "moeten"},
+    {"mag", "mogen"}, {"mocht", "mogen"}, {"doe", "doen"}, {"doet", "doen"}, {"deed", "doen"},
+    {"deden", "doen"}, {"gedaan", "doen"}, {"zie", "zien"}, {"ziet", "zien"}, {"zag", "zien"},
+    {"zagen", "zien"}, {"gezien", "zien"}, {"geef", "geven"}, {"geeft", "geven"},
+    {"gaf", "geven"}, {"gaven", "geven"}, {"gegeven", "geven"}, {"neem", "nemen"},
+    {"neemt", "nemen"}, {"nam", "nemen"}, {"namen", "nemen"}, {"genomen", "nemen"},
+    {"weet", "weten"}, {"wist", "weten"}, {"wisten", "weten"}, {"geweten", "weten"},
+    {"zegt", "zeggen"}, {"zei", "zeggen"}, {"zeiden", "zeggen"}, {"gezegd", "zeggen"},
+    {"laat", "laten"}, {"liet", "laten"}, {"lieten", "laten"}, {"gelaten", "laten"},
+    {"sta", "staan"}, {"staat", "staan"}, {"stond", "staan"}, {"stonden", "staan"},
+    {"gestaan", "staan"}, {"zit", "zitten"}, {"zat", "zitten"}, {"zaten", "zitten"},
+    {"gezeten", "zitten"}, {"liep", "lopen"}, {"liepen", "lopen"}, {"gelopen", "lopen"},
+    {"vond", "vinden"}, {"vonden", "vinden"}, {"gevonden", "vinden"}, {"dacht", "denken"},
+    {"dachten", "denken"}, {"gedacht", "denken"}, {"bracht", "brengen"},
+    {"brachten", "brengen"}, {"gebracht", "brengen"}, {"kocht", "kopen"}, {"kochten", "kopen"},
+    {"gekocht", "kopen"}, {"blijf", "blijven"}, {"blijft", "blijven"}, {"bleef", "blijven"},
+    {"bleven", "blijven"}, {"gebleven", "blijven"}, {"word", "worden"}, {"wordt", "worden"},
+    {"werd", "worden"}, {"werden", "worden"}, {"geworden", "worden"}, {"houd", "houden"},
+    {"houdt", "houden"}, {"hield", "houden"}, {"hielden", "houden"}, {"gehouden", "houden"},
+    {"schreef", "schrijven"}, {"schreven", "schrijven"}, {"geschreven", "schrijven"},
+    {"las", "lezen"}, {"lazen", "lezen"}, {"gelezen", "lezen"}, {"sprak", "spreken"},
+    {"spraken", "spreken"}, {"gesproken", "spreken"}, {"eet", "eten"}, {"at", "eten"},
+    {"aten", "eten"}, {"gegeten", "eten"}, {"sliep", "slapen"}, {"sliepen", "slapen"},
+    {"geslapen", "slapen"}, {"reed", "rijden"}, {"reden", "rijden"}, {"gereden", "rijden"},
+    {"je", "jij"}, {"jou", "jij"}, {"u", "jij"}, {"ze", "zij"}, {"hen", "zij"},
+    {"steden", "stad"}, {"schepen", "schip"}, {"beter", "goed"}, {"best", "goed"},
+    {"beste", "goed"}, {"meer", "veel"}, {"meest", "veel"}, {"meeste", "veel"},
+    {"minder", "weinig"}, {"minst", "weinig"}, {"oogen", "oog"}, {"ogen", "oog"},
+    {"kinderen", "kind"}, {"jouw", "jij"}, {"mijne", "mijn"}, {"uw", "jouw"}, {"onze", "ons"},
+    {"hun", "zij"}, {"hem", "hij"}, {"haar", "zij"}, {NULL, NULL}
+};
+
+static const SufRule NL_RULES[] = {
+    {"heden", {"heid", NULL}, 0},
+    {"etjes", {"", NULL}, 0},
+    {"eren", {"", NULL}, 0},
+    {"tjes", {"", NULL}, 0},
+    {"jes", {"", NULL}, 0},
+    {"tje", {"", NULL}, 0},
+    {"pje", {"", NULL}, 0},
+    {"etje", {"", NULL}, 0},
+    {"je", {"", NULL}, 0},
+    {"ende", {"en", NULL}, 1},
+    {"end", {"en", NULL}, 1},
+    {"sten", {"", NULL}, 1},
+    {"ste", {"", NULL}, 1},
+    {"ere", {"", NULL}, 1},
+    {"e", {"", NULL}, 2},
+    {"ten", {"en", "", NULL}, 1},
+    {"den", {"en", "", NULL}, 1},
+    {"te", {"en", "", NULL}, 1},
+    {"de", {"en", "", NULL}, 1},
+    {"en", {"", "e", NULL}, 2},
+    {"er", {"", NULL}, 1},
+    {"st", {"", NULL}, 1},
+    {"s", {"", NULL}, 0},
+    {"t", {"en", "", NULL}, 1},
+    {"d", {"en", "", NULL}, 1},
+    {"n", {"", NULL}, 0},
+    {"", {"en", NULL}, 1},
+};
+
+/* ---------- Turkish ---------- */
+
+static const char *const TR_IRREGULAR[][2] = {
+    {"beni", "ben"}, {"bana", "ben"}, {"benim", "ben"}, {"bende", "ben"}, {"benden", "ben"},
+    {"bence", "ben"}, {"seni", "sen"}, {"sana", "sen"}, {"senin", "sen"}, {"sende", "sen"},
+    {"senden", "sen"}, {"onu", "o"}, {"ona", "o"}, {"onun", "o"}, {"onda", "o"}, {"ondan", "o"},
+    {"onunla", "o"}, {"onlari", "onlar"}, {"onlara", "onlar"}, {"onlarin", "onlar"},
+    {"onlardan", "onlar"}, {"onlarda", "onlar"}, {"bizi", "biz"}, {"bize", "biz"},
+    {"bizim", "biz"}, {"bizde", "biz"}, {"bizden", "biz"}, {"bunu", "bu"}, {"buna", "bu"},
+    {"bunun", "bu"}, {"bunda", "bu"}, {"bundan", "bu"}, {"bununla", "bu"}, {"sunu", "şunlar"},
+    {"neyi", "ne"}, {"nede", "ne"}, {"neye", "ne"}, {"neyin", "ne"}, {"kimi", "kim"},
+    {"kime", "kim"}, {"kimde", "kim"}, {"kimden", "kim"}, {"diyor", "demek"}, {"dedi", "demek"},
+    {"demis", "demek"}, {"diyecek", "demek"}, {"yiyor", "yemek"}, {"yedi", "yemek"},
+    {"yemis", "yemek"}, {"gidiyor", "gitmek"}, {"gitti", "gitmek"}, {"gidecek", "gitmek"},
+    {"geldi", "gelmek"}, {"geliyor", "gelmek"}, {"gelecek", "gelmek"}, {"gelmis", "gelmek"},
+    {"verdi", "vermek"}, {"veriyor", "vermek"}, {"verecek", "vermek"}, {"aldi", "almak"},
+    {"aliyor", "almak"}, {"alacak", "almak"}, {"gordu", "görmek"}, {"goruyor", "görmek"},
+    {"gorecek", "görmek"}, {"olacak", "olmak"}, {"oldu", "olmak"}, {"oluyor", "olmak"},
+    {"olmus", "olmak"}, {"idi", "olmak"}, {"imis", "olmak"}, {"degildi", "değil"},
+    {"daha", "daha"}, {"cok", "çok"}, {"iyi", "iyi"}, {NULL, NULL}
+};
+
+/* Turkish suffixes in folded spelling (ı i -> i, ö o, ü u, ş s, ğ g, ç c),
+ * longest first. flag 1: the stem is a nominal, 2: a verb stem, 3: either. */
+static const struct { const char *s; int f; } TR_SUF[] = {
+    {"lerden",1}, {"lardan",1}, {"iyorum",2}, {"uyorum",2}, {"lerin",1}, {"larin",1},
+    {"lerde",1}, {"larda",1}, {"siniz",2}, {"sunuz",2}, {"lere",1}, {"lara",1}, {"leri",1},
+    {"lari",1}, {"imiz",3}, {"iniz",3}, {"umuz",3}, {"unuz",3}, {"iyor",2}, {"uyor",2},
+    {"ecek",2}, {"acak",2}, {"eceg",2}, {"acag",2}, {"ebil",2}, {"abil",2}, {"meli",2},
+    {"mali",2}, {"erek",2}, {"arak",2}, {"ince",2}, {"unca",2}, {"ndan",1}, {"nden",1},
+    {"ler",3}, {"lar",3}, {"miz",3}, {"niz",3}, {"muz",3}, {"nuz",3}, {"sin",2}, {"sun",2},
+    {"yor",2}, {"mis",2}, {"mus",2}, {"mez",2}, {"maz",2}, {"dik",2}, {"duk",2}, {"tik",2},
+    {"tuk",2}, {"ken",2}, {"nda",1}, {"nde",1}, {"nin",1}, {"nun",1}, {"den",1}, {"dan",1},
+    {"ten",1}, {"tan",1}, {"yle",1}, {"yla",1}, {"lik",1}, {"luk",1}, {"siz",1}, {"suz",1},
+    {"dir",3}, {"tir",3}, {"dur",3}, {"tur",3}, {"iz",3}, {"uz",3}, {"mi",2}, {"mu",2},
+    {"me",2}, {"ma",2}, {"di",2}, {"du",2}, {"ti",2}, {"tu",2}, {"ir",2}, {"ur",2}, {"er",2},
+    {"ar",2}, {"ip",2}, {"up",2}, {"se",2}, {"sa",2}, {"na",1}, {"ne",1}, {"ni",1}, {"nu",1},
+    {"de",1}, {"da",1}, {"te",1}, {"ta",1}, {"le",1}, {"la",1}, {"ki",1}, {"ci",1}, {"cu",1},
+    {"ce",1}, {"ca",1}, {"li",1}, {"lu",1}, {"im",3}, {"um",3}, {"in",3}, {"un",3}, {"si",1},
+    {"su",1}, {"ye",1}, {"ya",1}, {"yi",1}, {"yu",1}, {"m",3}, {"n",3}, {"k",3}, {"i",1},
+    {"u",1}, {"e",1}, {"a",1},
+};
+
+/* Turkish is agglutinative: the stemmer peels suffixes off the (folded) word,
+ * up to four layers, and looks every stem up as a noun (the dictionary form),
+ * with the usual consonant softening (kitab -> kitap, reng -> renk, gid ->
+ * git) and vowel drop (burn -> burun), or as a verb (stem + mak / mek,
+ * with the vowel changes of -iyor: di -> demek, bekl -> beklemek). */
+static int tr_is_vowel(char c)
+{
+    return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+}
+
+static const BasicWord *tr_check(const char *f, size_t sl, int flag)
+{
+    char b[64];
+    const BasicWord *bw;
+    char last;
+    size_t k;
+
+    if (sl < 2 || sl + 6 >= sizeof b)
+        return NULL;
+    memcpy(b, f, sl);
+    if (flag & 1) {
+        bw = lang_lookup(L_TR, lang_fold_table[L_TR], b, sl, 1);
+        if (bw)
+            return bw;
+    }
+    last = b[sl - 1];
+    if (last == 'b' || last == 'd' || last == 'g') {      /* softened stem end */
+        b[sl - 1] = last == 'b' ? 'p' : last == 'd' ? 't' : 'k';
+        if (flag & 1) {
+            bw = lang_lookup(L_TR, lang_fold_table[L_TR], b, sl, 1);
+            if (bw)
+                return bw;
+        }
+        if (flag & 2) {
+            bw = lang_try(L_TR, b, sl, "mak");
+            if (!bw)
+                bw = lang_try(L_TR, b, sl, "mek");
+            if (bw)
+                return bw;
+        }
+        b[sl - 1] = last;
+    }
+    if ((flag & 1) && sl >= 3 && !tr_is_vowel(b[sl - 1]) && !tr_is_vowel(b[sl - 2])) {
+        static const char VOW[] = "iuaeo";      /* burn -> burun */
+        char c[64];
+
+        for (k = 0; k < sizeof VOW - 1; k++) {
+            memcpy(c, b, sl - 1);
+            c[sl - 1] = VOW[k];
+            c[sl] = b[sl - 1];
+            bw = lang_lookup(L_TR, lang_fold_table[L_TR], c, sl + 1, 1);
+            if (bw)
+                return bw;
+        }
+    }
+    if (flag & 2) {
+        bw = lang_try(L_TR, b, sl, "mak");
+        if (!bw)
+            bw = lang_try(L_TR, b, sl, "mek");
+        if (!bw)
+            bw = lang_try(L_TR, b, sl, "emek");           /* bekl + emek */
+        if (!bw)
+            bw = lang_try(L_TR, b, sl, "amak");
+        if (bw)
+            return bw;
+        if (b[sl - 1] == 'i') {                            /* di- -> demek */
+            b[sl - 1] = 'e';
+            bw = lang_try(L_TR, b, sl, "mek");
+            b[sl - 1] = 'i';
+            if (bw)
+                return bw;
+        }
+    }
+    return NULL;
+}
+
+static const BasicWord *tr_strip(const char *f, size_t len, int depth)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof TR_SUF / sizeof *TR_SUF; i++) {
+        size_t sl = strlen(TR_SUF[i].s), stem;
+        const BasicWord *bw;
+
+        if (TR_SUF[i].s[sl - 1] != f[len - 1] || len < sl + 2 ||
+            (sl == 1 && len < 4) || memcmp(f + len - sl, TR_SUF[i].s, sl) != 0)
+            continue;
+        stem = len - sl;
+        bw = tr_check(f, stem, TR_SUF[i].f);
+        if (bw)
+            return bw;
+        if (depth < 3) {
+            bw = tr_strip(f, stem, depth + 1);
+            if (bw)
+                return bw;
+        }
+    }
+    return NULL;
+}
+
+static const BasicWord *tr_stem_lookup(const char *f, size_t len)
+{
+    return len < 3 ? NULL : tr_strip(f, len, 0);
+}
+
+/* Dutch stem alternations: man(n)en -> man, praat -> praten, straten ->
+ * straat, huizen -> huis, graven -> graaf. */
+static const BasicWord *nl_try_alt(const char *stem, size_t sl, const char *add)
+{
+    char a[64];
+    const BasicWord *bw;
+    size_t k;
+    int v1 = 0;
+
+    if (sl < 2 || sl + 4 >= sizeof a)
+        return NULL;
+    if (stem[sl - 1] == stem[sl - 2] && !strchr("aeiou", stem[sl - 1])) {
+        bw = lang_try(L_NL, stem, sl - 1, add);              /* mannen -> man */
+        if (bw)
+            return bw;
+    }
+    if (sl >= 4 && stem[sl - 2] == stem[sl - 3] && strchr("aeou", stem[sl - 2]) &&
+        !strchr("aeiou", stem[sl - 1])) {                    /* praat -> prat */
+        memcpy(a, stem, sl - 3);
+        a[sl - 3] = stem[sl - 2];
+        a[sl - 2] = stem[sl - 1];
+        bw = lang_try(L_NL, a, sl - 1, add);
+        if (bw)
+            return bw;
+    }
+    for (k = 0; k < 4; k++) {         /* 0: z->s  1: v->f  2/3: vowel doubled */
+        size_t n = sl;
+
+        if (k == 0 && stem[sl - 1] != 'z')
+            continue;
+        if (k == 1 && stem[sl - 1] != 'v')
+            continue;
+        if (k >= 2) {
+            if (!(strchr("aeou", stem[sl - 2]) && !strchr("aeiou", stem[sl - 1]) &&
+                  (sl == 2 || !strchr("aeiou", stem[sl - 3]))))
+                continue;
+            if (k == 3 && stem[sl - 1] != 'z' && stem[sl - 1] != 'v')
+                continue;
+            memcpy(a, stem, sl - 1);                          /* strat -> straat */
+            a[sl - 1] = stem[sl - 2];
+            a[sl] = stem[sl - 1];
+            n = sl + 1;
+        } else {
+            memcpy(a, stem, sl);
+        }
+        if ((k == 0 || k == 3) && a[n - 1] == 'z')
+            a[n - 1] = 's';
+        else if ((k == 1 || k == 3) && a[n - 1] == 'v')
+            a[n - 1] = 'f';
+        bw = lang_try(L_NL, a, n, add);
+        if (bw)
+            return bw;
+        v1 = 1;
+    }
+    (void)v1;
+    return NULL;
+}
+
 static const LangInfo LANG_INFO[L_COUNT] = {
     { NULL, NULL, 0 },
     { RO_IRREGULAR, RO_RULES, sizeof RO_RULES / sizeof *RO_RULES },
     { FR_IRREGULAR, FR_RULES, sizeof FR_RULES / sizeof *FR_RULES },
     { DE_IRREGULAR, DE_RULES, sizeof DE_RULES / sizeof *DE_RULES },
     { ES_IRREGULAR, ES_RULES, sizeof ES_RULES / sizeof *ES_RULES },
-    { HU_IRREGULAR, HU_RULES, sizeof HU_RULES / sizeof *HU_RULES }
+    { HU_IRREGULAR, HU_RULES, sizeof HU_RULES / sizeof *HU_RULES },
+    { SV_IRREGULAR, SV_RULES, sizeof SV_RULES / sizeof *SV_RULES },
+    { TR_IRREGULAR, NULL, 0 },
+    { NL_IRREGULAR, NL_RULES, sizeof NL_RULES / sizeof *NL_RULES }
 };
 
 /* Lookup accelerators of the stemmers, built together with the language's
@@ -1536,6 +1881,8 @@ static const BasicWord *lang_alt(Lang L, const char *stem, size_t sl,
         return ro_try_alt(stem, sl, add);
     if (L == L_ES)
         return es_try_alt(stem, sl, add);
+    if (L == L_NL)
+        return nl_try_alt(stem, sl, add);
     return NULL;
 }
 
@@ -1549,6 +1896,8 @@ static const BasicWord *lang_stem_lookup(Lang L, const char *f, size_t len)
 
     if (len == 0)
         return NULL;
+    if (L == L_TR)
+        return tr_stem_lookup(f, len);
     /* only the rules whose suffix ends with the last byte of the word (and
      * the empty-suffix rules), in their original order */
     bk = lang_rule_idx[L];
@@ -1563,12 +1912,18 @@ static const BasicWord *lang_stem_lookup(Lang L, const char *f, size_t len)
         if (sl && memcmp(f + len - sl, ru->suf, sl) != 0)
             continue;
         stem = len - sl;
+        if (ru->alt == 2)                         /* alternations first */
+            for (k = 0; ru->rep[k]; k++) {
+                const BasicWord *bw = lang_alt(L, f, stem, ru->rep[k]);
+                if (bw)
+                    return bw;
+            }
         for (k = 0; ru->rep[k]; k++) {            /* pass 1: plain stem */
             const BasicWord *bw = lang_try(L, f, stem, ru->rep[k]);
             if (bw)
                 return bw;
         }
-        if (!ru->alt)
+        if (ru->alt != 1)
             continue;
         for (k = 0; ru->rep[k]; k++) {            /* pass 2: stem alternations */
             const BasicWord *bw = lang_alt(L, f, stem, ru->rep[k]);
@@ -1602,29 +1957,32 @@ static const BasicWord *lang_resolve_fold(Lang L, const char *fold, size_t fl,
     return lang_stem_lookup(L, fold, fl);             /* suffix stripping */
 }
 
-/* German compounds: Wasserhahn = Wasser + Hahn. The last part (the head) is
- * returned; the first part may carry a linking s / n / e / es / en / er. */
-static const BasicWord *de_compound(const char *f, size_t fl)
+/* Compounds (German Wasserhahn = Wasser + Hahn, Swedish, Dutch): the last
+ * part (the head) is returned; the first part may carry a linking element. */
+static const BasicWord *lang_compound(Lang L, const char *f, size_t fl)
 {
+    static const char *const LINK_DE[] = { "", "s", "n", "e", "es", "en", "er", NULL };
+    static const char *const LINK_SV[] = { "", "s", "e", "a", "o", "u", NULL };
+    static const char *const LINK_NL[] = { "", "s", "e", "en", NULL };
+    const char *const *LINK = L == L_DE ? LINK_DE : L == L_SV ? LINK_SV : LINK_NL;
     size_t cut;
 
     if (fl < 7)
         return NULL;
     for (cut = fl - 3; cut >= 3; cut--) {
-        static const char *const LINK[] = { "", "s", "n", "e", "es", "en", "er" };
         const BasicWord *head;
         size_t k;
         int q;
 
-        head = lang_resolve_fold(L_DE, f + cut, fl - cut, &q);
+        head = lang_resolve_fold(L, f + cut, fl - cut, &q);
         if (!head)
             continue;
-        for (k = 0; k < sizeof LINK / sizeof *LINK; k++) {
+        for (k = 0; LINK[k]; k++) {
             size_t ll = strlen(LINK[k]);
 
             if (cut < 3 + ll || memcmp(f + cut - ll, LINK[k], ll) != 0)
                 continue;
-            if (lang_lookup(L_DE, lang_fold_table[L_DE], f, cut - ll, 1))
+            if (lang_lookup(L, lang_fold_table[L], f, cut - ll, 1))
                 return head;
         }
     }
@@ -1663,13 +2021,24 @@ static const BasicWord *lang_fallback(Lang L, const char *f, size_t fl, int *q)
             if (bw)
                 return bw;
             if (o > 6) {
-                bw = de_compound(v, o);
+                bw = lang_compound(L_DE, v, o);
                 if (bw)
                     return bw;
             }
         }
-        return de_compound(f, fl);
+        return lang_compound(L_DE, f, fl);
     }
+    if (L == L_NL && fl > 5 && f[0] == 'g' && f[1] == 'e') {      /* gewerkt */
+        int q2 = 0;
+        const BasicWord *bw = lang_resolve_fold(L, f + 2, fl - 2, &q2);
+
+        if (bw) {
+            *q = 1;
+            return bw;
+        }
+    }
+    if (L == L_SV || L == L_NL)
+        return lang_compound(L, f, fl);
     if (L == L_HU && fl > 6 && memcmp(f, "leg", 3) == 0)   /* legnagyobb */
         return lang_resolve_fold(L_HU, f + 3, fl - 3, q);
     return NULL;
@@ -1897,7 +2266,16 @@ static const char *const MARKER_WORDS[L_COUNT][32] = {
       "usted", "tambien", "quiero", NULL },
     { "egy", "nem", "hogy", "az", "es", "vagyok", "mar", "ez", "csak", "kerem",
       "koszonom", "szeretnek", "szia", "nincs", "volt", "lesz", "kell",
-      "szeretnem", "nagyon", "igen", NULL }
+      "szeretnem", "nagyon", "igen", NULL },
+    { "och", "att", "jag", "inte", "som", "ett", "tack", "hej", "nej", "mycket",
+      "bara", "ocksa", "fran", "vill", "jag", "dig", "mig", "hur", "nar", "vad",
+      "varfor", "ska", "kan", "har", NULL },
+    { "ve", "bir", "bu", "icin", "cok", "ben", "sen", "degil", "ama", "evet",
+      "hayir", "merhaba", "tesekkur", "lutfen", "gibi", "daha", "var", "yok",
+      "nasil", "nerede", "icinde", "ile", "veya", "cunku", NULL },
+    { "het", "een", "niet", "ik", "jij", "wij", "ook", "maar", "naar", "voor",
+      "geen", "omdat", "dank", "hallo", "alstublieft", "graag", "wordt", "deze",
+      "heeft", "hebben", "zijn", "veel", "nog", "wel", "dat", "dit", NULL }
 };
 
 /* Folded key of a token for the marker lists (the same for every language):
@@ -1975,7 +2353,7 @@ static int compound_number_f(Lang L, const char *f, size_t fl);
 
 const char *phrase_detect_language(const char *phrase)
 {
-    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu" };
+    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl" };
     int sc[L_COUNT] = { 0 };
     const char *p, *end, *tok, *q;
     size_t tl;
@@ -1994,10 +2372,15 @@ const char *phrase_detect_language(const char *phrase)
 
         while (i < tl) {                       /* letters of one language */
             int l;
-            unsigned cp = lower_cp(utf8_decode(tok + i, tl - i, &l));
+            unsigned raw = utf8_decode(tok + i, tl - i, &l);
+            unsigned cp = lower_cp(raw);
             i += (size_t)l;
             if (cp >= 0x80)
                 ascii = 0;
+            if (raw == 0x130 || raw == 0x131 || raw == 0x11E || raw == 0x11F)
+                sc[L_TR] += 3;                     /* İ ı Ğ ğ */
+            else if (raw == 0x15E || raw == 0x15F)
+                sc[L_TR] += 2;                     /* Ş ş (cedilla) */
             switch (cp) {
             case 0x103: case 0x219: case 0x21B:   /* ă ș ț */
                 sc[L_RO] += 3; break;
@@ -2005,15 +2388,23 @@ const char *phrase_detect_language(const char *phrase)
                 sc[L_RO] += 1; break;
             case 0xEE:                             /* î */
                 sc[L_RO] += 1; sc[L_FR] += 1; break;
-            case 0xE0: case 0xE8: case 0xEA: case 0xEB: case 0xEF: case 0xF4:
-            case 0xFB: case 0xF9: case 0xE7: case 0x153: case 0xFF:
-                sc[L_FR] += 1; break;              /* à è ê ë ï ô û ù ç œ ÿ */
+            case 0xEB: case 0xEF:                  /* ë ï */
+                sc[L_FR] += 1; sc[L_NL] += 1; break;
+            case 0xE7:                             /* ç */
+                sc[L_FR] += 1; sc[L_TR] += 1; break;
+            case 0xE0: case 0xE8: case 0xEA: case 0xF4:
+            case 0xFB: case 0xF9: case 0x153: case 0xFF:
+                sc[L_FR] += 1; break;              /* à è ê ô û ù œ ÿ */
             case 0xDF:                             /* ß */
                 sc[L_DE] += 3; break;
             case 0xE4:                             /* ä */
-                sc[L_DE] += 1; break;
-            case 0xF6: case 0xFC:                  /* ö ü */
-                sc[L_DE] += 1; sc[L_HU] += 1; break;
+                sc[L_DE] += 1; sc[L_SV] += 1; break;
+            case 0xE5:                             /* å */
+                sc[L_SV] += 3; break;
+            case 0xF6:                             /* ö */
+                sc[L_DE] += 1; sc[L_HU] += 1; sc[L_SV] += 1; sc[L_TR] += 1; break;
+            case 0xFC:                             /* ü */
+                sc[L_DE] += 1; sc[L_HU] += 1; sc[L_TR] += 1; break;
             case 0xF1:                             /* ñ */
                 sc[L_ES] += 3; break;
             case 0x151: case 0x171:                /* ő ű */
@@ -2078,7 +2469,7 @@ static int lang_is(const char *s, const char *code)
 
 static Lang lang_from_code(const char *s)
 {
-    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu" };
+    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl" };
     int L;
 
     for (L = 0; L < L_COUNT; L++)
@@ -2504,6 +2895,39 @@ static int compound_number_f(Lang L, const char *f, size_t fl)
                         memcmp(f + tl2, U[k].w, fl - tl2) == 0)
                         return T[i].v + U[k].v;
         }
+    } else if (L == L_SV) {                    /* tjugoett, trettiotre */
+        static const struct { const char *w; int v; } T[] = {
+            {"tjugo", 20}, {"trettio", 30}, {"fyrtio", 40}, {"femtio", 50},
+            {"sextio", 60}, {"sjuttio", 70}, {"attio", 80}, {"nittio", 90} };
+        static const struct { const char *w; int v; } U[] = {
+            {"ett", 1}, {"en", 1}, {"tva", 2}, {"tre", 3}, {"fyra", 4}, {"fem", 5},
+            {"sex", 6}, {"sju", 7}, {"atta", 8}, {"nio", 9} };
+
+        for (i = 0; i < 8; i++) {
+            size_t tl2 = strlen(T[i].w);
+            if (fl > tl2 && memcmp(f, T[i].w, tl2) == 0)
+                for (k = 0; k < 10; k++)
+                    if (strlen(U[k].w) == fl - tl2 &&
+                        memcmp(f + tl2, U[k].w, fl - tl2) == 0)
+                        return T[i].v + U[k].v;
+        }
+    } else if (L == L_NL) {                    /* eenentwintig, drieendertig */
+        static const struct { const char *w; int v; } U[] = {
+            {"een", 1}, {"twee", 2}, {"drie", 3}, {"vier", 4}, {"vijf", 5},
+            {"zes", 6}, {"zeven", 7}, {"acht", 8}, {"negen", 9} };
+        static const struct { const char *w; int v; } T[] = {
+            {"twintig", 20}, {"dertig", 30}, {"veertig", 40}, {"vijftig", 50},
+            {"zestig", 60}, {"zeventig", 70}, {"tachtig", 80}, {"negentig", 90} };
+
+        for (i = 0; i < 9; i++) {
+            size_t ul = strlen(U[i].w);
+            if (fl > ul + 2 && memcmp(f, U[i].w, ul) == 0 &&
+                memcmp(f + ul, "en", 2) == 0)
+                for (k = 0; k < 8; k++)
+                    if (strlen(T[k].w) == fl - ul - 2 &&
+                        memcmp(f + ul + 2, T[k].w, fl - ul - 2) == 0)
+                        return T[k].v + U[i].v;
+        }
     } else if (L == L_ES) {
         static const struct { const char *w; int v; } U[] = {
             {"un", 1}, {"uno", 1}, {"dos", 2}, {"tres", 3}, {"cuatro", 4},
@@ -2619,7 +3043,8 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                 }
             }
             bw = find_word_lang(lang, tok, tl, &q);
-            if (!bw) {                           /* einundzwanzig, vingt-deux */
+            if (!bw || ((lang == L_SV || lang == L_NL) && q != 2)) {
+                                                 /* einundzwanzig, vingt-deux */
                 int cv = compound_number(lang, tok, tl);
 
                 if (cv > 0 && number_entry(cv)) {
@@ -2628,8 +3053,9 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                 }
             }
             v = numeral_value(bw);
-            if (bw && is_tens(v) &&
-                (lang == L_RO || lang == L_FR || lang == L_ES)) {
+            if (bw && (is_tens(v) || (lang == L_TR && v == 10)) &&
+                (lang == L_RO || lang == L_FR || lang == L_ES || lang == L_TR ||
+                 lang == L_SV)) {
                 const char *p2 = p, *t2, *t3 = NULL;     /* "douăzeci și unu",
                                                             "vingt et un", "treinta y uno" */
                 size_t l2, l3 = 0;
@@ -2641,7 +3067,8 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                     if (is_connector(lang, t2, l2)) {
                         ok = next_token(&p2, end, tf, &t3, &l3) &&
                              gap_is_blank(t2 + l2, t3);
-                    } else if (lang == L_FR) {   /* "vingt deux" */
+                    } else if (lang == L_FR || lang == L_TR || lang == L_SV) {
+                        /* "vingt deux", "yirmi bir", "tjugo ett" */
                         t3 = t2;
                         l3 = l2;
                         ok = 1;
