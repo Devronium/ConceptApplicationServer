@@ -34,6 +34,10 @@ typedef struct {
                      /* a word that is both noun and verb has both bits      */
                      /* (kind only keeps the strongest). 0 = unknown word.   */
                      /* NULL = unknown (hand-built curve)                    */
+    unsigned short *eid; /* dictionary entry of every control point (n_ctrl   */
+                     /* entries): index into english_words[] + 1, 0 = word   */
+                     /* not in the dictionary. Selects the word vector.      */
+                     /* NULL = unknown (hand-built curve: chart distance).   */
 } Curve;
 
 /* Bits of Curve.pos (same values as BASIC_WORD_NOUN / BASIC_WORD_VERB of
@@ -181,6 +185,83 @@ const char *phrase_detect_language(const char *phrase);
  * unknown words that match only an identical token.
  */
 
+/* ------------------------------------------------------------------ */
+/* Word vectors (optional)                                            */
+/* ------------------------------------------------------------------ */
+/*
+ * By default two words are related when their points are close on the 2-D
+ * chart. A 2-D chart cannot hold many independent relations at once, so the
+ * scorer can instead use a real embedding: one dense vector per dictionary
+ * entry (e.g. aligned fastText vectors, reduced to 64..300 dimensions),
+ * compared by cosine similarity. Everything else is unchanged: the
+ * dictionary, the stemmers, the language handling, the soft alignment, the
+ * segment search, and the chart is still used for numbers, for the
+ * contradiction (opposite pole) logic, for cross-sense links and for SVG.
+ *
+ * Because all languages map to the same dictionary entry, one vector per
+ * entry is enough for every language ("casa", "house", "Haus" share it).
+ *
+ * The vectors live in a binary file made by tools/build_vectors.py (format
+ * "PCV1": 16 byte header, then float32 or int8 rows, one per entry of
+ * english_words[], in dictionary order). Entries without a vector (numbers,
+ * words missing from the embedding) keep using the chart distance, so a
+ * partial file works.
+ *
+ * Embedded default: a copy of words.pcv is compiled into the library
+ * (phrase_vectors_data.h, made by tools/embed_vectors.py). If you never call
+ * one of the load functions, the first comparison (or a call to
+ * phrase_vectors_dim() / phrase_vectors_coverage()) loads it automatically.
+ *   phrase_vectors_load(), _load_mem()   replace it with your own vectors; if
+ *                                        the load fails (-1) the embedded
+ *                                        ones stay the fallback
+ *   phrase_vectors_unload()              no vectors at all: the old chart-only
+ *                                        behaviour, and no automatic fallback
+ *   phrase_vectors_load_embedded()       switch back to the embedded vectors
+ * Compile with -DPHRASE_VECTORS_NO_EMBED to leave them out (the library is
+ * then chart-only until a file is loaded, and phrase_vectors_data.h is not
+ * needed).
+ *
+ * The automatic load is as thread-unsafe as the other lazy tables of this
+ * library: to use it from several threads, call phrase_vectors_dim() once at
+ * start-up first. Do not load / unload while other threads compare phrases
+ * (the tables are shared and read-only afterwards).
+ */
+int  phrase_vectors_load(const char *path);                /* 0 = ok, -1 = error */
+int  phrase_vectors_load_mem(const void *data, size_t size); /* same, from memory */
+int  phrase_vectors_load_embedded(void);   /* -1 when built with NO_EMBED     */
+void phrase_vectors_unload(void);
+int  phrase_vectors_dim(void);       /* dimension, 0 = no vectors loaded     */
+double phrase_vectors_coverage(void);/* share of entries that have a vector  */
+
+/* Cosine -> word similarity (see word_sim in phrase_curve.c):
+ *   s = ((cos + domain boost) - FLOOR) / (1 - FLOOR), clamped to [0,1],
+ *   then s^SHARPEN, then damped when the two words sit on opposite poles of
+ * the chart (static embeddings put antonyms close together; the chart does
+ * not). Tune FLOOR / SHARPEN on your own pairs: they depend on the vectors
+ * (run build_vectors.py with --remove-pcs 1..3 for well spread cosines). */
+#ifndef CURVE_VEC_FLOOR
+#define CURVE_VEC_FLOOR        0.20  /* cosines below this are no match      */
+#endif
+#ifndef CURVE_VEC_SHARPEN
+#define CURVE_VEC_SHARPEN      1.5   /* exponent on s of two different words */
+#endif
+#ifndef CURVE_VEC_DOMAIN_BOOST
+#define CURVE_VEC_DOMAIN_BOOST 0.05  /* added to cos for same-domain words   */
+#endif
+/* How the vector similarity and the chart similarity of a word pair are
+ * combined (both are in [0,1]):
+ *   0  vectors only
+ *   1  the larger of the two  (the chart keeps what it knows about your
+ *      domain, the vectors add general-language relatedness)
+ *   2  noisy-or: 1 - (1 - chart) * (1 - vectors)
+ *   3  average
+ * Pairs where either word has no vector always use the chart alone. */
+#ifndef CURVE_VEC_COMBINE
+#define CURVE_VEC_COMBINE      1
+#endif
+#ifndef CURVE_VEC_OPPOSE_DAMP
+#define CURVE_VEC_OPPOSE_DAMP  1.0   /* s *= 1 - DAMP * oppose(a, b)         */
+#endif
 /* ------------------------------------------------------------------ */
 /* Spline curve                                                       */
 /* ------------------------------------------------------------------ */
@@ -455,5 +536,4 @@ double phrase_words_exists(const char *phrase, const char *language);
  * curve_list_size > 0. With curve_list_size == 0 only the plane is drawn.
  */
 char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
-
 #endif

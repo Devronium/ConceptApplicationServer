@@ -1,11 +1,22 @@
 #include "phrase_curve.h"
 #include "english_words.h"
 
+/* The default word vectors, compiled in (see phrase_vectors_load() in
+ * phrase_curve.h). Made by tools/embed_vectors.py; build with
+ * -DPHRASE_VECTORS_NO_EMBED to leave them out. */
+#ifndef PHRASE_VECTORS_NO_EMBED
+#include "phrase_vectors_data.h"
+#if PHRASE_VECTORS_EMBEDDED_COUNT != ENGLISH_WORD_COUNT
+#error "phrase_vectors_data.h was made for a different dictionary: regenerate it"
+#endif
+#endif
+
 #if BASIC_WORD_NOUN != CURVE_POS_NOUN || BASIC_WORD_VERB != CURVE_POS_VERB
 #error "CURVE_POS_* must equal BASIC_WORD_NOUN / BASIC_WORD_VERB"
 #endif
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2846,6 +2857,7 @@ typedef struct {
     unsigned char *dom;
     unsigned char *kind;     /* CURVE_KIND_* of every point */
     unsigned char *pos;      /* CURVE_POS_* bits of every point */
+    unsigned short *eid;     /* dictionary entry + 1 of every point, 0 = unknown */
     char         **word;
     size_t         n, cap, known;
     int            err;
@@ -2863,6 +2875,7 @@ static void ctrl_free(Ctrl *c)
     free(c->dom);
     free(c->kind);
     free(c->pos);
+    free(c->eid);
     free(c->word);
     memset(c, 0, sizeof *c);
 }
@@ -2876,8 +2889,10 @@ static int ctrl_init(Ctrl *c, size_t cap)
     c->dom = malloc(cap * sizeof *c->dom);
     c->kind = malloc(cap * sizeof *c->kind);
     c->pos = malloc(cap * sizeof *c->pos);
+    c->eid = malloc(cap * sizeof *c->eid);
     c->word = calloc(cap, sizeof *c->word);
-    if (!c->pts || !c->w || !c->dom || !c->kind || !c->pos || !c->word) {
+    if (!c->pts || !c->w || !c->dom || !c->kind || !c->pos || !c->eid ||
+        !c->word) {
         ctrl_free(c);
         return -1;
     }
@@ -2905,11 +2920,13 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     Point pt;
     double wt;
     unsigned char dm, kd, pm;
+    unsigned short ei = 0;
     char *ws;
 
     if (c->err || (bw && skip_stop && entry_is_stopword(bw)))
         return;
     if (bw) {
+        ei = (unsigned short)(bw - english_words + 1);
         pt.x = bw->x;
         pt.y = bw->y;
         wt = word_weight(bw, exact);
@@ -2927,7 +2944,8 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     }
     /* merge consecutive identical points (keep the heavier weight / kind;
      * the label becomes "first second") */
-    if (c->n > 0 && c->pts[c->n - 1].x == pt.x && c->pts[c->n - 1].y == pt.y) {
+    if (c->n > 0 && c->pts[c->n - 1].x == pt.x && c->pts[c->n - 1].y == pt.y &&
+        c->eid[c->n - 1] == ei) {
         size_t last = c->n - 1, ol = strlen(c->word[last]);
         char *nw = realloc(c->word[last], ol + tl + 2);
 
@@ -2961,6 +2979,7 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     c->dom[c->n] = dm;
     c->kind[c->n] = kd;
     c->pos[c->n] = pm;
+    c->eid[c->n] = ei;
     c->word[c->n] = ws;
     c->n++;
 }
@@ -3425,6 +3444,7 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
         out->dom = c.dom;
         out->kind = c.kind;
         out->pos = c.pos;
+        out->eid = c.eid;
         out->word = c.word;
         out->n = 1;
         out->n_ctrl = 1;
@@ -3485,6 +3505,7 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
     out->n_ctrl = n_ctrl;
     out->kind = c.kind;                      /* per control point */
     out->pos = c.pos;
+    out->eid = c.eid;
     out->word = c.word;
     free(c.pts);
     free(c.w);
@@ -3519,6 +3540,7 @@ int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
     out->dom = c.dom;
     out->kind = c.kind;
     out->pos = c.pos;
+    out->eid = c.eid;
     out->word = c.word;
     out->n = c.n;
     out->n_ctrl = c.n;
@@ -3539,6 +3561,7 @@ void curve_free(Curve *c)
     free(c->dom);
     free(c->kind);
     free(c->pos);
+    free(c->eid);
     free(c->word);
     memset(c, 0, sizeof *c);
 }
@@ -3888,6 +3911,7 @@ typedef struct {
     int fn;                  /* 1 = function word                         */
     char key[24];            /* folded lowercase text of the word         */
     unsigned long long la, lb; /* cross-sense links this word is an end of */
+    unsigned short eid;      /* dictionary entry + 1 (selects the word vector) */
 } Wd;
 
 static const char *const FN_WORDS[] = {
@@ -4028,6 +4052,7 @@ static int extract_words(const Curve *c, Wd *w)
         w[k].x = c->pts[i].x;
         w[k].y = c->pts[i].y;
         w[k].dom = curve_d(c, i);
+        w[k].eid = c->eid ? c->eid[k] : 0;
         w[k].txt = c->word ? c->word[k] : NULL;
         w[k].imp = base * base;
         w[k].la = w[k].lb = 0;
@@ -4060,6 +4085,186 @@ static int extract_words(const Curve *c, Wd *w)
     return 1;
 }
 
+/* ---------- word vectors (optional, see phrase_curve.h) ---------- */
+
+/* One L2-normalised row of vec_dim floats per dictionary entry; vec_ok[i] is
+ * 0 for entries without a vector (they keep the chart distance). */
+static float         *vec_data;
+static unsigned char *vec_ok;
+static size_t         vec_dim;
+static size_t         vec_have;
+static int            vec_auto = 1;   /* 1: use the embedded vectors on first
+                                       * use, if nothing else was loaded */
+
+static void vec_ensure(void);
+
+static unsigned rd_u32(const unsigned char *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) |
+           ((unsigned)p[3] << 24);
+}
+
+static float rd_f32(const unsigned char *p)
+{
+    unsigned u = rd_u32(p);
+    float f;
+
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+void phrase_vectors_unload(void)
+{
+    free(vec_data);
+    free(vec_ok);
+    vec_data = NULL;
+    vec_ok = NULL;
+    vec_dim = vec_have = 0;
+    vec_auto = 0;              /* asked for no vectors: chart distance only */
+}
+
+int phrase_vectors_dim(void)
+{
+    vec_ensure();
+    return (int)vec_dim;
+}
+
+double phrase_vectors_coverage(void)
+{
+    vec_ensure();
+    return vec_dim ? (double)vec_have / (double)ENGLISH_WORD_COUNT : 0.0;
+}
+
+/* Format "PCV1" (little endian):
+ *   0  "PCV1"
+ *   4  u32 dim            (1..4096)
+ *   8  u32 count          (must be ENGLISH_WORD_COUNT)
+ *  12  u32 dtype          0 = float32 rows, 1 = int8 rows with a float32
+ *                         scale in front of each row (value = q * scale)
+ *  16  rows
+ * A row of zeros means "no vector for this entry". */
+int phrase_vectors_load_mem(const void *data, size_t size)
+{
+    const unsigned char *p = data;
+    unsigned dim, count, dtype;
+    size_t i, k, row_bytes, have = 0;
+    float *vd;
+    unsigned char *ok;
+
+    if (!data || size < 16 || memcmp(p, "PCV1", 4) != 0)
+        return -1;
+    dim = rd_u32(p + 4);
+    count = rd_u32(p + 8);
+    dtype = rd_u32(p + 12);
+    if (dim < 1 || dim > 4096 || count != ENGLISH_WORD_COUNT || dtype > 1)
+        return -1;
+    row_bytes = dtype == 0 ? (size_t)dim * 4 : 4 + (size_t)dim;
+    if (size - 16 < (size_t)count * row_bytes)
+        return -1;
+    vd = malloc((size_t)count * dim * sizeof *vd);
+    ok = calloc(count, 1);
+    if (!vd || !ok) {
+        free(vd);
+        free(ok);
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        const unsigned char *r = p + 16 + i * row_bytes;
+        float *o = vd + i * dim;
+        double norm = 0.0;
+
+        if (dtype == 0) {
+            for (k = 0; k < dim; k++)
+                o[k] = rd_f32(r + 4 * k);
+        } else {
+            float scale = rd_f32(r);
+
+            for (k = 0; k < dim; k++)
+                o[k] = (float)(signed char)r[4 + k] * scale;
+        }
+        for (k = 0; k < dim; k++) {
+            if (!(o[k] == o[k]))              /* NaN: reject the row */
+                o[k] = 0.0f;
+            norm += (double)o[k] * o[k];
+        }
+        if (norm < 1e-12) {
+            memset(o, 0, dim * sizeof *o);
+            continue;
+        }
+        norm = 1.0 / sqrt(norm);
+        for (k = 0; k < dim; k++)
+            o[k] = (float)(o[k] * norm);
+        ok[i] = 1;
+        have++;
+    }
+    phrase_vectors_unload();
+    vec_data = vd;
+    vec_ok = ok;
+    vec_dim = dim;
+    vec_have = have;
+    return 0;
+}
+
+int phrase_vectors_load(const char *path)
+{
+    FILE *f;
+    long len;
+    unsigned char *buf;
+    int rc;
+
+    if (!path || !(f = fopen(path, "rb")))
+        return -1;
+    if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 16 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
+    buf = malloc((size_t)len);
+    if (!buf || fread(buf, 1, (size_t)len, f) != (size_t)len) {
+        free(buf);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    rc = phrase_vectors_load_mem(buf, (size_t)len);
+    free(buf);
+    return rc;
+}
+
+int phrase_vectors_load_embedded(void)
+{
+#ifndef PHRASE_VECTORS_NO_EMBED
+    return phrase_vectors_load_mem(phrase_vectors_embedded,
+                                   sizeof phrase_vectors_embedded);
+#else
+    return -1;
+#endif
+}
+
+/* Called before every comparison: when no vectors were loaded and none were
+ * switched off with phrase_vectors_unload(), load the embedded ones, once. */
+static void vec_ensure(void)
+{
+    if (vec_auto && !vec_data) {
+        vec_auto = 0;                       /* try only once */
+        (void)phrase_vectors_load_embedded();
+    }
+}
+
+/* Cosine of two entries (rows are unit length): the dot product. */
+static double vec_cos(size_t ea, size_t eb)
+{
+    const float *x = vec_data + ea * vec_dim, *y = vec_data + eb * vec_dim;
+    float acc = 0.0f;
+    size_t k;
+
+    for (k = 0; k < vec_dim; k++)
+        acc += x[k] * y[k];
+    return (double)acc;
+}
+
+static double oppose(const Wd *a, const Wd *b);
+
 /* Similarity in [0,1] of two words. */
 static double word_sim(const Wd *a, const Wd *b)
 {
@@ -4091,8 +4296,15 @@ static double word_sim(const Wd *a, const Wd *b)
         if (s > CURVE_UNKNOWN_MAXSIM)
             s = CURVE_UNKNOWN_MAXSIM;
     } else {
+        /* both words known: word vectors when both entries have one, the
+         * chart distance otherwise */
+        int use_vec = vec_data && a->eid && b->eid &&
+                      vec_ok[a->eid - 1] && vec_ok[b->eid - 1];
+        int same_entry;
+
         d = sqrt(dx * dx + dy * dy);
-        if (d == 0.0 && a->key[0] && b->key[0]) {
+        same_entry = use_vec ? a->eid == b->eid : d == 0.0;
+        if (same_entry && a->key[0] && b->key[0]) {
             /* same dictionary entry: the exact written form scores best */
             size_t p = 0, la = strlen(a->key), lb = strlen(b->key);
             size_t mn = la < lb ? la : lb, mx = la < lb ? lb : la;
@@ -4101,16 +4313,54 @@ static double word_sim(const Wd *a, const Wd *b)
                 p++;
             return 1.0 - CURVE_SURFACE_WEIGHT * (1.0 - (double)p / (double)mx);
         }
-        if (a->dom && a->dom == b->dom)
-            d /= CURVE_DOMAIN_CLOSER;     /* same field of use: closer */
-        s = 0.0;
-        if (d < cutoff) {
-            s = exp(-d / CURVE_WORD_SIGMA);
-            s = (s - CURVE_WORD_FLOOR) / (1.0 - CURVE_WORD_FLOOR);
-            if (s > 0.0 && CURVE_DIFF_SHARPEN != 1.0)
-                s = pow(s, CURVE_DIFF_SHARPEN);
-            if (s < 0.0)
-                s = 0.0;
+        {   /* similarity from the chart: the curated, domain-specific view */
+            double dc = d;
+
+            if (a->dom && a->dom == b->dom)
+                dc /= CURVE_DOMAIN_CLOSER;    /* same field of use: closer */
+            s = 0.0;
+            if (dc < cutoff) {
+                s = exp(-dc / CURVE_WORD_SIGMA);
+                s = (s - CURVE_WORD_FLOOR) / (1.0 - CURVE_WORD_FLOOR);
+                if (s > 0.0 && CURVE_DIFF_SHARPEN != 1.0)
+                    s = pow(s, CURVE_DIFF_SHARPEN);
+                if (s < 0.0)
+                    s = 0.0;
+            }
+        }
+        if (use_vec) {
+            /* similarity from the word vectors: the general-language view,
+             * combined with the chart one (CURVE_VEC_COMBINE) */
+            double cs = vec_cos((size_t)a->eid - 1, (size_t)b->eid - 1);
+            double sv;
+
+            if (a->dom && a->dom == b->dom)
+                cs += CURVE_VEC_DOMAIN_BOOST;     /* same field of use */
+            sv = (cs - CURVE_VEC_FLOOR) / (1.0 - CURVE_VEC_FLOOR);
+            if (sv > 1.0)
+                sv = 1.0;
+            if (sv > 0.0) {
+                if (CURVE_VEC_SHARPEN != 1.0)
+                    sv = pow(sv, CURVE_VEC_SHARPEN);
+                /* static vectors put antonyms close together: the chart
+                 * knows they are on opposite poles, so damp them (they
+                 * then count as unmatched and feed the contradiction logic) */
+                sv *= 1.0 - CURVE_VEC_OPPOSE_DAMP * oppose(a, b);
+                if (sv < 0.0)
+                    sv = 0.0;
+            } else {
+                sv = 0.0;
+            }
+#if CURVE_VEC_COMBINE == 0
+            s = sv;                                   /* vectors only */
+#elif CURVE_VEC_COMBINE == 1
+            if (sv > s)                               /* the better of the two */
+                s = sv;
+#elif CURVE_VEC_COMBINE == 2
+            s = 1.0 - (1.0 - s) * (1.0 - sv);         /* noisy-or */
+#else
+            s = 0.5 * (s + sv);                       /* average */
+#endif
         }
         {   /* cross-sense links: related although far apart on the chart */
             unsigned long long m = (a->la & b->lb) | (a->lb & b->la);
@@ -4224,6 +4474,7 @@ static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
     void *heap = NULL;
     int ok = 0;
 
+    vec_ensure();
     minn = na < nb ? na : nb;
     w = nb + 1;
     if (na > WD_STACK || nb > WD_STACK) {
@@ -4384,6 +4635,7 @@ static Curve curve_view(const Curve *c, size_t start, size_t len)
     v.dom  = c->dom  ? c->dom  + start : NULL;
     v.kind = c->kind ? c->kind + start : NULL;
     v.pos  = c->pos  ? c->pos  + start : NULL;
+    v.eid  = c->eid  ? c->eid  + start : NULL;
     v.word = c->word ? c->word + start : NULL;
     v.n = v.n_ctrl = len;
     return v;
