@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <map>
+#include <set>
 #ifndef NO_VECTORS
  #include <vector>
 #endif
@@ -3913,6 +3914,302 @@ CONCEPT_FUNCTION_IMPL(hunpack, 1)
         SetVariable(RESULT, -1, out_buf, data_len);
     } else {
         RETURN_STRING("");
+    }
+END_IMPL
+//---------------------------------------------------------------------------
+#define TOXML2_MAX_DEPTH    64
+
+static void ToXML2Object(void *class_ptr, pugi::xml_node parent, std::set<void *> &path, int depth);
+static void ToXML2Array(void *var, void *arr_id, pugi::xml_node parent, std::set<void *> &path, int depth);
+
+// turns an array key / member name into a valid XML element name
+static AnsiString ToXML2Name(const char *name) {
+    if ((!name) || (!name[0]))
+        return AnsiString("item");
+
+    AnsiString    result;
+    unsigned char first = (unsigned char)name[0];
+    // names cannot start with a digit, '-' or '.'
+    if ((isdigit(first)) || (first == '-') || (first == '.'))
+        result = "_";
+    result += name;
+
+    char *s  = (char *)result.c_str();
+    int  len = result.Length();
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        // bytes >= 0x80 are kept (UTF-8 letters)
+        if ((c < 0x80) && (!isalnum(c)) && (c != '_') && (c != '-') && (c != '.') && (c != ':'))
+            s[i] = '_';
+    }
+    return result;
+}
+
+// writes a value inside the given node
+static void ToXML2Value(int type, char *szData, NUMBER nData, void *class_ptr, void *var, void *arr_id, pugi::xml_node node, std::set<void *> &path, int depth) {
+    switch (type) {
+        case VARIABLE_STRING:
+            if ((szData) && (nData > 0))
+                node.append_child(pugi::node_pcdata).set_value(szData);
+            break;
+
+        case VARIABLE_NUMBER:
+            {
+                AnsiString num(nData);
+                node.append_child(pugi::node_pcdata).set_value(num.c_str());
+            }
+            break;
+
+        case VARIABLE_ARRAY:
+            ToXML2Array(var, arr_id, node, path, depth + 1);
+            break;
+
+        case VARIABLE_CLASS:
+            ToXML2Object(class_ptr, node, path, depth + 1);
+            break;
+
+        // delegates are not data, the node is left empty
+    }
+}
+
+static void ToXML2Array(void *var, void *arr_id, pugi::xml_node parent, std::set<void *> &path, int depth) {
+    if ((depth > TOXML2_MAX_DEPTH) || (path.count(arr_id)))
+        return;
+
+    int count = LocalInvoker(INVOKE_GET_ARRAY_COUNT, var);
+    if (count <= 0)
+        return;
+
+    char **keys = (char **)malloc(count * sizeof(char *));
+    if (!keys)
+        return;
+    memset(keys, 0, count * sizeof(char *));
+    LocalInvoker(INVOKE_ARRAY_KEYS, var, keys, (INTEGER)count);
+
+    path.insert(arr_id);
+    for (int i = 0; i < count; i++) {
+        void *elem = 0;
+        LocalInvoker(INVOKE_ARRAY_VARIABLE, var, i, &elem);
+        if (!elem)
+            continue;
+
+        INTEGER type    = 0;
+        char    *szData = 0;
+        NUMBER  nData   = 0;
+        LocalInvoker(INVOKE_GET_VARIABLE, elem, &type, &szData, &nData);
+
+        // no key: add the value directly to the parent
+        pugi::xml_node node = parent;
+        if ((keys[i]) && (keys[i][0]))
+            node = parent.append_child(ToXML2Name(keys[i]).c_str());
+        ToXML2Value(type, szData, nData, szData, elem, szData, node, path, depth);
+    }
+    path.erase(arr_id);
+    free(keys);
+}
+
+// appends <ClassName> to parent, with one child node per member
+static void ToXML2Object(void *class_ptr, pugi::xml_node parent, std::set<void *> &path, int depth) {
+    if ((!class_ptr) || (depth > TOXML2_MAX_DEPTH) || (path.count(class_ptr)))
+        return;
+
+    char *class_name  = 0;
+    int  members_count = LocalInvoker(INVOKE_GET_SERIAL_CLASS, class_ptr, (int)0, &class_name, (char **)0, (char *)0, (char *)0, (char *)0, (char **)0, (NUMBER *)0, (char *)0, (char *)0);
+
+    pugi::xml_node node = parent.append_child(ToXML2Name(class_name ? class_name : "object").c_str());
+    if (members_count <= 0)
+        return;
+
+    char   **members       = new char * [members_count];
+    char   *flags          = new char[members_count];
+    char   *access         = new char[members_count];
+    char   *types          = new char[members_count];
+    char   **szValues      = new char * [members_count];
+    NUMBER *nValues        = new NUMBER[members_count];
+    void   **class_data    = new void * [members_count];
+    void   **variable_data = new void * [members_count];
+
+    int result = LocalInvoker(INVOKE_GET_SERIAL_CLASS, class_ptr, members_count, &class_name, members, flags, access, types, (const char **)szValues, nValues, class_data, variable_data);
+    if (result == 0) {
+        path.insert(class_ptr);
+        for (int i = 0; i < members_count; i++) {
+            if ((flags[i] != 0) || (types[i] == VARIABLE_DELEGATE))
+                continue;
+
+            pugi::xml_node child = node.append_child(ToXML2Name(members[i]).c_str());
+            ToXML2Value(types[i], szValues[i], nValues[i], class_data[i], variable_data[i], class_data[i], child, path, depth);
+        }
+        path.erase(class_ptr);
+    }
+
+    delete[] members;
+    delete[] flags;
+    delete[] access;
+    delete[] types;
+    delete[] szValues;
+    delete[] nValues;
+    delete[] class_data;
+    delete[] variable_data;
+}
+
+//---------------------------------------------------------------------------
+// string XMLSerialize(object|array[, format=1[, root_name="root"]])
+//---------------------------------------------------------------------------
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(XMLSerialize, 1, 3)
+    RESET_ERROR
+    int        format = 1;
+    const char *root  = "root";
+
+    if (PARAMETERS_COUNT > 1) {
+        T_NUMBER(XMLSerialize, 1)
+        format = PARAM_INT(1);
+    }
+    if (PARAMETERS_COUNT > 2) {
+        T_STRING(XMLSerialize, 2)
+        root = PARAM(2);
+    }
+
+    void *var    = PARAMETER(0);
+    char *szData = 0;
+    GetVariable(var, &TYPE, &szData, &nDUMMY_FILL);
+    if ((TYPE != VARIABLE_CLASS) && (TYPE != VARIABLE_ARRAY))
+        return (void *)"XMLSerialize: parameter 1 must be an object or an array";
+
+    pugi::xml_document doc;
+    std::set<void *>   path;
+    unsigned int       flags = format ? pugi::format_default : pugi::format_raw;
+
+    if (TYPE == VARIABLE_CLASS) {
+        // the class name is the root node
+        ToXML2Object(szData, doc, path, 0);
+    } else
+    if (root[0]) {
+        pugi::xml_node node = doc.append_child(ToXML2Name(root).c_str());
+        ToXML2Array(var, szData, node, path, 0);
+    } else {
+        // empty root name: output an XML fragment
+        ToXML2Array(var, szData, doc, path, 0);
+        flags |= pugi::format_no_declaration;
+    }
+
+    SimpleWriter writer;
+    doc.save(writer, format ? "\t" : "", flags, pugi::encoding_utf8);
+
+    if (writer.buffer.Length()) {
+        RETURN_BUFFER((char *)writer.buffer.c_str(), writer.buffer.Length());
+    } else {
+        RETURN_STRING("");
+    }
+END_IMPL
+//---------------------------------------------------------------------------
+// array XMLDeserialize(string xml[, var error[, keep_root=0]])
+//---------------------------------------------------------------------------
+
+static void FromXML2Fill(void *arr, INVOKE_CALL Invoke, pugi::xml_node node, int depth);
+
+static bool FromXML2IsText(pugi::xml_node node) {
+    return (node.type() == pugi::node_pcdata) || (node.type() == pugi::node_cdata);
+}
+
+// node with attributes or child elements => array, otherwise => string
+static void FromXML2Value(void *var, INVOKE_CALL Invoke, pugi::xml_node node, int depth) {
+    bool complex = (bool)node.first_attribute();
+    std::string text;
+    for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+        if (child.type() == pugi::node_element)
+            complex = true;
+        else
+        if (FromXML2IsText(child))
+            text += child.value();
+    }
+
+    if (complex) {
+        CREATE_ARRAY(var);
+        if (depth < TOXML2_MAX_DEPTH)
+            FromXML2Fill(var, Invoke, node, depth + 1);
+    } else {
+        Invoke(INVOKE_SET_VARIABLE, var, (INTEGER)VARIABLE_STRING, text.c_str(), (NUMBER)text.size());
+    }
+}
+
+// returns the variable for a name; repeated names are grouped in a list
+static void *FromXML2Slot(void *arr, INVOKE_CALL Invoke, const char *name, std::map<std::string, int> &names, std::map<std::string, void *> &groups) {
+    void *var = 0;
+    if (names[name] < 2) {
+        Invoke(INVOKE_ARRAY_VARIABLE_BY_KEY, arr, (char *)name, &var);
+        return var;
+    }
+
+    void *&group = groups[name];
+    if (!group) {
+        Invoke(INVOKE_ARRAY_VARIABLE_BY_KEY, arr, (char *)name, &group);
+        if (!group)
+            return 0;
+        CREATE_ARRAY(group);
+    }
+    INTEGER index = Invoke(INVOKE_GET_ARRAY_COUNT, group);
+    Invoke(INVOKE_ARRAY_VARIABLE, group, index, &var);
+    return var;
+}
+
+static void FromXML2Fill(void *arr, INVOKE_CALL Invoke, pugi::xml_node node, int depth) {
+    std::map<std::string, int>    names;
+    std::map<std::string, void *> groups;
+
+    for (pugi::xml_attribute attr = node.first_attribute(); attr; attr = attr.next_attribute())
+        names[attr.name()]++;
+    for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+        if (child.type() == pugi::node_element)
+            names[child.name()]++;
+    }
+
+    for (pugi::xml_attribute attr = node.first_attribute(); attr; attr = attr.next_attribute()) {
+        void *var = FromXML2Slot(arr, Invoke, attr.name(), names, groups);
+        if (var)
+            Invoke(INVOKE_SET_VARIABLE, var, (INTEGER)VARIABLE_STRING, attr.value(), (NUMBER)strlen(attr.value()));
+    }
+
+    for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+        if (child.type() == pugi::node_element) {
+            void *var = FromXML2Slot(arr, Invoke, child.name(), names, groups);
+            if (var)
+                FromXML2Value(var, Invoke, child, depth);
+        } else
+        if (FromXML2IsText(child)) {
+            // text without a tag => element without a key
+            void    *var  = 0;
+            INTEGER index = Invoke(INVOKE_GET_ARRAY_COUNT, arr);
+            Invoke(INVOKE_ARRAY_VARIABLE, arr, index, &var);
+            if (var)
+                Invoke(INVOKE_SET_VARIABLE, var, (INTEGER)VARIABLE_STRING, child.value(), (NUMBER)strlen(child.value()));
+        }
+    }
+}
+
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(XMLDeserialize, 1, 3)
+    T_STRING(XMLDeserialize, 0)
+    int keep_root = 0;
+    if (PARAMETERS_COUNT > 2) {
+        T_NUMBER(XMLDeserialize, 2)
+        keep_root = PARAM_INT(2);
+    }
+
+    pugi::xml_document     doc;
+    pugi::xml_parse_result result = doc.load_buffer(PARAM(0), PARAM_LEN(0), pugi::parse_default | pugi::parse_fragment);
+
+    CREATE_ARRAY(RESULT);
+    if (PARAMETERS_COUNT > 1) {
+        SET_STRING(1, (result ? "" : result.description()));
+    }
+    if (result) {
+        pugi::xml_node root = doc.document_element();
+        // a single top element is the wrapper added by XMLSerialize;
+        // fragments (several top nodes) are returned as they are
+        bool single = (root) && (doc.first_child() == root) && (!root.next_sibling());
+        if ((single) && (!keep_root))
+            FromXML2Fill(RESULT, Invoke, root, 0);
+        else
+            FromXML2Fill(RESULT, Invoke, doc, 0);
     }
 END_IMPL
 //---------------------------------------------------------------------------

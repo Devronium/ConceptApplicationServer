@@ -128,12 +128,20 @@ typedef struct {
  *                   softening kitap -> kitabı, yirmi bir, ...)
  *   "nl"            Dutch    (ë ï optional; plurals, diminutives, gewerkt,
  *                   mannen -> man, huizen -> huis, eenentwintig, ...)
+ *   "pt"            Portuguese (Brazilian spelling; ã õ ç optional; plurals,
+ *                   feminine forms, verb conjugations, diminutives, -mente,
+ *                   vinte e um, ...)
+ *   "ar"            Arabic   (vowel marks and tatweel are ignored, alef/hamza
+ *                   variants, alef maqsura and ta marbuta are unified; the
+ *                   clitics و ف ب ك ل س ال, plural / dual / pronoun suffixes,
+ *                   verb prefixes, the common broken plurals, and numbers
+ *                   such as "ثلاثة وعشرون")
  *   "ro-RO", "RO"   accepted too (only the first two letters count)
  *   anything else   English
  *
  * All the languages are looked up in the same table (english_words[]): the
  * English headword is `word`, the others are `word_ro`, `word_fr`,
- * `word_de`, `word_es`, `word_hu`, `word_sv`, `word_tr` and `word_nl`, and all of them map to the same
+ * `word_de`, `word_es`, `word_hu`, `word_sv`, `word_tr`, `word_nl`, `word_pt` and `word_ar`, and all of them map to the same
  * coordinates, so phrases in different languages that mean the same thing
  * produce (nearly) the same curve. A phrase is read in one language; for
  * mixed text pick the main language.
@@ -146,10 +154,10 @@ typedef struct {
 
 /*
  * Guesses the language of `phrase`: returns "en", "ro", "fr", "de", "es",
- * "hu", "sv", "tr" or "nl" (a static string, never NULL). Every language is scored on its
+ * "hu", "sv", "tr", "nl", "pt" or "ar" (a static string, never NULL). Every language is scored on its
  * dictionary hits (an exact word counts more than a stemmed one), on words
  * that exist only in that language and on typical letters and punctuation
- * (ă ș ț, ß, ñ ¿ ¡, ő ű, å, ğ ı İ, French elisions such as l' d' j', Romanian n-am).
+ * (ă ș ț, ß, ñ ¿ ¡, ő ű, å, ğ ı İ, ã õ, Arabic letters, French elisions such as l' d' j', Romanian n-am).
  * Returns "en" when the phrase has no recognizable words or when English
  * ties with another language: pass `lang` explicitly for one-word input.
  */

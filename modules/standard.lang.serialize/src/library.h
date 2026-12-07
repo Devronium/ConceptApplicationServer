@@ -63,5 +63,7 @@ CONCEPT_FUNCTION(gzip_compress)
 CONCEPT_FUNCTION(gzip_done)
 
 CONCEPT_FUNCTION(deleteArrayElement)
+CONCEPT_FUNCTION(XMLSerialize)
+CONCEPT_FUNCTION(XMLDeserialize)
 }
 #endif // __LIBRARY_H

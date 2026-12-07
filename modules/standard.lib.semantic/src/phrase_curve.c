@@ -9,8 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_SV = 6, L_TR = 7, L_NL = 8,
-       L_COUNT = 9 } Lang;
+typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_SV = 6, L_TR = 7, L_NL = 8, L_PT = 9, L_AR = 10,
+       L_COUNT = 11 } Lang;
 
 /* The word of entry `b` in language L ("" when it has no equivalent). */
 static const char *lang_word(const BasicWord *b, Lang L)
@@ -24,6 +24,8 @@ static const char *lang_word(const BasicWord *b, Lang L)
     case L_SV: return b->word_sv;
     case L_TR: return b->word_tr;
     case L_NL: return b->word_nl;
+    case L_PT: return b->word_pt;
+    case L_AR: return b->word_ar;
     default:   return b->word;
     }
 }
@@ -300,7 +302,9 @@ static int is_letter_cp(unsigned cp)
     if (cp < 0x80)
         return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
     return (cp >= 0xC0 && cp <= 0x24F && cp != 0xD7 && cp != 0xF7) ||
-           (cp >= 0x1E00 && cp <= 0x1EFF);
+           (cp >= 0x1E00 && cp <= 0x1EFF) ||
+           (cp >= 0x621 && cp <= 0x65F) || (cp >= 0x66E && cp <= 0x6D3) ||
+           (cp >= 0x6FA && cp <= 0x6FF);               /* Arabic script */
 }
 
 /* Lowercase; Romanian cedilla letters are mapped to the correct
@@ -353,6 +357,26 @@ static char fold_cp(unsigned cp)
  *   fold == 1: diacritics removed (ă â î ș ț -> a a i s t)
  * Returns the length written (dst is NUL terminated), or 0 if it does not
  * fit. */
+/* Arabic normalization: vowel marks, tatweel and Quranic signs are dropped;
+ * with fold also alef/hamza forms, alef maqsura, ta marbuta and the Persian
+ * letter forms are unified. Returns 0 for a dropped mark. */
+static unsigned ar_norm(unsigned cp, int fold)
+{
+    if ((cp >= 0x64B && cp <= 0x65F) || cp == 0x640 || cp == 0x670 ||
+        (cp >= 0x6D6 && cp <= 0x6ED))
+        return 0;
+    if (!fold)
+        return cp;
+    switch (cp) {
+    case 0x622: case 0x623: case 0x625: case 0x671: return 0x627;  /* آ أ إ ٱ -> ا */
+    case 0x649: case 0x626: case 0x6CC: return 0x64A;              /* ى ئ ی -> ي */
+    case 0x629: case 0x6BE: case 0x6C1: return 0x647;              /* ة -> ه */
+    case 0x624: return 0x648;                                      /* ؤ -> و */
+    case 0x6A9: return 0x643;                                      /* ک -> ك */
+    }
+    return cp;
+}
+
 static size_t lang_normalize(const char *src, size_t n, char *dst, size_t cap,
                              int fold)
 {
@@ -373,6 +397,14 @@ static size_t lang_normalize(const char *src, size_t n, char *dst, size_t cap,
         }
         cp = utf8_decode(src + i, n - i, &l);
         i += (size_t)l;
+        if (cp >= 0x600 && cp <= 0x6FF) {      /* Arabic: marks out, letters unified */
+            if (o + 5 > cap)
+                return 0;
+            cp = ar_norm(cp, fold);
+            if (cp)
+                o += utf8_encode(cp, dst + o);
+            continue;
+        }
         cp = lower_cp(cp);
         if (cp == 0x2019 || cp == 0x2018)
             cp = '\'';                      /* typographic apostrophe */
@@ -718,7 +750,7 @@ static size_t sub_last(const char *stem, size_t sl, const char *from,
     return sl - fl + tl;
 }
 
-static const BasicWord *es_try_alt(const char *stem, size_t sl, const char *add)
+static const BasicWord *es_try_alt(Lang L, const char *stem, size_t sl, const char *add)
 {
     static const char *const V[][2] = {
         {"", ""}, {"ie", "e"}, {"ue", "o"}, {"i", "e"}, {"u", "o"}
@@ -758,7 +790,7 @@ static const BasicWord *es_try_alt(const char *stem, size_t sl, const char *add)
                 if (!bl)
                     continue;
             }
-            bw = lang_try(L_ES, b, bl, add);
+            bw = lang_try(L, b, bl, add);
             if (bw)
                 return bw;
         }
@@ -1798,6 +1830,217 @@ static const BasicWord *nl_try_alt(const char *stem, size_t sl, const char *add)
     return NULL;
 }
 
+/* ---------- Portuguese ---------- */
+static const char *const PT_IRREGULAR[][2] = {
+    {"sou", "ser"}, {"es", "ser"}, {"somos", "ser"}, {"sao", "ser"}, {"foi", "ser"},
+    {"fui", "ser"}, {"foram", "ser"}, {"fomos", "ser"}, {"seja", "ser"}, {"sendo", "ser"},
+    {"sido", "ser"}, {"eram", "ser"}, {"estou", "estar"}, {"esta", "estar"},
+    {"estamos", "estar"}, {"estao", "estar"}, {"estive", "estar"}, {"esteve", "estar"},
+    {"estava", "estar"}, {"tenho", "ter"}, {"tem", "ter"}, {"temos", "ter"}, {"tinha", "ter"},
+    {"teve", "ter"}, {"tive", "ter"}, {"tiveram", "ter"}, {"vou", "ir"}, {"vai", "ir"},
+    {"vamos", "ir"}, {"vao", "ir"}, {"faco", "fazer"}, {"faz", "fazer"}, {"fazem", "fazer"},
+    {"fez", "fazer"}, {"fiz", "fazer"}, {"fazia", "fazer"}, {"digo", "dizer"}, {"diz", "dizer"},
+    {"disse", "dizer"}, {"dito", "dizer"}, {"vejo", "ver"}, {"ve", "ver"}, {"viu", "ver"},
+    {"visto", "ver"}, {"via", "ver"}, {"venho", "vir"}, {"vem", "vir"}, {"veio", "vir"},
+    {"vim", "vir"}, {"vindo", "vir"}, {"posso", "poder"}, {"pode", "poder"}, {"podem", "poder"},
+    {"pude", "poder"}, {"quero", "querer"}, {"quer", "querer"}, {"quis", "querer"},
+    {"sei", "saber"}, {"sabe", "saber"}, {"soube", "saber"}, {"dou", "dar"}, {"da", "dar"},
+    {"deu", "dar"}, {"deram", "dar"}, {"dado", "dar"}, {"trago", "trazer"}, {"traz", "trazer"},
+    {"trouxe", "trazer"}, {"leio", "ler"}, {"le", "ler"}, {"ouco", "ouvir"},
+    {"durmo", "dormir"}, {"saio", "sair"}, {"voce", "tu"}, {"voces", "tu"}, {"elas", "eles"},
+    {"minha", "meu"}, {"meus", "meu"}, {"minhas", "meu"}, {"tua", "teu"}, {"teus", "teu"},
+    {"tuas", "teu"}, {"nossa", "nosso"}, {"nossos", "nosso"}, {"nossas", "nosso"},
+    {"dela", "dele"}, {"delas", "deles"}, {"aquele", "aquele"}, {"este", "este"},
+    {"estas", "este"}, {"estes", "este"}, {"melhor", "bom"}, {"pior", "mau"},
+    {"maior", "grande"}, {"menor", "pequeno"}, {"boa", "bom"}, {"bons", "bom"}, {"boas", "bom"},
+    {"homens", "homem"}, {"maos", "mao"}, {"paes", "pai"}, {"cidadaos", "cidadao"}, {NULL, NULL}
+};
+static const SufRule PT_RULES[] = {
+    {"amente", {"o", "a", NULL}, 0},
+    {"mente", {"", "e", NULL}, 0},
+    {"issimos", {"o", NULL}, 0},
+    {"issimas", {"a", NULL}, 0},
+    {"issimo", {"o", "", NULL}, 0},
+    {"issima", {"a", "", NULL}, 0},
+    {"zinho", {"", "o", NULL}, 0},
+    {"zinha", {"", "a", NULL}, 0},
+    {"inhos", {"o", NULL}, 0},
+    {"inhas", {"a", NULL}, 0},
+    {"inho", {"o", "", NULL}, 0},
+    {"inha", {"a", "", NULL}, 0},
+    {"oes", {"ao", NULL}, 0},
+    {"aes", {"ao", NULL}, 0},
+    {"aos", {"ao", NULL}, 0},
+    {"ais", {"al", NULL}, 0},
+    {"eis", {"el", "il", NULL}, 0},
+    {"ois", {"ol", NULL}, 0},
+    {"uis", {"ul", NULL}, 0},
+    {"ns", {"m", NULL}, 0},
+    {"ando", {"ar", NULL}, 1},
+    {"endo", {"er", "ir", NULL}, 1},
+    {"indo", {"ir", NULL}, 1},
+    {"ados", {"ar", NULL}, 1},
+    {"adas", {"ar", NULL}, 1},
+    {"ado", {"ar", NULL}, 1},
+    {"ada", {"ar", NULL}, 1},
+    {"idos", {"er", "ir", NULL}, 1},
+    {"idas", {"er", "ir", NULL}, 1},
+    {"ido", {"er", "ir", NULL}, 1},
+    {"ida", {"er", "ir", NULL}, 1},
+    {"aram", {"ar", NULL}, 1},
+    {"eram", {"er", NULL}, 1},
+    {"iram", {"ir", NULL}, 1},
+    {"avam", {"ar", NULL}, 1},
+    {"iam", {"er", "ir", NULL}, 1},
+    {"amos", {"ar", NULL}, 1},
+    {"emos", {"er", NULL}, 1},
+    {"imos", {"ir", NULL}, 1},
+    {"aste", {"ar", NULL}, 1},
+    {"este", {"er", NULL}, 1},
+    {"iste", {"ir", NULL}, 1},
+    {"avas", {"ar", NULL}, 1},
+    {"ava", {"ar", NULL}, 1},
+    {"ias", {"er", "ir", "", NULL}, 1},
+    {"ia", {"er", "ir", "", NULL}, 1},
+    {"ou", {"ar", NULL}, 1},
+    {"eu", {"er", NULL}, 1},
+    {"iu", {"ir", NULL}, 1},
+    {"ei", {"", "ar", "er", "ir", NULL}, 1},
+    {"ao", {"", NULL}, 0},
+    {"es", {"", "er", "ir", "e", NULL}, 1},
+    {"em", {"er", "ir", NULL}, 1},
+    {"as", {"a", "ar", "o", NULL}, 1},
+    {"am", {"ar", "er", "ir", NULL}, 1},
+    {"os", {"o", NULL}, 0},
+    {"o", {"ar", "er", "ir", NULL}, 1},
+    {"a", {"o", "ar", "", NULL}, 1},
+    {"e", {"", "er", "ir", NULL}, 1},
+    {"s", {"", NULL}, 0},
+};
+/* ---------- Arabic ---------- */
+static const char *const AR_IRREGULAR[][2] = {
+    {"رجال", "رجل"}, {"نساء", "امرأة"}, {"اطفال", "طفل"}, {"اولاد", "ولد"}, {"بيوت", "بيت"},
+    {"ايام", "يوم"}, {"مدن", "مدينة"}, {"اسماء", "اسم"}, {"اشياء", "شيء"}, {"عيون", "عين"},
+    {"ايدي", "يد"}, {"كبار", "كبير"}, {"صغار", "صغير"}, {"اصدقاء", "صديق"}, {"ملوك", "ملك"},
+    {"بلدان", "بلد"}, {"دول", "دولة"}, {"اعوام", "سنة"}, {"سنوات", "سنة"}, {"مدارس", "مدرسة"},
+    {"جبال", "جبل"}, {"انهار", "نهر"}, {"بحار", "بحر"}, {"اشجار", "شجرة"}, {"طيور", "طائر"},
+    {"ازهار", "زهرة"}, {"قلوب", "قلب"}, {"رووس", "رأس"}, {"اقدام", "قدم"}, {"ابواب", "باب"},
+    {"نوافذ", "نافذة"}, {"غرف", "غرفة"}, {"شوارع", "شارع"}, {"كلاب", "كلب"}, {"خيول", "حصان"},
+    {"احصنه", "حصان"}, {"عظام", "عظم"}, {"اسنان", "سن"}, {"شهور", "شهر"}, {"اسابيع", "أسبوع"},
+    {"اموال", "مال"}, {"وجوه", "وجه"}, {"اعين", "عين"}, {"اذان", "أذن"}, {"عمال", "عامل"},
+    {"طلاب", "طالب"}, {"هذه", "هذا"}, {"تلك", "ذلك"}, {"انتم", "أنت"}, {"انتن", "أنت"},
+    {"انتما", "أنت"}, {"هما", "هو"}, {"هن", "هم"}, {"كانت", "كان"}, {"كنت", "كان"},
+    {"كنا", "كان"}, {"يكون", "كان"}, {"تكون", "كان"}, {"نكون", "كان"}, {"اكون", "كان"},
+    {"كن", "كان"}, {"يقول", "قال"}, {"تقول", "قال"}, {"قالت", "قال"}, {"قلت", "قال"},
+    {"قيل", "قال"}, {"يري", "رأى"}, {"تري", "رأى"}, {"رايت", "رأى"}, {"يجيء", "جاء"},
+    {"جاءت", "جاء"}, {"جيت", "جاء"}, {"يجد", "وجد"}, {"يضع", "وضع"}, {"يصل", "وصل"},
+    {"يقف", "وقف"}, {"يبيع", "باع"}, {"يشتري", "اشترى"}, {"يعيش", "عاش"}, {"يموت", "مات"},
+    {"ينام", "نام"}, {"يزور", "زار"}, {"يعود", "عاد"}, {"يريد", "أراد"}, {"يعطي", "أعطى"},
+    {"ياخذ", "أخذ"}, {"يذهب", "ذهب"}, {"عشرين", "عشرون"}, {"ثلاثين", "ثلاثون"},
+    {"اربعين", "أربعون"}, {"خمسين", "خمسون"}, {"ستين", "ستون"}, {"سبعين", "سبعون"},
+    {"ثمانين", "ثمانون"}, {"تسعين", "تسعون"}, {"اثنين", "اثنان"}, {"مايه", "مئة"}, {NULL, NULL}
+};
+
+/* Arabic: the (folded) word is peeled of up to three proclitic layers (و ف,
+ * ب ك ل س, ال / لل), verb person prefixes (ي ت ن ا) and one or two
+ * suffix layers (plural / dual endings, pronoun suffixes, verb endings); every
+ * remaining stem is looked up as it is and with ta marbuta (ه) added. */
+static const char *const AR_CONJ[] = { "", "و", "ف", NULL };
+static const char *const AR_PREP[] = { "", "ب", "ك", "ل", "س", NULL };
+static const char *const AR_VERB[] = { "", "ي", "ت", "ن", "ا", NULL };
+static const char *const AR_SUF1[] = { "", "تان", "تين", "ات", "ون", "ين", "ان", "ا", "ه", "ة", "ي", "وا", "ت", "ن", "نا", "تم", "تن", NULL };
+static const char *const AR_SUF2[] = { "", "ه", "ها", "هم", "هن", "هما", "ك", "كم", "كن", "ني", "نا", "ي", NULL };
+
+static const char *const *lang_irr_find(Lang L, const char *f, size_t len);
+
+static const BasicWord *ar_check(const char *f, size_t from, size_t to)
+{
+    char b[64];
+    const BasicWord *bw;
+    size_t n = to - from;
+
+    if (n < 4 || n + 3 >= sizeof b)                     /* at least two letters */
+        return NULL;
+    memcpy(b, f + from, n);
+    bw = lang_lookup(L_AR, lang_fold_table[L_AR], b, n, 1);
+    if (bw)
+        return bw;
+    {
+        const char *const *ie = lang_irr_find(L_AR, b, n);       /* broken plurals */
+
+        if (ie && (bw = lang_lookup_any(L_AR, ie[1])) != NULL)
+            return bw;
+    }
+    if (n >= 6 && memcmp(b + n - 2, "\xd8\xaa", 2) == 0) {       /* مدرستي: ت -> ة */
+        memcpy(b + n - 2, "\xd9\x87", 2);
+        bw = lang_lookup(L_AR, lang_fold_table[L_AR], b, n, 1);
+        if (bw)
+            return bw;
+        memcpy(b + n - 2, "\xd8\xaa", 2);
+    }
+    memcpy(b + n, "\xd9\x87", 2);                       /* + ه (ta marbuta) */
+    return lang_lookup(L_AR, lang_fold_table[L_AR], b, n + 2, 1);
+}
+
+static const BasicWord *ar_stem_lookup(const char *f, size_t len)
+{
+    size_t c, p, a, v, s1, s2;
+
+    if (len < 6)
+        return NULL;
+    for (c = 0; AR_CONJ[c]; c++)
+        for (p = 0; AR_PREP[p]; p++)
+            for (a = 0; a < 3; a++)                     /* 0 none, 1 ال, 2 لل */
+                for (v = 0; AR_VERB[v]; v++) {
+                    char pre[24];
+                    size_t pl, ok = 1;
+
+                    if (a && (v || p == 4))
+                        continue;                       /* ال excludes verb prefix / س */
+                    if (a == 2 && p != 0 && p != 3)
+                        continue;
+                    if (v && p != 0 && p != 4)
+                        continue;                       /* verb prefix: only سـ before it */
+                    strcpy(pre, AR_CONJ[c]);
+                    if (a == 2)
+                        strcat(pre, "لل");
+                    else {
+                        strcat(pre, AR_PREP[p]);
+                        if (a == 1)
+                            strcat(pre, "ال");
+                        strcat(pre, AR_VERB[v]);
+                    }
+                    pl = strlen(pre);
+                    if (a == 2 && p != 3 && p != 0)
+                        ok = 0;
+                    if (!ok || pl >= len || memcmp(f, pre, pl) != 0)
+                        continue;
+                    for (s1 = 0; AR_SUF1[s1]; s1++) {
+                        size_t l1 = strlen(AR_SUF1[s1]);
+
+                        if (l1 && (len - pl <= l1 || memcmp(f + len - l1, AR_SUF1[s1], l1) != 0))
+                            continue;
+                        for (s2 = 0; AR_SUF2[s2]; s2++) {
+                            size_t l2 = strlen(AR_SUF2[s2]), to;
+                            const BasicWord *bw;
+
+                            if (l2 && (len - l1 <= l2 + pl ||
+                                       memcmp(f + len - l1 - l2, AR_SUF2[s2], l2) != 0))
+                                continue;
+                            if (!pl && !l1 && !l2)
+                                continue;                /* the word itself: done before */
+                            to = len - l1 - l2;
+                            if (to <= pl)
+                                continue;
+                            bw = ar_check(f, pl, to);
+                            if (bw)
+                                return bw;
+                        }
+                    }
+                }
+    return NULL;
+}
+
 static const LangInfo LANG_INFO[L_COUNT] = {
     { NULL, NULL, 0 },
     { RO_IRREGULAR, RO_RULES, sizeof RO_RULES / sizeof *RO_RULES },
@@ -1807,7 +2050,9 @@ static const LangInfo LANG_INFO[L_COUNT] = {
     { HU_IRREGULAR, HU_RULES, sizeof HU_RULES / sizeof *HU_RULES },
     { SV_IRREGULAR, SV_RULES, sizeof SV_RULES / sizeof *SV_RULES },
     { TR_IRREGULAR, NULL, 0 },
-    { NL_IRREGULAR, NL_RULES, sizeof NL_RULES / sizeof *NL_RULES }
+    { NL_IRREGULAR, NL_RULES, sizeof NL_RULES / sizeof *NL_RULES },
+    { PT_IRREGULAR, PT_RULES, sizeof PT_RULES / sizeof *PT_RULES },
+    { AR_IRREGULAR, NULL, 0 }
 };
 
 /* Lookup accelerators of the stemmers, built together with the language's
@@ -1879,8 +2124,8 @@ static const BasicWord *lang_alt(Lang L, const char *stem, size_t sl,
 {
     if (L == L_RO)
         return ro_try_alt(stem, sl, add);
-    if (L == L_ES)
-        return es_try_alt(stem, sl, add);
+    if (L == L_ES || L == L_PT)
+        return es_try_alt(L, stem, sl, add);
     if (L == L_NL)
         return nl_try_alt(stem, sl, add);
     return NULL;
@@ -1898,6 +2143,8 @@ static const BasicWord *lang_stem_lookup(Lang L, const char *f, size_t len)
         return NULL;
     if (L == L_TR)
         return tr_stem_lookup(f, len);
+    if (L == L_AR)
+        return ar_stem_lookup(f, len);
     /* only the rules whose suffix ends with the last byte of the word (and
      * the empty-suffix rules), in their original order */
     bk = lang_rule_idx[L];
@@ -2275,7 +2522,13 @@ static const char *const MARKER_WORDS[L_COUNT][32] = {
       "nasil", "nerede", "icinde", "ile", "veya", "cunku", NULL },
     { "het", "een", "niet", "ik", "jij", "wij", "ook", "maar", "naar", "voor",
       "geen", "omdat", "dank", "hallo", "alstublieft", "graag", "wordt", "deze",
-      "heeft", "hebben", "zijn", "veel", "nog", "wel", "dat", "dit", NULL }
+      "heeft", "hebben", "zijn", "veel", "nog", "wel", "dat", "dit", NULL },
+    { "nao", "uma", "voce", "tambem", "obrigado", "obrigada", "ola", "isso",
+      "entao", "sao", "estou", "tenho", "pra", "voces", "nos", "ainda", "porem",
+      "muito", "bom", "dia", "mais", "quando", "como", NULL },
+    { "في", "من", "على", "الى", "هذا", "هذه", "ان", "لا", "ما", "هو", "هي",
+      "كان", "مع", "عن", "كل", "ثم", "او", "لم", "قد", "التي", "الذي", "انا",
+      "نحن", "شكرا", "مرحبا", "نعم", NULL }
 };
 
 /* Folded key of a token for the marker lists (the same for every language):
@@ -2353,7 +2606,7 @@ static int compound_number_f(Lang L, const char *f, size_t fl);
 
 const char *phrase_detect_language(const char *phrase)
 {
-    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl" };
+    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl", "pt", "ar" };
     int sc[L_COUNT] = { 0 };
     const char *p, *end, *tok, *q;
     size_t tl;
@@ -2381,17 +2634,21 @@ const char *phrase_detect_language(const char *phrase)
                 sc[L_TR] += 3;                     /* İ ı Ğ ğ */
             else if (raw == 0x15E || raw == 0x15F)
                 sc[L_TR] += 2;                     /* Ş ş (cedilla) */
+            if (cp >= 0x621 && cp <= 0x64A)
+                sc[L_AR] += 2;                     /* Arabic letters */
             switch (cp) {
+            case 0xE3: case 0xF5:                  /* ã õ */
+                sc[L_PT] += 3; break;
             case 0x103: case 0x219: case 0x21B:   /* ă ș ț */
                 sc[L_RO] += 3; break;
             case 0xE2:                             /* â */
-                sc[L_RO] += 1; break;
+                sc[L_RO] += 1; sc[L_PT] += 1; break;
             case 0xEE:                             /* î */
                 sc[L_RO] += 1; sc[L_FR] += 1; break;
             case 0xEB: case 0xEF:                  /* ë ï */
                 sc[L_FR] += 1; sc[L_NL] += 1; break;
             case 0xE7:                             /* ç */
-                sc[L_FR] += 1; sc[L_TR] += 1; break;
+                sc[L_FR] += 1; sc[L_TR] += 1; sc[L_PT] += 1; break;
             case 0xE0: case 0xE8: case 0xEA: case 0xF4:
             case 0xFB: case 0xF9: case 0x153: case 0xFF:
                 sc[L_FR] += 1; break;              /* à è ê ô û ù œ ÿ */
@@ -2469,7 +2726,7 @@ static int lang_is(const char *s, const char *code)
 
 static Lang lang_from_code(const char *s)
 {
-    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl" };
+    static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl", "pt", "ar" };
     int L;
 
     for (L = 0; L < L_COUNT; L++)
@@ -2817,7 +3074,8 @@ static int is_connector(Lang L, const char *t, size_t n)
     if (!lang_normalize(t, n, buf, sizeof buf, 1))
         return 0;
     return (L == L_FR && strcmp(buf, "et") == 0) ||
-           (L == L_ES && strcmp(buf, "y") == 0);
+           (L == L_ES && strcmp(buf, "y") == 0) ||
+           (L == L_PT && strcmp(buf, "e") == 0);
 }
 
 /* Length of the separator (hyphen, apostrophe, typographic apostrophe) at s,
@@ -3055,7 +3313,7 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
             v = numeral_value(bw);
             if (bw && (is_tens(v) || (lang == L_TR && v == 10)) &&
                 (lang == L_RO || lang == L_FR || lang == L_ES || lang == L_TR ||
-                 lang == L_SV)) {
+                 lang == L_SV || lang == L_PT)) {
                 const char *p2 = p, *t2, *t3 = NULL;     /* "douăzeci și unu",
                                                             "vingt et un", "treinta y uno" */
                 size_t l2, l3 = 0;
@@ -3082,6 +3340,24 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                             p = p2;
                             continue;
                         }
+                    }
+                }
+            }
+            if (lang == L_AR && bw && v >= 1 && v <= 9) {
+                const char *p2 = p, *t2;                 /* ثلاثة وعشرون, ثلاثة عشر */
+                size_t l2;
+
+                if (next_token(&p2, end, tf, &t2, &l2) && gap_is_blank(tok + tl, t2)) {
+                    int q2 = 0, u = numeral_value(find_word_lang(lang, t2, l2, &q2)), sum = 0;
+
+                    if (is_tens(u))
+                        sum = u + v;
+                    else if (u == 10)
+                        sum = 10 + v;
+                    if (sum && number_entry(sum)) {
+                        push_point(c, tok, (size_t)(t2 + l2 - tok), number_entry(sum), 1, skip_stop);
+                        p = p2;
+                        continue;
                     }
                 }
             }
