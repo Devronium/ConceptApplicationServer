@@ -11,11 +11,19 @@
 #endif
 #endif
 
+/* Optional compiled-in vocabulary (words without a dictionary entry): build
+ * with -DPHRASE_VOCAB_EMBED and a phrase_vocab_data.h made by
+ * tools/embed_vectors.py from the .pcw file of build_vectors.py. */
+#ifdef PHRASE_VOCAB_EMBED
+#include "phrase_vocab_data.h"
+#endif
+
 #if BASIC_WORD_NOUN != CURVE_POS_NOUN || BASIC_WORD_VERB != CURVE_POS_VERB
 #error "CURVE_POS_* must equal BASIC_WORD_NOUN / BASIC_WORD_VERB"
 #endif
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2857,7 +2865,7 @@ typedef struct {
     unsigned char *dom;
     unsigned char *kind;     /* CURVE_KIND_* of every point */
     unsigned char *pos;      /* CURVE_POS_* bits of every point */
-    unsigned short *eid;     /* dictionary entry + 1 of every point, 0 = unknown */
+    unsigned int  *eid;      /* vector id of every point (see Curve.eid) */
     char         **word;
     size_t         n, cap, known;
     int            err;
@@ -2909,24 +2917,28 @@ static unsigned char word_kind(const BasicWord *bw)
     return CURVE_KIND_OTHER;
 }
 
+static void vec_ensure(void);
+static unsigned vocab_find(const char *txt, size_t tl);
+
 /* Appends the point of dictionary entry `bw`; txt/tl is the word as written
  * in the phrase. A NULL `bw` is a word that is not in the dictionary: it
  * becomes the virtual point (CURVE_UNKNOWN_X, CURVE_UNKNOWN_Y) in the middle
- * of the plane, with the standard weight and no domain. c->known counts the
- * dictionary words actually used. */
+ * of the plane, with the standard weight and no domain; when the vocabulary
+ * has a vector for it, that vector id is kept with the point. c->known counts
+ * the dictionary and vocabulary words actually used. */
 static void push_point(Ctrl *c, const char *txt, size_t tl,
                        const BasicWord *bw, int exact, int skip_stop)
 {
     Point pt;
     double wt;
     unsigned char dm, kd, pm;
-    unsigned short ei = 0;
+    unsigned int ei = 0;
     char *ws;
 
     if (c->err || (bw && skip_stop && entry_is_stopword(bw)))
         return;
     if (bw) {
-        ei = (unsigned short)(bw - english_words + 1);
+        ei = (unsigned int)(bw - english_words + 1);
         pt.x = bw->x;
         pt.y = bw->y;
         wt = word_weight(bw, exact);
@@ -2941,6 +2953,9 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
         dm = DOMAIN_UNKNOWN;
         kd = CURVE_KIND_OTHER;
         pm = 0;
+        ei = vocab_find(txt, tl);         /* 0 when the vocabulary lacks it */
+        if (ei)
+            c->known++;
     }
     /* merge consecutive identical points (keep the heavier weight / kind;
      * the label becomes "first second") */
@@ -3262,6 +3277,7 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
 {
     const char *p = phrase;
 
+    vec_ensure();                  /* the vocabulary needs the vectors */
     if (ctrl_init(c, strlen(phrase) / 2 + 1) != 0)
         return -1;
 
@@ -3911,7 +3927,7 @@ typedef struct {
     int fn;                  /* 1 = function word                         */
     char key[24];            /* folded lowercase text of the word         */
     unsigned long long la, lb; /* cross-sense links this word is an end of */
-    unsigned short eid;      /* dictionary entry + 1 (selects the word vector) */
+    unsigned int eid;        /* vector id: entry + 1, or a vocabulary id (see Curve.eid) */
 } Wd;
 
 static const char *const FN_WORDS[] = {
@@ -4095,6 +4111,20 @@ static size_t         vec_dim;
 static size_t         vec_have;
 static int            vec_auto = 1;   /* 1: use the embedded vectors on first
                                        * use, if nothing else was loaded */
+static uint32_t       vec_hash;       /* CRC-32 of the loaded rows (the space) */
+
+/* Vocabulary: vectors for words without a dictionary entry, int8 rows in the
+ * same space as the rows above (see phrase_vocab_load_mem). */
+#define VOC_MAX_WORDS 16000000u
+static char          *voc_keys;       /* folded keys, back to back             */
+static uint32_t      *voc_off;        /* voc_n + 1 offsets into voc_keys       */
+static signed char   *voc_q;          /* voc_n rows of voc_dim int8 values     */
+static float         *voc_scale;      /* per row, makes the row unit length;
+                                       * 0 = unusable row                      */
+static size_t         voc_n, voc_dim;
+static uint32_t       voc_hash;       /* vec_hash it was built for, 0 = any    */
+static int            voc_auto = 1;   /* 1: use the embedded vocabulary on
+                                       * first use (PHRASE_VOCAB_EMBED)        */
 
 static void vec_ensure(void);
 
@@ -4113,6 +4143,46 @@ static float rd_f32(const unsigned char *p)
     return f;
 }
 
+/* CRC-32 (the zlib one), ties a vocabulary to the vectors it was built for. */
+static uint32_t crc32_buf(const unsigned char *p, size_t n)
+{
+    uint32_t t[256], c;
+    size_t i;
+    int k;
+
+    for (i = 0; i < 256; i++) {
+        c = (uint32_t)i;
+        for (k = 0; k < 8; k++)
+            c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        t[i] = c;
+    }
+    c = 0xFFFFFFFFu;
+    for (i = 0; i < n; i++)
+        c = t[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+void phrase_vocab_unload(void)
+{
+    free(voc_keys);
+    free(voc_off);
+    free(voc_q);
+    free(voc_scale);
+    voc_keys = NULL;
+    voc_off = NULL;
+    voc_q = NULL;
+    voc_scale = NULL;
+    voc_n = voc_dim = 0;
+    voc_hash = 0;
+    voc_auto = 0;              /* asked for no vocabulary: none, also later */
+}
+
+size_t phrase_vocab_size(void)
+{
+    vec_ensure();
+    return voc_n;
+}
+
 void phrase_vectors_unload(void)
 {
     free(vec_data);
@@ -4120,7 +4190,9 @@ void phrase_vectors_unload(void)
     vec_data = NULL;
     vec_ok = NULL;
     vec_dim = vec_have = 0;
+    vec_hash = 0;
     vec_auto = 0;              /* asked for no vectors: chart distance only */
+    phrase_vocab_unload();     /* a vocabulary needs the vectors it was made for */
 }
 
 int phrase_vectors_dim(void)
@@ -4197,11 +4269,17 @@ int phrase_vectors_load_mem(const void *data, size_t size)
         ok[i] = 1;
         have++;
     }
-    phrase_vectors_unload();
+    free(vec_data);
+    free(vec_ok);
     vec_data = vd;
     vec_ok = ok;
     vec_dim = dim;
     vec_have = have;
+    vec_hash = crc32_buf(p + 16, (size_t)count * row_bytes);
+    vec_auto = 0;
+    /* a vocabulary made for other vectors would give meaningless cosines */
+    if (voc_n && (voc_dim != vec_dim || (voc_hash && voc_hash != vec_hash)))
+        phrase_vocab_unload();
     return 0;
 }
 
@@ -4241,14 +4319,142 @@ int phrase_vectors_load_embedded(void)
 #endif
 }
 
-/* Called before every comparison: when no vectors were loaded and none were
- * switched off with phrase_vectors_unload(), load the embedded ones, once. */
+/* Called before every curve is built and every comparison: when no vectors
+ * were loaded and none were switched off with phrase_vectors_unload(), load
+ * the embedded ones, once; likewise the embedded vocabulary. */
 static void vec_ensure(void)
 {
     if (vec_auto && !vec_data) {
         vec_auto = 0;                       /* try only once */
         (void)phrase_vectors_load_embedded();
     }
+#ifdef PHRASE_VOCAB_EMBED
+    if (voc_auto && !voc_n && vec_data) {
+        voc_auto = 0;                       /* try only once */
+        (void)phrase_vocab_load_embedded();
+    }
+#endif
+}
+
+/* Format "PCW1" (little endian), made by tools/build_vectors.py:
+ *   0  "PCW1"
+ *   4  u32 dim       same as the dictionary vectors
+ *   8  u32 count     number of words, 1..VOC_MAX_WORDS
+ *  12  u32 hash      CRC-32 of the row bytes of the PCV1 file it was built
+ *                    with (0 = do not check)
+ *  16  u32 kbytes    size of the key blob
+ *  20  u32 off[count + 1]   offsets into the key blob, off[0] = 0,
+ *                           off[count] = kbytes
+ *      key blob: the folded keys, back to back, sorted by byte value
+ *      count rows of (float32 scale, int8 q[dim]); the row is q * scale and
+ *      has unit length */
+int phrase_vocab_load_mem(const void *data, size_t size)
+{
+    const unsigned char *p = data, *rows;
+    uint32_t count, dim, hash, kbytes;
+    size_t i, k, off_bytes, row_bytes, avail;
+    char *keys = NULL;
+    uint32_t *off = NULL;
+    signed char *q = NULL;
+    float *scale = NULL;
+
+    if (!data || size < 20 || memcmp(p, "PCW1", 4) != 0)
+        return -1;
+    dim = rd_u32(p + 4);
+    count = rd_u32(p + 8);
+    hash = rd_u32(p + 12);
+    kbytes = rd_u32(p + 16);
+    if (count == 0 || count > VOC_MAX_WORDS || dim < 1 || dim > 4096)
+        return -1;
+    vec_ensure();                  /* the dictionary vectors define the space */
+    if (!vec_data || dim != vec_dim || (hash && hash != vec_hash))
+        return -2;
+    off_bytes = ((size_t)count + 1) * 4;
+    row_bytes = 4 + (size_t)dim;
+    avail = size - 20;
+    if (avail < off_bytes)
+        return -1;
+    avail -= off_bytes;
+    if (avail < kbytes)
+        return -1;
+    avail -= kbytes;
+    if (avail / row_bytes < count)
+        return -1;
+    keys = malloc((size_t)kbytes + 1);
+    off = malloc(off_bytes);
+    q = malloc((size_t)count * dim);
+    scale = malloc((size_t)count * sizeof *scale);
+    if (!keys || !off || !q || !scale)
+        goto fail;
+    for (i = 0; i <= count; i++)
+        off[i] = rd_u32(p + 20 + 4 * i);
+    if (off[0] != 0 || off[count] != kbytes)
+        goto fail;
+    for (i = 0; i < count; i++)
+        if (off[i + 1] < off[i])
+            goto fail;
+    memcpy(keys, p + 20 + off_bytes, kbytes);
+    rows = p + 20 + off_bytes + kbytes;
+    for (i = 0; i < count; i++) {
+        const unsigned char *r = rows + i * row_bytes;
+        float s = rd_f32(r);
+
+        scale[i] = (s > 0.0f && s < 1e30f) ? s : 0.0f;   /* NaN, <= 0, inf */
+        for (k = 0; k < dim; k++)
+            q[i * dim + k] = (signed char)r[4 + k];
+    }
+    phrase_vocab_unload();
+    voc_keys = keys;
+    voc_off = off;
+    voc_q = q;
+    voc_scale = scale;
+    voc_n = count;
+    voc_dim = dim;
+    voc_hash = hash;
+    voc_auto = 0;
+    return 0;
+fail:
+    free(keys);
+    free(off);
+    free(q);
+    free(scale);
+    return -1;
+}
+
+int phrase_vocab_load(const char *path)
+{
+    FILE *f;
+    long len;
+    unsigned char *buf;
+    int rc;
+
+    if (!path || !(f = fopen(path, "rb")))
+        return -1;
+    if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 20 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
+    buf = malloc((size_t)len);
+    if (!buf || fread(buf, 1, (size_t)len, f) != (size_t)len) {
+        free(buf);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    rc = phrase_vocab_load_mem(buf, (size_t)len);
+    free(buf);
+    return rc;
+}
+
+int phrase_vocab_load_embedded(void)
+{
+#ifdef PHRASE_VOCAB_EMBED
+    return phrase_vocab_load_mem(phrase_vocab_embedded,
+                                 sizeof phrase_vocab_embedded);
+#else
+    return -1;
+#endif
 }
 
 /* Cosine of two entries (rows are unit length): the dot product. */
@@ -4263,6 +4469,263 @@ static double vec_cos(size_t ea, size_t eb)
     return (double)acc;
 }
 
+/* ---------- vocabulary lookup ---------- */
+
+/* Folded key of a word: lowercase, no diacritics. The rules, and the table
+ * (printed by `python3 tools/vocab_key.py --c-table`), are those of
+ * normalize_key() in tools/vocab_key.py, which builds the vocabulary. */
+static const struct { unsigned short cp; char s[3]; } VK_TAB[] = {
+    {0x00C0, "a"}, {0x00C1, "a"}, {0x00C2, "a"}, {0x00C3, "a"}, {0x00C4, "a"}, {0x00C5, "a"},
+    {0x00C6, "ae"}, {0x00C7, "c"}, {0x00C8, "e"}, {0x00C9, "e"}, {0x00CA, "e"}, {0x00CB, "e"},
+    {0x00CC, "i"}, {0x00CD, "i"}, {0x00CE, "i"}, {0x00CF, "i"}, {0x00D0, "d"}, {0x00D1, "n"},
+    {0x00D2, "o"}, {0x00D3, "o"}, {0x00D4, "o"}, {0x00D5, "o"}, {0x00D6, "o"}, {0x00D8, "o"},
+    {0x00D9, "u"}, {0x00DA, "u"}, {0x00DB, "u"}, {0x00DC, "u"}, {0x00DD, "y"}, {0x00DE, "th"},
+    {0x00DF, "ss"}, {0x00E0, "a"}, {0x00E1, "a"}, {0x00E2, "a"}, {0x00E3, "a"}, {0x00E4, "a"},
+    {0x00E5, "a"}, {0x00E6, "ae"}, {0x00E7, "c"}, {0x00E8, "e"}, {0x00E9, "e"}, {0x00EA, "e"},
+    {0x00EB, "e"}, {0x00EC, "i"}, {0x00ED, "i"}, {0x00EE, "i"}, {0x00EF, "i"}, {0x00F0, "d"},
+    {0x00F1, "n"}, {0x00F2, "o"}, {0x00F3, "o"}, {0x00F4, "o"}, {0x00F5, "o"}, {0x00F6, "o"},
+    {0x00F8, "o"}, {0x00F9, "u"}, {0x00FA, "u"}, {0x00FB, "u"}, {0x00FC, "u"}, {0x00FD, "y"},
+    {0x00FE, "th"}, {0x00FF, "y"}, {0x0100, "a"}, {0x0101, "a"}, {0x0102, "a"}, {0x0103, "a"},
+    {0x0104, "a"}, {0x0105, "a"}, {0x0106, "c"}, {0x0107, "c"}, {0x0108, "c"}, {0x0109, "c"},
+    {0x010A, "c"}, {0x010B, "c"}, {0x010C, "c"}, {0x010D, "c"}, {0x010E, "d"}, {0x010F, "d"},
+    {0x0110, "d"}, {0x0111, "d"}, {0x0112, "e"}, {0x0113, "e"}, {0x0114, "e"}, {0x0115, "e"},
+    {0x0116, "e"}, {0x0117, "e"}, {0x0118, "e"}, {0x0119, "e"}, {0x011A, "e"}, {0x011B, "e"},
+    {0x011C, "g"}, {0x011D, "g"}, {0x011E, "g"}, {0x011F, "g"}, {0x0120, "g"}, {0x0121, "g"},
+    {0x0122, "g"}, {0x0123, "g"}, {0x0124, "h"}, {0x0125, "h"}, {0x0126, "h"}, {0x0127, "h"},
+    {0x0128, "i"}, {0x0129, "i"}, {0x012A, "i"}, {0x012B, "i"}, {0x012C, "i"}, {0x012D, "i"},
+    {0x012E, "i"}, {0x012F, "i"}, {0x0130, "i"}, {0x0131, "i"}, {0x0132, "ij"}, {0x0133, "ij"},
+    {0x0134, "j"}, {0x0135, "j"}, {0x0136, "k"}, {0x0137, "k"}, {0x0138, "k"}, {0x0139, "l"},
+    {0x013A, "l"}, {0x013B, "l"}, {0x013C, "l"}, {0x013D, "l"}, {0x013E, "l"}, {0x013F, "l"},
+    {0x0140, "l"}, {0x0141, "l"}, {0x0142, "l"}, {0x0143, "n"}, {0x0144, "n"}, {0x0145, "n"},
+    {0x0146, "n"}, {0x0147, "n"}, {0x0148, "n"}, {0x0149, "n"}, {0x014A, "n"}, {0x014B, "n"},
+    {0x014C, "o"}, {0x014D, "o"}, {0x014E, "o"}, {0x014F, "o"}, {0x0150, "o"}, {0x0151, "o"},
+    {0x0152, "oe"}, {0x0153, "oe"}, {0x0154, "r"}, {0x0155, "r"}, {0x0156, "r"}, {0x0157, "r"},
+    {0x0158, "r"}, {0x0159, "r"}, {0x015A, "s"}, {0x015B, "s"}, {0x015C, "s"}, {0x015D, "s"},
+    {0x015E, "s"}, {0x015F, "s"}, {0x0160, "s"}, {0x0161, "s"}, {0x0162, "t"}, {0x0163, "t"},
+    {0x0164, "t"}, {0x0165, "t"}, {0x0166, "t"}, {0x0167, "t"}, {0x0168, "u"}, {0x0169, "u"},
+    {0x016A, "u"}, {0x016B, "u"}, {0x016C, "u"}, {0x016D, "u"}, {0x016E, "u"}, {0x016F, "u"},
+    {0x0170, "u"}, {0x0171, "u"}, {0x0172, "u"}, {0x0173, "u"}, {0x0174, "w"}, {0x0175, "w"},
+    {0x0176, "y"}, {0x0177, "y"}, {0x0178, "y"}, {0x0179, "z"}, {0x017A, "z"}, {0x017B, "z"},
+    {0x017C, "z"}, {0x017D, "z"}, {0x017E, "z"}, {0x017F, "s"}, {0x01A0, "o"}, {0x01A1, "o"},
+    {0x01AF, "u"}, {0x01B0, "u"}, {0x01CD, "a"}, {0x01CE, "a"}, {0x01CF, "i"}, {0x01D0, "i"},
+    {0x01D1, "o"}, {0x01D2, "o"}, {0x01D3, "u"}, {0x01D4, "u"}, {0x01D5, "u"}, {0x01D6, "u"},
+    {0x01D7, "u"}, {0x01D8, "u"}, {0x01D9, "u"}, {0x01DA, "u"}, {0x01DB, "u"}, {0x01DC, "u"},
+    {0x01DE, "a"}, {0x01DF, "a"}, {0x01E0, "a"}, {0x01E1, "a"}, {0x01E6, "g"}, {0x01E7, "g"},
+    {0x01E8, "k"}, {0x01E9, "k"}, {0x01EA, "o"}, {0x01EB, "o"}, {0x01EC, "o"}, {0x01ED, "o"},
+    {0x01F0, "j"}, {0x01F4, "g"}, {0x01F5, "g"}, {0x01F8, "n"}, {0x01F9, "n"}, {0x01FA, "a"},
+    {0x01FB, "a"}, {0x0200, "a"}, {0x0201, "a"}, {0x0202, "a"}, {0x0203, "a"}, {0x0204, "e"},
+    {0x0205, "e"}, {0x0206, "e"}, {0x0207, "e"}, {0x0208, "i"}, {0x0209, "i"}, {0x020A, "i"},
+    {0x020B, "i"}, {0x020C, "o"}, {0x020D, "o"}, {0x020E, "o"}, {0x020F, "o"}, {0x0210, "r"},
+    {0x0211, "r"}, {0x0212, "r"}, {0x0213, "r"}, {0x0214, "u"}, {0x0215, "u"}, {0x0216, "u"},
+    {0x0217, "u"}, {0x0218, "s"}, {0x0219, "s"}, {0x021A, "t"}, {0x021B, "t"}, {0x021E, "h"},
+    {0x021F, "h"}, {0x0226, "a"}, {0x0227, "a"}, {0x0228, "e"}, {0x0229, "e"}, {0x022A, "o"},
+    {0x022B, "o"}, {0x022C, "o"}, {0x022D, "o"}, {0x022E, "o"}, {0x022F, "o"}, {0x0230, "o"},
+    {0x0231, "o"}, {0x0232, "y"}, {0x0233, "y"},
+};
+
+static const char *vk_lookup(unsigned cp)
+{
+    size_t lo = 0, hi = sizeof VK_TAB / sizeof *VK_TAB;
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (VK_TAB[mid].cp == cp)
+            return VK_TAB[mid].s;
+        if (VK_TAB[mid].cp < cp)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return NULL;
+}
+
+/* Writes the key of the UTF-8 text t[0..tl) to out (NUL terminated) and
+ * returns its length; 0 when the text is not valid UTF-8, is empty or does
+ * not fit. */
+static size_t vocab_key(const char *t, size_t tl, char *out, size_t cap)
+{
+    size_t i = 0, n = 0;
+
+    while (i < tl) {
+        unsigned char c = (unsigned char)t[i];
+        unsigned cp;
+        size_t len, j;
+        const char *m;
+
+        if (c < 0x80) {
+            cp = c;
+            len = 1;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            cp = c & 0x1Fu;
+            len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            cp = c & 0x0Fu;
+            len = 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            cp = c & 0x07u;
+            len = 4;
+        } else {
+            return 0;
+        }
+        if (i + len > tl)
+            return 0;
+        for (j = 1; j < len; j++) {
+            unsigned char cc = (unsigned char)t[i + j];
+
+            if ((cc & 0xC0) != 0x80)
+                return 0;
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if ((len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
+            (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
+            return 0;
+        if (cp < 0x80) {
+            if (n + 1 >= cap)
+                return 0;
+            out[n++] = (char)((cp >= 'A' && cp <= 'Z') ? cp + 32 : cp);
+        } else if (cp >= 0x300 && cp <= 0x36F) {
+            /* combining mark: dropped */
+        } else if ((m = vk_lookup(cp)) != NULL) {
+            size_t ml = strlen(m);
+
+            if (n + ml >= cap)
+                return 0;
+            memcpy(out + n, m, ml);
+            n += ml;
+        } else if ((cp >= 0x64B && cp <= 0x65F) || cp == 0x670 || cp == 0x640) {
+            /* Arabic harakat / tatweel: dropped */
+        } else if (cp == 0x622 || cp == 0x623 || cp == 0x625 || cp == 0x671) {
+            if (n + 2 >= cap)
+                return 0;
+            out[n++] = (char)0xD8;               /* alef variants -> U+0627 */
+            out[n++] = (char)0xA7;
+        } else {
+            if (n + len >= cap)
+                return 0;
+            memcpy(out + n, t + i, len);
+            n += len;
+        }
+        i += len;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/* Vector id of a word that has no dictionary entry, 0 when the vocabulary
+ * does not have it. Binary search over the sorted keys. */
+static unsigned vocab_find(const char *txt, size_t tl)
+{
+    char key[128];
+    size_t kl, lo = 0, hi = voc_n;
+
+    if (!voc_n)
+        return 0;
+    kl = vocab_key(txt, tl, key, sizeof key);
+    if (!kl)
+        return 0;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        size_t ml = voc_off[mid + 1] - voc_off[mid];
+        int cmp = memcmp(voc_keys + voc_off[mid], key, ml < kl ? ml : kl);
+
+        if (cmp == 0)
+            cmp = ml < kl ? -1 : (ml > kl ? 1 : 0);
+        if (cmp == 0)
+            return voc_scale[mid] > 0.0f
+                   ? (unsigned)(ENGLISH_WORD_COUNT + 1 + mid) : 0;
+        if (cmp < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+/* A vector of either kind: a float row of the dictionary vectors, or an int8
+ * row of the vocabulary with its scale. */
+typedef struct {
+    const float *f;
+    const signed char *q;
+    float scale;
+} VecRef;
+
+static int vec_ref(unsigned id, VecRef *r)
+{
+    if (id == 0 || !vec_data)
+        return 0;
+    if (id <= ENGLISH_WORD_COUNT) {
+        if (!vec_ok[id - 1])
+            return 0;
+        r->f = vec_data + (size_t)(id - 1) * vec_dim;
+        r->q = NULL;
+        r->scale = 1.0f;
+        return 1;
+    }
+    id -= ENGLISH_WORD_COUNT + 1;
+    if (id >= voc_n || voc_dim != vec_dim || voc_scale[id] <= 0.0f)
+        return 0;
+    r->f = NULL;
+    r->q = voc_q + (size_t)id * vec_dim;
+    r->scale = voc_scale[id];
+    return 1;
+}
+
+/* Cosine of two unit vectors (rows are unit length). */
+static double vec_dot(const VecRef *a, const VecRef *b)
+{
+    size_t k;
+
+    if (a->f && b->f) {
+        float acc = 0.0f;
+
+        for (k = 0; k < vec_dim; k++)
+            acc += a->f[k] * b->f[k];
+        return (double)acc;
+    }
+    if (a->f || b->f) {
+        const VecRef *fr = a->f ? a : b, *qr = a->f ? b : a;
+        float acc = 0.0f;
+
+        for (k = 0; k < vec_dim; k++)
+            acc += fr->f[k] * (float)qr->q[k];
+        return (double)acc * qr->scale;
+    }
+    {
+        long acc = 0;
+
+        for (k = 0; k < vec_dim; k++)
+            acc += (long)a->q[k] * (long)b->q[k];
+        return (double)acc * a->scale * b->scale;
+    }
+}
+
+/* Cosine -> word similarity in [0,1] (the kernel documented in
+ * phrase_curve.h, without the chart-only terms). */
+static double vec_cos_to_sim(double cs)
+{
+    double s = (cs - CURVE_VEC_FLOOR) / (1.0 - CURVE_VEC_FLOOR);
+
+    if (s > 1.0)
+        s = 1.0;
+    if (s <= 0.0)
+        return 0.0;
+    if (CURVE_VEC_SHARPEN != 1.0)
+        s = pow(s, CURVE_VEC_SHARPEN);
+    return s;
+}
+
+/* Vector similarity of two words of which at least one has no dictionary
+ * entry; 0 when either has no vector. */
+static double vocab_sim(const Wd *a, const Wd *b)
+{
+    VecRef ra, rb;
+
+    if (!voc_n || !vec_ref(a->eid, &ra) || !vec_ref(b->eid, &rb))
+        return 0.0;
+    return vec_cos_to_sim(vec_dot(&ra, &rb));
+}
+
 static double oppose(const Wd *a, const Wd *b);
 
 /* Similarity in [0,1] of two words. */
@@ -4274,6 +4737,10 @@ static double word_sim(const Wd *a, const Wd *b)
     int ua = a->dom == DOMAIN_UNKNOWN, ub = b->dom == DOMAIN_UNKNOWN;
 
     if (ua || ub) {
+        /* a word without a dictionary entry matches by spelling, and by its
+         * vocabulary vector when it has one: the better of the two counts */
+        double sv = vocab_sim(a, b);
+
         if (ua && ub && a->key[0] && b->key[0]) {
             size_t p = 0, la = strlen(a->key), lb = strlen(b->key);
             size_t mn = la < lb ? la : lb, mx = la < lb ? lb : la;
@@ -4288,13 +4755,17 @@ static double word_sim(const Wd *a, const Wd *b)
                 !(a->key[0] >= '0' && a->key[0] <= '9')) {
                 s = CURVE_STEM_SIM * (double)p / (double)mx;
                 s = (s - CURVE_WORD_FLOOR) / (1.0 - CURVE_WORD_FLOOR);
-                return s > 0.0 ? s : 0.0;
+                s = s > 0.0 ? s : 0.0;
+                return s > sv ? s : sv;
             }
         }
         d = sqrt(dx * dx + dy * dy) + CURVE_UNKNOWN_PENALTY;
         s = exp(-d / CURVE_WORD_SIGMA);
         if (s > CURVE_UNKNOWN_MAXSIM)
             s = CURVE_UNKNOWN_MAXSIM;
+        s = (s - CURVE_WORD_FLOOR) / (1.0 - CURVE_WORD_FLOOR);
+        s = s > 0.0 ? s : 0.0;
+        return s > sv ? s : sv;
     } else {
         /* both words known: word vectors when both entries have one, the
          * chart distance otherwise */
@@ -4371,8 +4842,6 @@ static double word_sim(const Wd *a, const Wd *b)
         }
         return s;
     }
-    s = (s - CURVE_WORD_FLOOR) / (1.0 - CURVE_WORD_FLOOR);
-    return s > 0.0 ? s : 0.0;
 }
 
 /* How strongly two words sit on opposite poles of the chart, in [0,1].

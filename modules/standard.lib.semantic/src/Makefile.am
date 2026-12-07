@@ -1,6 +1,6 @@
 # what flags you want to pass to the C compiler & linker
-AM_CFLAGS = -Wall -std=c99 -O2 -fPIC
-AM_CXXFLAGS = -Wall -O2 -fPIC
+AM_CFLAGS = -Wall -std=c99 -O2 -fPIC -DPHRASE_VOCAB_EMBED
+AM_CXXFLAGS = -Wall -O2 -fPIC -DPHRASE_VOCAB_EMBED
 AM_LDFLAGS = -shared
 
 # this lists the binaries to produce, the (non-PHONY, binary) targets in

@@ -34,10 +34,13 @@ typedef struct {
                      /* a word that is both noun and verb has both bits      */
                      /* (kind only keeps the strongest). 0 = unknown word.   */
                      /* NULL = unknown (hand-built curve)                    */
-    unsigned short *eid; /* dictionary entry of every control point (n_ctrl   */
-                     /* entries): index into english_words[] + 1, 0 = word   */
-                     /* not in the dictionary. Selects the word vector.      */
+    unsigned int *eid;   /* vector id of every control point (n_ctrl entries):*/
+                     /* index into english_words[] + 1 for a dictionary word, */
+                     /* ENGLISH_WORD_COUNT + 1 + i for word i of the         */
+                     /* vocabulary, 0 = no vector. Selects the word vector.  */
                      /* NULL = unknown (hand-built curve: chart distance).   */
+                     /* Vocabulary ids are only valid while that vocabulary  */
+                     /* stays loaded: rebuild curves after changing it.      */
 } Curve;
 
 /* Bits of Curve.pos (same values as BASIC_WORD_NOUN / BASIC_WORD_VERB of
@@ -262,6 +265,52 @@ double phrase_vectors_coverage(void);/* share of entries that have a vector  */
 #ifndef CURVE_VEC_OPPOSE_DAMP
 #define CURVE_VEC_OPPOSE_DAMP  1.0   /* s *= 1 - DAMP * oppose(a, b)         */
 #endif
+/* ------------------------------------------------------------------ */
+/* Vocabulary (optional): vectors for words without a dictionary entry */
+/* ------------------------------------------------------------------ */
+/*
+ * A word that is not in the dictionary ("apeluri", "decodorul", ...) normally
+ * matches other words by spelling only. A vocabulary adds a vector for such
+ * words, in the same space as the dictionary vectors, so they can be related
+ * to dictionary words and to each other with the same cosine kernel
+ * (CURVE_VEC_FLOOR / CURVE_VEC_SHARPEN). The better of the spelling score and
+ * the vector score is used. A word found in the vocabulary also counts as
+ * known when deciding whether a phrase has anything to draw.
+ *
+ * The vocabulary file (format "PCW1": folded keys sorted for binary search,
+ * one int8 row per word) is made together with the dictionary vectors by
+ * tools/build_vectors.py (--vocab-top N, --vocab-words FILE, --vocab-out
+ * FILE). Words are looked up by a folded key (lowercase, diacritics removed),
+ * so "Intrerup" finds "întrerup". Only words the dictionary does not know are
+ * looked up.
+ *
+ * A vocabulary is tied to the dictionary vectors it was built with (a
+ * checksum of their rows): it is refused with -2 when they differ, and it is
+ * dropped when the dictionary vectors are replaced by different ones or
+ * unloaded. So load the dictionary vectors first (or rely on the embedded
+ * ones: they are loaded automatically before a vocabulary is read).
+ *
+ *   phrase_vocab_load(), _load_mem()   0 = ok, -1 = unreadable / bad file,
+ *                                      -2 = made for other vectors, or no
+ *                                      dictionary vectors are available
+ *   phrase_vocab_load_embedded()       the vocabulary compiled in with
+ *                                      -DPHRASE_VOCAB_EMBED (see
+ *                                      tools/embed_vectors.py); -1 without it.
+ *                                      With PHRASE_VOCAB_EMBED it is loaded
+ *                                      automatically on first use, like the
+ *                                      embedded dictionary vectors
+ *   phrase_vocab_unload()              no vocabulary (and no automatic one)
+ *   phrase_vocab_size()                number of words, 0 = none
+ *
+ * Same threading rules as the word vectors above. Without a vocabulary the
+ * behaviour is exactly as before.
+ */
+int    phrase_vocab_load(const char *path);
+int    phrase_vocab_load_mem(const void *data, size_t size);
+int    phrase_vocab_load_embedded(void);
+void   phrase_vocab_unload(void);
+size_t phrase_vocab_size(void);
+
 /* ------------------------------------------------------------------ */
 /* Spline curve                                                       */
 /* ------------------------------------------------------------------ */
