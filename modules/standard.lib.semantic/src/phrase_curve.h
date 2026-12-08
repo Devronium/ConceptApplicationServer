@@ -189,6 +189,36 @@ const char *phrase_detect_language(const char *phrase);
  */
 
 /* ------------------------------------------------------------------ */
+/* Thread safety                                                      */
+/* ------------------------------------------------------------------ */
+/*
+ * Everything that used to be built lazily (the dictionary and language
+ * tables, the link table, the per-entry caches, and the embedded word
+ * vectors / vocabulary) is built once, under a lock, by the first call of a
+ * function that needs it. phrase_curve_init() does it explicitly; call it at
+ * start-up if you want the cost (some milliseconds) paid there and not by the
+ * first request. After that all of it is read-only.
+ *
+ *   - Any number of threads may call phrase_to_curve(), phrase_to_polyline(),
+ *     curve_similarity(), polyline_similarity*(), *_bestmatch*(),
+ *     phrase_detect_language(), phrase_word_exists(), phrase_words_exists(),
+ *     phrase_curves_to_svg(), curve_view() and curve_free() at the same time,
+ *     also on the same const Curve. A thread must not modify or free a Curve
+ *     that another thread is reading.
+ *   - The configuration functions phrase_vectors_load*(),
+ *     phrase_vectors_unload(), phrase_vocab_load*() and phrase_vocab_unload()
+ *     are serialised with each other and with the initialisation. They
+ *     replace data that comparisons read, so do not call them while another
+ *     thread is comparing or building curves: configure first, then start the
+ *     workers. (phrase_vectors_load() before the first comparison also saves
+ *     decoding the embedded vectors.) Curves built before a vocabulary change
+ *     must not be used after it (see Curve.eid).
+ *   - -DPHRASE_CURVE_SINGLE_THREAD builds without atomics / locking, for a
+ *     compiler that has none (the library is then single-threaded).
+ */
+void phrase_curve_init(void);
+
+/* ------------------------------------------------------------------ */
 /* Word vectors (optional)                                            */
 /* ------------------------------------------------------------------ */
 /*
@@ -224,10 +254,8 @@ const char *phrase_detect_language(const char *phrase);
  * then chart-only until a file is loaded, and phrase_vectors_data.h is not
  * needed).
  *
- * The automatic load is as thread-unsafe as the other lazy tables of this
- * library: to use it from several threads, call phrase_vectors_dim() once at
- * start-up first. Do not load / unload while other threads compare phrases
- * (the tables are shared and read-only afterwards).
+ * The automatic load is part of the one-time initialisation (see "Thread
+ * safety" above). Do not load / unload while other threads compare phrases.
  */
 int  phrase_vectors_load(const char *path);                /* 0 = ok, -1 = error */
 int  phrase_vectors_load_mem(const void *data, size_t size); /* same, from memory */
@@ -302,8 +330,8 @@ double phrase_vectors_coverage(void);/* share of entries that have a vector  */
  *   phrase_vocab_unload()              no vocabulary (and no automatic one)
  *   phrase_vocab_size()                number of words, 0 = none
  *
- * Same threading rules as the word vectors above. Without a vocabulary the
- * behaviour is exactly as before.
+ * Same threading rules as the word vectors above (see "Thread safety"). Without
+ * a vocabulary the behaviour is exactly as before.
  */
 int    phrase_vocab_load(const char *path);
 int    phrase_vocab_load_mem(const void *data, size_t size);

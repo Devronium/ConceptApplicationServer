@@ -28,7 +28,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 8)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 4) {
         T_STRING(phrase_polyline_similarity_bestmatch, 4)
-        const char *lang = PARAM(4);
+        lang = PARAM(4);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }
@@ -177,7 +177,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity, 2, 4)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 2) {
         T_STRING(phrase_polyline_similarity, 2)
-        const char *lang = PARAM(2);
+        lang = PARAM(2);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }
@@ -213,7 +213,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_curve_similarity, 2, 3)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 2) {
         T_STRING(phrase_curve_similarity, 2)
-        const char *lang = PARAM(2);
+        lang = PARAM(2);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }
@@ -251,7 +251,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_word_exists, 1, 2)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 1) {
         T_STRING(phrase_word_exists, 1)
-        const char *lang = PARAM(1);
+        lang = PARAM(1);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }
@@ -264,7 +264,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_words_exists, 1, 2)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 1) {
         T_STRING(phrase_words_exists, 1)
-        const char *lang = PARAM(1);
+        lang = PARAM(1);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }
@@ -277,7 +277,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_svg, 1, 2)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 1) {
         T_STRING(phrase_words_exists, 1)
-        const char *lang = PARAM(1);
+        lang = PARAM(1);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }

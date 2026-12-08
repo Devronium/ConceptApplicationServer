@@ -28,6 +28,103 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ====================================================================== */
+/*  Thread safety                                                         */
+/* ====================================================================== */
+/*
+ * The dictionary hash table, the per-language tables, the link table, the
+ * per-entry caches and the embedded vectors / vocabulary are built lazily.
+ * To make that safe, all of it is built ONCE, under a lock, by the first
+ * call of any function that needs it (or earlier, by phrase_curve_init()).
+ * pc_init() is the guard: after it returns every one of these structures
+ * is read-only, so any number of threads can compare phrases at the same
+ * time (the only per-call mutable state, the lookup memo, is thread-local).
+ * The configuration functions (phrase_vectors_load*, phrase_vocab_load*,
+ * ...) take the same lock, so they cannot interleave with the
+ * initialisation or with each other; they replace data that comparisons
+ * read, so they must not run while other threads compare (phrase_curve.h).
+ *
+ * -DPHRASE_CURVE_SINGLE_THREAD removes the atomics and the lock (and is
+ * required on a compiler without them / without thread-local storage).
+ */
+#if defined(PHRASE_CURVE_SINGLE_THREAD)
+typedef int pc_atomic;
+static int  pc_aload(pc_atomic *p) { return *p; }
+static void pc_astore(pc_atomic *p, int v) { *p = v; }
+static int  pc_acas(pc_atomic *p, int expect, int desire)
+{
+    if (*p != expect)
+        return 0;
+    *p = desire;
+    return 1;
+}
+static void pc_yield(void) { }
+#elif defined(__GNUC__) || defined(__clang__)
+typedef int pc_atomic;
+static int  pc_aload(pc_atomic *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static void pc_astore(pc_atomic *p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static int  pc_acas(pc_atomic *p, int expect, int desire)
+{
+    return __atomic_compare_exchange_n(p, &expect, desire, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#if defined(__unix__) || defined(__APPLE__)
+#include <sched.h>
+static void pc_yield(void) { (void)sched_yield(); }
+#else
+static void pc_yield(void) { __asm__ __volatile__("" ::: "memory"); }
+#endif
+#elif defined(_MSC_VER)
+#include <intrin.h>
+typedef volatile long pc_atomic;
+static int  pc_aload(pc_atomic *p) { return (int)_InterlockedCompareExchange(p, 0, 0); }
+static void pc_astore(pc_atomic *p, int v) { (void)_InterlockedExchange(p, v); }
+static int  pc_acas(pc_atomic *p, int expect, int desire)
+{
+    return _InterlockedCompareExchange(p, desire, expect) == expect;
+}
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+static void pc_yield(void) { (void)SwitchToThread(); }
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+      !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+typedef atomic_int pc_atomic;
+static int  pc_aload(pc_atomic *p) { return atomic_load_explicit(p, memory_order_acquire); }
+static void pc_astore(pc_atomic *p, int v) { atomic_store_explicit(p, v, memory_order_release); }
+static int  pc_acas(pc_atomic *p, int expect, int desire)
+{
+    return atomic_compare_exchange_strong_explicit(p, &expect, desire,
+                                                   memory_order_acq_rel,
+                                                   memory_order_acquire);
+}
+static void pc_yield(void) { }
+#else
+#error "no atomic operations on this compiler: define PHRASE_CURVE_SINGLE_THREAD (the library is then not thread-safe)"
+#endif
+
+static pc_atomic pc_state;    /* 0 = not initialised, 1 = being initialised, 2 = ready */
+static pc_atomic pc_cfg;      /* 0 / 1: lock of the configuration functions */
+
+static void pc_init_slow(void);
+
+/* Fast path: one acquire load. */
+static void pc_init(void)
+{
+    if (pc_aload(&pc_state) != 2)
+        pc_init_slow();
+}
+
+static void pc_lock(void)
+{
+    while (!pc_acas(&pc_cfg, 0, 1))
+        pc_yield();
+}
+
+static void pc_unlock(void)
+{
+    pc_astore(&pc_cfg, 0);
+}
+
 typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_SV = 6, L_TR = 7, L_NL = 8, L_PT = 9, L_AR = 10,
        L_COUNT = 11 } Lang;
 
@@ -2318,8 +2415,10 @@ static const BasicWord *lang_fallback(Lang L, const char *f, size_t fl, int *q)
 #define PC_TLS __thread
 #elif defined(_MSC_VER)
 #define PC_TLS __declspec(thread)
-#else
+#elif defined(PHRASE_CURVE_SINGLE_THREAD)
 #define PC_TLS
+#else
+#error "no thread-local storage on this compiler: define PHRASE_CURVE_SINGLE_THREAD (the library is then not thread-safe)"
 #endif
 
 /* Memo of find_word_lang(): the result is a pure function of (language,
@@ -2631,6 +2730,8 @@ const char *phrase_detect_language(const char *phrase)
     size_t tl;
     int best = 0, L;
 
+    pc_init();
+
     if (!phrase)
         return "en";
     end = phrase + strlen(phrase);
@@ -2917,7 +3018,6 @@ static unsigned char word_kind(const BasicWord *bw)
     return CURVE_KIND_OTHER;
 }
 
-static void vec_ensure(void);
 static unsigned vocab_find(const char *txt, size_t tl);
 
 /* Appends the point of dictionary entry `bw`; txt/tl is the word as written
@@ -3277,7 +3377,7 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
 {
     const char *p = phrase;
 
-    vec_ensure();                  /* the vocabulary needs the vectors */
+    pc_init();                     /* tables, caches, vectors, vocabulary */
     if (ctrl_init(c, strlen(phrase) / 2 + 1) != 0)
         return -1;
 
@@ -4054,6 +4154,7 @@ static int extract_words(const Curve *c, Wd *w)
 {
     size_t k, step;
 
+    pc_init();
     if (c->n_ctrl == 0)
         return 0;
     if (c->n == c->n_ctrl)
@@ -4126,7 +4227,8 @@ static uint32_t       voc_hash;       /* vec_hash it was built for, 0 = any    *
 static int            voc_auto = 1;   /* 1: use the embedded vocabulary on
                                        * first use (PHRASE_VOCAB_EMBED)        */
 
-static void vec_ensure(void);
+static void vec_ensure_nl(void);
+static int  vocab_load_embedded_nl(void);
 
 static unsigned rd_u32(const unsigned char *p)
 {
@@ -4162,7 +4264,7 @@ static uint32_t crc32_buf(const unsigned char *p, size_t n)
     return c ^ 0xFFFFFFFFu;
 }
 
-void phrase_vocab_unload(void)
+static void vocab_unload_nl(void)
 {
     free(voc_keys);
     free(voc_off);
@@ -4179,11 +4281,11 @@ void phrase_vocab_unload(void)
 
 size_t phrase_vocab_size(void)
 {
-    vec_ensure();
+    pc_init();
     return voc_n;
 }
 
-void phrase_vectors_unload(void)
+static void vec_unload_nl(void)
 {
     free(vec_data);
     free(vec_ok);
@@ -4192,18 +4294,18 @@ void phrase_vectors_unload(void)
     vec_dim = vec_have = 0;
     vec_hash = 0;
     vec_auto = 0;              /* asked for no vectors: chart distance only */
-    phrase_vocab_unload();     /* a vocabulary needs the vectors it was made for */
+    vocab_unload_nl();         /* a vocabulary needs the vectors it was made for */
 }
 
 int phrase_vectors_dim(void)
 {
-    vec_ensure();
+    pc_init();
     return (int)vec_dim;
 }
 
 double phrase_vectors_coverage(void)
 {
-    vec_ensure();
+    pc_init();
     return vec_dim ? (double)vec_have / (double)ENGLISH_WORD_COUNT : 0.0;
 }
 
@@ -4215,7 +4317,7 @@ double phrase_vectors_coverage(void)
  *                         scale in front of each row (value = q * scale)
  *  16  rows
  * A row of zeros means "no vector for this entry". */
-int phrase_vectors_load_mem(const void *data, size_t size)
+static int vec_load_mem_nl(const void *data, size_t size)
 {
     const unsigned char *p = data;
     unsigned dim, count, dtype;
@@ -4279,7 +4381,7 @@ int phrase_vectors_load_mem(const void *data, size_t size)
     vec_auto = 0;
     /* a vocabulary made for other vectors would give meaningless cosines */
     if (voc_n && (voc_dim != vec_dim || (voc_hash && voc_hash != vec_hash)))
-        phrase_vocab_unload();
+        vocab_unload_nl();
     return 0;
 }
 
@@ -4309,29 +4411,30 @@ int phrase_vectors_load(const char *path)
     return rc;
 }
 
-int phrase_vectors_load_embedded(void)
+static int vec_load_embedded_nl(void)
 {
 #ifndef PHRASE_VECTORS_NO_EMBED
-    return phrase_vectors_load_mem(phrase_vectors_embedded,
-                                   sizeof phrase_vectors_embedded);
+    return vec_load_mem_nl(phrase_vectors_embedded,
+                           sizeof phrase_vectors_embedded);
 #else
     return -1;
 #endif
 }
 
-/* Called before every curve is built and every comparison: when no vectors
- * were loaded and none were switched off with phrase_vectors_unload(), load
- * the embedded ones, once; likewise the embedded vocabulary. */
-static void vec_ensure(void)
+/* Run by the one-time initialisation, and by a vocabulary load (with the
+ * configuration lock held): when no vectors were loaded and none were
+ * switched off with phrase_vectors_unload(), load the embedded ones, once;
+ * likewise the embedded vocabulary. */
+static void vec_ensure_nl(void)
 {
     if (vec_auto && !vec_data) {
         vec_auto = 0;                       /* try only once */
-        (void)phrase_vectors_load_embedded();
+        (void)vec_load_embedded_nl();
     }
 #ifdef PHRASE_VOCAB_EMBED
     if (voc_auto && !voc_n && vec_data) {
         voc_auto = 0;                       /* try only once */
-        (void)phrase_vocab_load_embedded();
+        (void)vocab_load_embedded_nl();
     }
 #endif
 }
@@ -4348,7 +4451,7 @@ static void vec_ensure(void)
  *      key blob: the folded keys, back to back, sorted by byte value
  *      count rows of (float32 scale, int8 q[dim]); the row is q * scale and
  *      has unit length */
-int phrase_vocab_load_mem(const void *data, size_t size)
+static int vocab_load_mem_nl(const void *data, size_t size)
 {
     const unsigned char *p = data, *rows;
     uint32_t count, dim, hash, kbytes;
@@ -4366,7 +4469,7 @@ int phrase_vocab_load_mem(const void *data, size_t size)
     kbytes = rd_u32(p + 16);
     if (count == 0 || count > VOC_MAX_WORDS || dim < 1 || dim > 4096)
         return -1;
-    vec_ensure();                  /* the dictionary vectors define the space */
+    vec_ensure_nl();               /* the dictionary vectors define the space */
     if (!vec_data || dim != vec_dim || (hash && hash != vec_hash))
         return -2;
     off_bytes = ((size_t)count + 1) * 4;
@@ -4403,7 +4506,7 @@ int phrase_vocab_load_mem(const void *data, size_t size)
         for (k = 0; k < dim; k++)
             q[i * dim + k] = (signed char)r[4 + k];
     }
-    phrase_vocab_unload();
+    vocab_unload_nl();
     voc_keys = keys;
     voc_off = off;
     voc_q = q;
@@ -4447,14 +4550,107 @@ int phrase_vocab_load(const char *path)
     return rc;
 }
 
-int phrase_vocab_load_embedded(void)
+static int vocab_load_embedded_nl(void)
 {
 #ifdef PHRASE_VOCAB_EMBED
-    return phrase_vocab_load_mem(phrase_vocab_embedded,
-                                 sizeof phrase_vocab_embedded);
+    return vocab_load_mem_nl(phrase_vocab_embedded,
+                             sizeof phrase_vocab_embedded);
 #else
     return -1;
 #endif
+}
+
+/* ---------- public configuration functions and initialisation ---------- */
+
+/* Serialised with each other and with the one-time initialisation. */
+void phrase_vectors_unload(void)
+{
+    pc_lock();
+    vec_unload_nl();
+    pc_unlock();
+}
+
+void phrase_vocab_unload(void)
+{
+    pc_lock();
+    vocab_unload_nl();
+    pc_unlock();
+}
+
+int phrase_vectors_load_mem(const void *data, size_t size)
+{
+    int rc;
+
+    pc_lock();
+    rc = vec_load_mem_nl(data, size);
+    pc_unlock();
+    return rc;
+}
+
+int phrase_vectors_load_embedded(void)
+{
+    int rc;
+
+    pc_lock();
+    rc = vec_load_embedded_nl();
+    pc_unlock();
+    return rc;
+}
+
+int phrase_vocab_load_mem(const void *data, size_t size)
+{
+    int rc;
+
+    pc_lock();
+    rc = vocab_load_mem_nl(data, size);
+    pc_unlock();
+    return rc;
+}
+
+int phrase_vocab_load_embedded(void)
+{
+    int rc;
+
+    pc_lock();
+    rc = vocab_load_embedded_nl();
+    pc_unlock();
+    return rc;
+}
+
+/* The one-time initialisation: builds everything that used to be built
+ * lazily. The thread that wins the race does the work (holding the
+ * configuration lock); the others wait until it is done. Nothing called from
+ * here may call pc_init(): it would wait for itself. */
+static void pc_init_slow(void)
+{
+    size_t i;
+    int L;
+
+    if (!pc_acas(&pc_state, 0, 1)) {
+        while (pc_aload(&pc_state) != 2)
+            pc_yield();
+        return;
+    }
+    pc_lock();
+    if (!hash_ready)
+        build_index();                       /* English headwords */
+    for (L = 1; L < L_COUNT; L++)            /* the other languages */
+        if (!lang_ready[L])
+            lang_build((Lang)L);
+    if (!link_ready)
+        link_build();                        /* needs the hash table */
+    for (i = 0; i < ENGLISH_WORD_COUNT; i++) {   /* per-entry caches */
+        (void)entry_is_stopword(&english_words[i]);
+        (void)word_domain(&english_words[i]);
+    }
+    vec_ensure_nl();                         /* embedded vectors / vocabulary */
+    pc_unlock();
+    pc_astore(&pc_state, 2);
+}
+
+void phrase_curve_init(void)
+{
+    pc_init();
 }
 
 /* Cosine of two entries (rows are unit length): the dot product. */
@@ -4943,7 +5139,7 @@ static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
     void *heap = NULL;
     int ok = 0;
 
-    vec_ensure();
+    pc_init();
     minn = na < nb ? na : nb;
     w = nb + 1;
     if (na > WD_STACK || nb > WD_STACK) {
@@ -5396,6 +5592,7 @@ double phrase_words_exists(const char *phrase, const char *language)
 {
     size_t total, found;
 
+    pc_init();
     if (!phrase)
         return 0.0;
     count_words(phrase, resolve_lang(phrase, language), &total, &found);
@@ -5406,6 +5603,7 @@ int phrase_word_exists(const char *word, const char *language)
 {
     size_t total, found;
 
+    pc_init();
     if (!word)
         return 0;
     count_words(word, resolve_lang(word, language), &total, &found);
