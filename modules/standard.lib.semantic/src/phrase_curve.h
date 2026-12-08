@@ -594,6 +594,106 @@ int polyline_similarity_bestmatch_ex(const Curve *a, const Curve *list,
                                      PolySegment *best_seg);
 
 /* ------------------------------------------------------------------ */
+/* Document splitting (txt / md) for retrieval                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Turns a whole document into a list of small passages, each one short
+ * enough to be a good polyline: build one polyline per passage, then find
+ * the passage a short query is about with polyline_similarity_bestmatch().
+ *
+ *   size_t n, cn;
+ *   PhraseChunk *docs = phrase_document_split(text, &n, 0, 0, 0);
+ *   Curve *cv = phrase_document_to_polylines(docs, NULL, POLY_SKIP_STOPWORDS, &cn);
+ *   Curve q;
+ *   phrase_to_polyline("how do I reset my password", &q, NULL, POLY_SKIP_STOPWORDS);
+ *   double score;
+ *   int best = polyline_similarity_bestmatch(&q, cv, cn, 0.3, &score);
+ *   if (best >= 0) puts(docs[best].text);        (cv[i] belongs to docs[i])
+ *   curve_free(&q);
+ *   phrase_document_curves_free(cv, cn);
+ *   phrase_document_free(docs);
+ */
+typedef struct {
+    char  *text;      /* the passage, malloc'd, one line (single blanks, no  */
+                      /* markdown marks / URLs); NULL only in the terminator */
+    char  *heading;   /* nearest heading above it (md), malloc'd, or NULL    */
+    size_t offset;    /* byte range of the source paragraph(s) it comes from */
+    size_t length;    /* in the document (a passage cut out of a long        */
+                      /* paragraph reports the whole paragraph)              */
+    size_t line;      /* 1-based line where it starts                        */
+    size_t n_words;   /* words of text, counted as phrase_to_curve() does    */
+} PhraseChunk;
+
+#define PHRASE_DOC_AUTO            0     /* markdown is detected             */
+#define PHRASE_DOC_MARKDOWN        0x01  /* force markdown handling          */
+#define PHRASE_DOC_PLAIN           0x02  /* force plain text                 */
+#define PHRASE_DOC_KEEP_CODE       0x04  /* keep fenced code blocks (md)     */
+#define PHRASE_DOC_HEADING_IN_TEXT 0x08  /* prefix every passage with its    */
+                                         /* heading ("Heading. text")        */
+#define PHRASE_DOC_OVERLAP         0x10  /* when a long paragraph is cut, the*/
+                                         /* last sentence of a passage also  */
+                                         /* opens the next one               */
+
+#define PHRASE_DOC_DEFAULT_MAX_WORDS 48  /* used when max_words == 0         */
+#define PHRASE_DOC_DEFAULT_MIN_WORDS 8   /* used when min_words == 0         */
+
+/*
+ * Splits `text` (UTF-8, LF / CRLF / CR line ends, optional BOM; txt or md)
+ * into passages and returns them as a malloc'd array ended by an entry whose
+ * text is NULL (so the count is optional: *count, when `count` is not NULL,
+ * receives it). Returns NULL only on out of memory or text == NULL; an empty
+ * document gives a list holding just the terminator. Release with
+ * phrase_document_free().
+ *
+ *   - paragraphs (blank-line separated) and list items are the units;
+ *   - a unit longer than max_words (0 = PHRASE_DOC_DEFAULT_MAX_WORDS) is cut
+ *     at sentence ends, in groups of whole sentences of at most max_words
+ *     words; a single sentence longer than that is cut every max_words words;
+ *   - a unit shorter than min_words (0 = PHRASE_DOC_DEFAULT_MIN_WORDS) is
+ *     merged with the next one when the result fits in max_words and both lie
+ *     under the same heading (pass min_words = 1 to never merge);
+ *   - markdown (detected from # headings, ``` fences or images, or forced
+ *     with PHRASE_DOC_MARKDOWN): headings (also setext) are not passages but
+ *     become the `heading` of what follows and stop merging; YAML front
+ *     matter, fenced code (unless KEEP_CODE), table separator rows and rules
+ *     are dropped; emphasis marks, `code` ticks, link targets, [12]
+ *     footnotes, HTML tags and table bars are removed, link / image text is
+ *     kept. In plain text only rules (--- === ***), block quote marks (>),
+ *     list markers and URLs are treated specially (URLs are dropped in both,
+ *     since they would only become unknown words);
+ *   - sentences end at . ! ? … ؟ 。 followed by a blank, except after an
+ *     initial, a common abbreviation (Dr, Mr, Prof, vs, nr, ...) or before a
+ *     lowercase letter.
+ * Passages are in document order, so index i of the list matches index i of
+ * phrase_document_to_polylines().
+ */
+PhraseChunk *phrase_document_split(const char *text, size_t *count,
+                                   size_t max_words, size_t min_words,
+                                   int flags);
+
+/* Reads the whole file `path` and calls phrase_document_split() on it.
+ * NULL if the file cannot be read or on out of memory. */
+PhraseChunk *phrase_document_split_file(const char *path, size_t *count,
+                                        size_t max_words, size_t min_words,
+                                        int flags);
+
+void phrase_document_free(PhraseChunk *chunks);
+
+/*
+ * Builds the polyline of every passage (phrase_to_polyline() with `flags`:
+ * 0, POLY_SKIP_STOPWORDS, PHRASE_FIX_TYPOS). Returns a malloc'd array with
+ * one Curve per passage, same order (a passage without words gives an empty
+ * Curve, so the indexes always match); *count (may be NULL) receives its
+ * size. `lang`: as in "Language selection"; NULL or "auto" detects ONE
+ * language for the whole document from its first passages. Release with
+ * phrase_document_curves_free(). NULL on out of memory or chunks == NULL.
+ */
+Curve *phrase_document_to_polylines(const PhraseChunk *chunks, const char *lang,
+                                    int flags, size_t *count);
+void phrase_document_curves_free(Curve *list, size_t count);
+
+/* ------------------------------------------------------------------ */
 /* Dictionary lookups                                                 */
 /* ------------------------------------------------------------------ */
 

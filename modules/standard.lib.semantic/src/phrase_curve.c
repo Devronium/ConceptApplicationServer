@@ -5917,7 +5917,7 @@ static int fix_glue(Lang L, const FixWord *a, const FixWord *b,
     int q = 0, qa = 0, qb = 0, in_a = 0, in_b = 0;
 
     if (len >= 60 || !gap_is_blank(a->t + a->len, b->t) ||
-        a->k.n + b->k.n < FIX_MIN_GLUE || a->k.n + b->k.n > FIX_MAXCP ||
+        a->k.n + b->k.n < FIX_MIN_LEN || a->k.n + b->k.n > FIX_MAXCP ||
         has_digit(a->t, a->len) || has_digit(b->t, b->len))
         return 0;
     memcpy(buf, a->t, a->len);
@@ -5930,8 +5930,16 @@ static int fix_glue(Lang L, const FixWord *a, const FixWord *b,
     if (in_a && in_b)
         return 0;                       /* both expected as they are */
     for (j = 0; j < nc; j++)
-        if (fix_same(&k, &ctx[j].k))
-            return 1;
+        if (fix_same(&k, &ctx[j].k)) {
+            if (k.n >= FIX_MIN_GLUE)
+                return 1;
+            /* short word: one piece must not be a plain word */
+            find_word_lang(L, a->t, a->len, &qa);
+            find_word_lang(L, b->t, b->len, &qb);
+            return qa != 2 || qb != 2;
+        }
+    if (k.n < FIX_MIN_GLUE)
+        return 0;
     bw = L == L_EN ? find_word_en_q(buf, len, &q)
                    : find_word_lang(L, buf, len, &q);
     if (!bw || q != (L == L_EN ? 1 : 2))
@@ -5948,6 +5956,39 @@ static int fix_glue(Lang L, const FixWord *a, const FixWord *b,
     find_word_lang(L, a->t, a->len, &qa);
     find_word_lang(L, b->t, b->len, &qb);
     return qa != 2 || qb != 2;
+}
+
+/* An English loanword spelled as it sounds ("uaifai", "waifai"): "u" before a
+ * vowel at the start reads as "w", "ai" as "i". Accepted only when the result
+ * is exactly a context word. Returns that word or NULL. */
+static const FixWord *fix_loan(const FixKey *k, const FixWord *ctx, size_t nc)
+{
+    FixKey s;
+    size_t j;
+    int i = 0, changed = 0;
+
+    s.n = 0;
+    if (k->n >= 2 && k->c[0] == 'u' && k->c[1] < 128 &&
+        strchr("aei", (int)k->c[1])) {
+        s.c[s.n++] = 'w';
+        i = 1;
+        changed = 1;
+    }
+    while (i < k->n) {
+        if (k->c[i] == 'a' && i + 1 < k->n && k->c[i + 1] == 'i') {
+            s.c[s.n++] = 'i';
+            i += 2;
+            changed = 1;
+        } else {
+            s.c[s.n++] = k->c[i++];
+        }
+    }
+    if (!changed || s.n < FIX_MIN_LEN)
+        return NULL;
+    for (j = 0; j < nc; j++)
+        if (fix_same(&s, &ctx[j].k))
+            return &ctx[j];
+    return NULL;
 }
 
 /* Appends the words of text to *v; 0 on success. */
@@ -6123,7 +6164,18 @@ char *phrase_correct(const char *phrase, const char *lang,
                 step[i].used = 2;
             }
         }
-            if (i + 1 < n && fix_glue(L, &in[i], &in[i + 1], ctx, nc)) {
+            if (suspect && !known) {
+            const FixWord *w = fix_loan(&in[i].k, ctx, nc);
+
+            if (w) {
+                cost[i] = FIX_BOUNDARY + cost[i + 1];
+                memset(&step[i], 0, sizeof step[i]);
+                step[i].r[0] = w->t;
+                step[i].rl[0] = w->len;
+                step[i].used = 1;
+            }
+        }
+        if (i + 1 < n && fix_glue(L, &in[i], &in[i + 1], ctx, nc)) {
             cost[i] = FIX_BOUNDARY + cost[i + 2];
             memset(&step[i], 0, sizeof step[i]);
             step[i].r[0] = in[i].t;
@@ -6468,4 +6520,1135 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size)
         return NULL;
     }
     return sb.p;
+}
+
+/* ====================================================================== */
+/*  Document splitting (txt / md) into small passages                     */
+/* ====================================================================== */
+/*
+ * phrase_document_split() turns a whole document into a list of small
+ * passages (see phrase_curve.h). Pipeline:
+ *
+ *   1. scan   line by line: blank lines, headings, list items, code
+ *             fences, tables, rules, block quotes and front matter decide
+ *             where a block (paragraph / list item) starts and ends; the
+ *             text of a block is cleaned (markdown marks, links, URLs,
+ *             line breaks, runs of blanks) and counted in words;
+ *   2. pack   blocks longer than max_words are cut at sentence ends (and,
+ *             for a sentence longer than max_words, at word boundaries);
+ *             blocks shorter than min_words are merged with the next one
+ *             of the same section; every passage is emitted.
+ */
+
+typedef struct { char *p; size_t n, cap; } PdBuf;
+
+typedef struct {
+    char  *text;            /* cleaned text, malloc'd (NULL once moved)    */
+    size_t words;
+    size_t off, end;        /* byte range in the source document           */
+    size_t line;            /* 1-based line of the first word              */
+    size_t sec;             /* section counter (changes at headings/rules) */
+    const char *head;       /* nearest heading (owned by PdCtx), or NULL   */
+} PdBlock;
+
+typedef struct {
+    PdBlock *b;   size_t nb, capb;
+    char   **heads; size_t nh, caph;
+    PdBuf    cur;
+    size_t   cur_off, cur_end, cur_line, cur_lines;
+    size_t   sec;
+    const char *head;
+    int      md, keep_code;
+} PdCtx;
+
+typedef struct { PhraseChunk *v; size_t n, cap; } PdOut;
+
+typedef struct { size_t s, e, w; } PdSent;
+
+static int pd_reserve(PdBuf *b, size_t extra)
+{
+    if (b->n + extra + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 128;
+        char *np;
+
+        while (nc < b->n + extra + 1)
+            nc *= 2;
+        np = (char *)realloc(b->p, nc);
+        if (!np)
+            return -1;
+        b->p = np;
+        b->cap = nc;
+    }
+    return 0;
+}
+
+static int pd_putc(PdBuf *b, char c)
+{
+    if (pd_reserve(b, 1))
+        return -1;
+    b->p[b->n++] = c;
+    b->p[b->n] = 0;
+    return 0;
+}
+
+static int pd_put(PdBuf *b, const char *s, size_t n)
+{
+    if (pd_reserve(b, n))
+        return -1;
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+    return 0;
+}
+
+static char *pd_dup(const char *s, size_t n)
+{
+    char *r = (char *)malloc(n + 1);
+
+    if (!r)
+        return NULL;
+    memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+static int pd_alpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static int pd_digit(int c) { return c >= '0' && c <= '9'; }
+static int pd_alnum(int c) { return pd_alpha(c) || pd_digit(c); }
+static int pd_punct(int c) { return c > 32 && c < 127 && !pd_alnum(c); }
+
+static int pd_ieq_n(const char *a, const char *lit, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        int x = (unsigned char)a[i], y = (unsigned char)lit[i];
+
+        if (x >= 'A' && x <= 'Z')
+            x += 32;
+        if (x != y)
+            return 0;
+    }
+    return 1;
+}
+
+static int pd_eq(const char *a, const char *b, const char *lit)
+{
+    size_t n = strlen(lit);
+
+    return (size_t)(b - a) == n && memcmp(a, lit, n) == 0;
+}
+
+/* Number of words, counted the way the curve builder splits a phrase. */
+static size_t pd_count_words(const char *s, size_t n)
+{
+    const char *p = s, *end = s + n, *tok;
+    size_t tl, k = 0;
+
+    while (next_token(&p, end, 3, &tok, &tl))
+        k++;
+    return k;
+}
+
+/* ---------- text cleaning ---------- */
+
+static int pd_url_stop(char c)
+{
+    return c == ' ' || c == '\t' || c == '<' || c == '>' || c == '"' ||
+           c == '[' || c == ']' || (unsigned char)c < 0x20;
+}
+
+static int pd_is_url(const char *s, const char *e, const char *s0)
+{
+    size_t n = (size_t)(e - s);
+
+    if (s > s0 && pd_alnum((unsigned char)s[-1]))
+        return 0;
+    if (n >= 8 && pd_ieq_n(s, "https://", 8)) return 1;
+    if (n >= 7 && pd_ieq_n(s, "http://", 7))  return 1;
+    if (n >= 6 && pd_ieq_n(s, "ftp://", 6))   return 1;
+    if (n >= 5 && pd_ieq_n(s, "www.", 4) && pd_alpha((unsigned char)s[4]))
+        return 1;
+    return 0;
+}
+
+/* Appends s[0..e) to b: blanks and control characters collapse to one
+ * space (a space is put between the old content of b and the new text),
+ * URLs are dropped and, with md, so are the markdown marks (emphasis,
+ * code ticks, link targets, images' "!", footnote numbers, HTML tags,
+ * table bars). Nothing is added when the line holds no visible text. */
+static int pd_clean(PdBuf *b, const char *s, const char *e, int md)
+{
+    const char *s0 = s;
+    int sp = b->n > 0;
+
+    while (s < e) {
+        unsigned char ch = (unsigned char)*s;
+        char out;
+
+        if (ch == ' ' || ch == '\t' || ch < 0x20 || ch == 0x7F) {
+            sp = 1;
+            s++;
+            continue;
+        }
+        if (ch == 0xC2 && s + 1 < e && (unsigned char)s[1] == 0xA0) {
+            sp = 1;                                      /* NBSP */
+            s += 2;
+            continue;
+        }
+        if ((ch == 'h' || ch == 'H' || ch == 'f' || ch == 'F' ||
+             ch == 'w' || ch == 'W') && pd_is_url(s, e, s0)) {
+            const char *u = s;
+
+            while (u < e && !pd_url_stop(*u))
+                u++;
+            while (u > s && strchr(".,;:!?)'", u[-1]))
+                u--;                    /* keep the punctuation after it */
+            if (u < e && *u && strchr(".,;:!?)'", *u))
+                sp = 0;
+            s = u;
+            continue;
+        }
+        if (md) {
+            if (ch == '\\' && s + 1 < e && pd_punct((unsigned char)s[1])) {
+                out = s[1];
+                s += 2;
+                goto emit;
+            }
+            if (ch == '`' || ch == '*' || ch == '~') {
+                s++;
+                continue;
+            }
+            if (ch == '_') {
+                int prev_al = b->n > 0 && !sp && pd_alnum((unsigned char)b->p[b->n - 1]);
+                int next_al = s + 1 < e && pd_alnum((unsigned char)s[1]);
+
+                s++;
+                if (prev_al && next_al)
+                    sp = 1;                              /* snake_case */
+                continue;
+            }
+            if (ch == '!' && s + 1 < e && s[1] == '[') {
+                s++;
+                continue;
+            }
+            if (ch == '[') {
+                const char *q = s + 1;
+
+                while (q < e && pd_digit((unsigned char)*q))
+                    q++;
+                if (q > s + 1 && q < e && *q == ']' &&
+                    !(q + 1 < e && q[1] == '(')) {       /* [12] */
+                    s = q + 1;
+                    continue;
+                }
+                s++;
+                continue;
+            }
+            if (ch == ']') {
+                s++;
+                if (s < e && *s == '(') {                /* link target */
+                    int depth = 0;
+
+                    while (s < e) {
+                        if (*s == '(')
+                            depth++;
+                        else if (*s == ')' && --depth == 0) {
+                            s++;
+                            break;
+                        }
+                        s++;
+                    }
+                }
+                continue;
+            }
+            if (ch == '|') {
+                sp = 1;
+                s++;
+                continue;
+            }
+            if (ch == '<' && s + 1 < e &&
+                (pd_alpha((unsigned char)s[1]) || s[1] == '/' || s[1] == '!')) {
+                const char *g = s + 1;
+
+                while (g < e && *g != '>')
+                    g++;
+                if (g < e) {                             /* HTML tag */
+                    s = g + 1;
+                    sp = 1;
+                    continue;
+                }
+            }
+        }
+        out = (char)ch;
+        s++;
+    emit:
+        if (sp) {
+            if (b->n > 0 && b->p[b->n - 1] != ' ' && pd_putc(b, ' '))
+                return -1;
+            sp = 0;
+        }
+        if (pd_putc(b, out))
+            return -1;
+    }
+    return 0;
+}
+
+/* ---------- line classification ---------- */
+
+/* "---", "***", "___", "===" (3 or more of one of them, blanks allowed). */
+static int pd_is_rule(const char *a, const char *b)
+{
+    char ch = 0;
+    size_t k = 0;
+
+    for (; a < b; a++) {
+        if (*a == ' ' || *a == '\t')
+            continue;
+        if (*a != '-' && *a != '*' && *a != '_' && *a != '=')
+            return 0;
+        if (ch && *a != ch)
+            return 0;
+        ch = *a;
+        k++;
+    }
+    return k >= 3;
+}
+
+static int pd_is_table_sep(const char *a, const char *b)
+{
+    int bar = 0, dash = 0;
+
+    for (; a < b; a++) {
+        if (*a == '|') bar = 1;
+        else if (*a == '-') dash = 1;
+        else if (*a != ':' && *a != ' ' && *a != '\t') return 0;
+    }
+    return bar && dash;
+}
+
+/* Length of a list marker ("- ", "* ", "+ ", "• ", "12. ", "3) ") at a. */
+static size_t pd_list_marker(const char *a, const char *b)
+{
+    size_t d;
+
+    if (a + 1 < b && (*a == '-' || *a == '*' || *a == '+') &&
+        (a[1] == ' ' || a[1] == '\t'))
+        return 2;
+    if (b - a >= 4 && (unsigned char)a[0] == 0xE2 && (unsigned char)a[1] == 0x80 &&
+        (unsigned char)a[2] == 0xA2 && a[3] == ' ')
+        return 4;
+    for (d = 0; a + d < b && d < 4 && pd_digit((unsigned char)a[d]); d++)
+        ;
+    if (d >= 1 && d <= 3 && a + d + 1 < b && (a[d] == '.' || a[d] == ')') &&
+        (a[d + 1] == ' ' || a[d + 1] == '\t'))
+        return d + 2;
+    return 0;
+}
+
+static int pd_has_closing(const char *p, const char *end)
+{
+    int lines = 0;
+
+    while (p < end && lines++ < 200) {
+        const char *a = p, *b;
+
+        while (p < end && *p != '\n' && *p != '\r')
+            p++;
+        b = p;
+        while (p < end && (*p == '\n' || *p == '\r'))
+            p++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+            b--;
+        if (pd_eq(a, b, "---") || pd_eq(a, b, "..."))
+            return 1;
+    }
+    return 0;
+}
+
+/* ---------- blocks ---------- */
+
+static int pd_flush(PdCtx *c)
+{
+    PdBlock *b;
+    size_t w;
+
+    if (c->cur.n == 0) {
+        c->cur_lines = 0;
+        return 0;
+    }
+    w = pd_count_words(c->cur.p, c->cur.n);
+    if (w == 0) {                       /* only marks / numbers' dust */
+        c->cur.n = 0;
+        c->cur.p[0] = 0;
+        c->cur_lines = 0;
+        return 0;
+    }
+    if (c->nb == c->capb) {
+        size_t nc = c->capb ? c->capb * 2 : 64;
+        PdBlock *nb = (PdBlock *)realloc(c->b, nc * sizeof *nb);
+
+        if (!nb)
+            return -1;
+        c->b = nb;
+        c->capb = nc;
+    }
+    b = &c->b[c->nb++];
+    b->text = c->cur.p;
+    b->words = w;
+    b->off = c->cur_off;
+    b->end = c->cur_end;
+    b->line = c->cur_line;
+    b->sec = c->sec;
+    b->head = c->head;
+    c->cur.p = NULL;
+    c->cur.n = c->cur.cap = 0;
+    c->cur_lines = 0;
+    return 0;
+}
+
+/* Starts a new section whose heading is the malloc'd string h (owned by the
+ * context from here on); h may be NULL (a rule: new section, same heading). */
+static int pd_new_section(PdCtx *c, char *h)
+{
+    if (pd_flush(c)) {
+        free(h);
+        return -1;
+    }
+    c->sec++;
+    if (h) {
+        if (c->nh == c->caph) {
+            size_t nc = c->caph ? c->caph * 2 : 16;
+            char **nv = (char **)realloc(c->heads, nc * sizeof *nv);
+
+            if (!nv) {
+                free(h);
+                return -1;
+            }
+            c->heads = nv;
+            c->caph = nc;
+        }
+        c->heads[c->nh++] = h;
+        c->head = h;
+    }
+    return 0;
+}
+
+static int pd_add_line(PdCtx *c, const char *base, const char *a,
+                       const char *b, size_t line_no, int md)
+{
+    int was_empty = c->cur.n == 0;
+    size_t before = c->cur.n;
+
+    if (pd_clean(&c->cur, a, b, md))
+        return -1;
+    if (c->cur.n == before)             /* nothing visible on this line */
+        return 0;
+    if (was_empty) {
+        c->cur_off = (size_t)(a - base);
+        c->cur_line = line_no;
+        c->cur_lines = 0;
+    }
+    c->cur_lines++;
+    c->cur_end = (size_t)(b - base);
+    return 0;
+}
+
+static int pd_scan(PdCtx *c, const char *text, size_t len)
+{
+    const char *p = text, *end = text + len;
+    size_t line_no = 0;
+    int in_fence = 0, in_front = 0;
+    char fch = 0;
+
+    if (len >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0)
+        p += 3;
+    while (p < end) {
+        const char *ls = p, *le = p, *a, *b;
+
+        line_no++;
+        while (le < end && *le != '\n' && *le != '\r')
+            le++;
+        p = le;
+        if (p < end) {
+            if (*p == '\r' && p + 1 < end && p[1] == '\n')
+                p += 2;
+            else
+                p++;
+        }
+        a = ls;
+        b = le;
+        while (a < b && (*a == ' ' || *a == '\t'))
+            a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+            b--;
+
+        if (in_front) {
+            if (pd_eq(a, b, "---") || pd_eq(a, b, "..."))
+                in_front = 0;
+            continue;
+        }
+        if (in_fence) {
+            if (b - a >= 3 && a[0] == fch && a[1] == fch && a[2] == fch) {
+                in_fence = 0;
+                if (pd_flush(c))
+                    return -1;
+                continue;
+            }
+            if (!c->keep_code)
+                continue;
+            if (a == b) {
+                if (pd_flush(c))
+                    return -1;
+                continue;
+            }
+            if (pd_add_line(c, text, a, b, line_no, 0))
+                return -1;
+            continue;
+        }
+        if (a == b) {
+            if (pd_flush(c))
+                return -1;
+            continue;
+        }
+
+        if (c->md) {
+            if (line_no == 1 && pd_eq(a, b, "---") && pd_has_closing(p, end)) {
+                in_front = 1;                           /* YAML front matter */
+                continue;
+            }
+            if (b - a >= 3 && (a[0] == '`' || a[0] == '~') &&
+                a[1] == a[0] && a[2] == a[0]) {
+                if (pd_flush(c))
+                    return -1;
+                in_fence = 1;
+                fch = a[0];
+                continue;
+            }
+            if (*a == '#') {
+                const char *q = a;
+
+                while (q < b && *q == '#')
+                    q++;
+                if (q - a <= 6 && (q == b || *q == ' ' || *q == '\t')) {
+                    PdBuf h = { NULL, 0, 0 };
+                    const char *he = b;
+
+                    while (he > q && (he[-1] == '#' || he[-1] == ' ' || he[-1] == '\t'))
+                        he--;
+                    if (pd_clean(&h, q, he, 1)) {
+                        free(h.p);
+                        return -1;
+                    }
+                    if (pd_new_section(c, h.n ? h.p : NULL))
+                        return -1;
+                    if (!h.n)
+                        free(h.p);
+                    continue;
+                }
+            }
+            if (pd_is_table_sep(a, b))
+                continue;
+        }
+        if (pd_is_rule(a, b)) {
+            if (c->md && c->cur_lines == 1 && c->cur.n && (*a == '=' || *a == '-')) {
+                char *h = c->cur.p;             /* setext heading */
+
+                c->cur.p = NULL;
+                c->cur.n = c->cur.cap = 0;
+                c->cur_lines = 0;
+                if (pd_new_section(c, h))
+                    return -1;
+                continue;
+            }
+            if (pd_new_section(c, NULL))
+                return -1;
+            continue;
+        }
+
+        while (a < b && *a == '>') {                    /* block quote */
+            a++;
+            while (a < b && (*a == ' ' || *a == '\t'))
+                a++;
+        }
+        if (a == b) {
+            if (pd_flush(c))
+                return -1;
+            continue;
+        }
+        {
+            size_t m = pd_list_marker(a, b);
+
+            if (m) {                                    /* new list item */
+                if (pd_flush(c))
+                    return -1;
+                a += m;
+                while (a < b && (*a == ' ' || *a == '\t'))
+                    a++;
+                if (c->md && b - a >= 4 && a[0] == '[' &&
+                    (a[1] == ' ' || a[1] == 'x' || a[1] == 'X') &&
+                    a[2] == ']' && a[3] == ' ')
+                    a += 4;
+            }
+        }
+        if (a < b && pd_add_line(c, text, a, b, line_no, c->md))
+            return -1;
+    }
+    return pd_flush(c);
+}
+
+static void pd_ctx_free(PdCtx *c)
+{
+    size_t i;
+
+    for (i = 0; i < c->nb; i++)
+        free(c->b[i].text);
+    free(c->b);
+    for (i = 0; i < c->nh; i++)
+        free(c->heads[i]);
+    free(c->heads);
+    free(c->cur.p);
+}
+
+static int pd_looks_markdown(const char *text, size_t len)
+{
+    const char *p = text, *end = text + len;
+
+    while (p < end) {
+        const char *a = p;
+        const char *q;
+
+        while (p < end && *p != '\n' && *p != '\r')
+            p++;
+        while (a < p && (*a == ' ' || *a == '\t'))
+            a++;
+        if (p - a >= 3 && ((a[0] == '`' && a[1] == '`' && a[2] == '`') ||
+                           (a[0] == '~' && a[1] == '~' && a[2] == '~')))
+            return 1;
+        for (q = a; q < p && *q == '#'; q++)
+            ;
+        if (q > a && q - a <= 6 && q < p && (*q == ' ' || *q == '\t'))
+            return 1;
+        if (p - a >= 4 && a[0] == '!' && a[1] == '[')
+            return 1;
+        while (p < end && (*p == '\n' || *p == '\r'))
+            p++;
+    }
+    return 0;
+}
+
+/* ---------- sentences ---------- */
+
+static size_t pd_term_len(const char *s, size_t avail)
+{
+    unsigned char c;
+
+    if (avail == 0)
+        return 0;
+    c = (unsigned char)s[0];
+    if (c == '.' || c == '!' || c == '?')
+        return 1;
+    if (c == 0xD8 && avail >= 2 && (unsigned char)s[1] == 0x9F)       /* ؟ */
+        return 2;
+    if (avail >= 3) {
+        unsigned char c1 = (unsigned char)s[1], c2 = (unsigned char)s[2];
+
+        if (c == 0xE2 && c1 == 0x80 && c2 == 0xA6) return 3;          /* … */
+        if (c == 0xE3 && c1 == 0x80 && c2 == 0x82) return 3;          /* 。 */
+        if (c == 0xEF && c1 == 0xBC && (c2 == 0x81 || c2 == 0x9F)) return 3; /* ！？ */
+    }
+    return 0;
+}
+
+static size_t pd_closer_len(const char *s, size_t avail)
+{
+    unsigned char c;
+
+    if (avail == 0)
+        return 0;
+    c = (unsigned char)s[0];
+    if (c == '"' || c == '\'' || c == ')' || c == ']' || c == '}')
+        return 1;
+    if (c == 0xC2 && avail >= 2 && (unsigned char)s[1] == 0xBB)       /* » */
+        return 2;
+    if (c == 0xE2 && avail >= 3 && (unsigned char)s[1] == 0x80 &&
+        ((unsigned char)s[2] == 0x9D || (unsigned char)s[2] == 0x99)) /* ” ’ */
+        return 3;
+    return 0;
+}
+
+/* A '.' at t[i] (the sentence run ends at j) does not end a sentence when it
+ * follows an initial or a common abbreviation, or when a lowercase letter
+ * follows. */
+static int pd_no_split(const char *t, size_t n, size_t st, size_t i, size_t j)
+{
+    static const char *const ab[] = {
+        "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "nr", "str",
+        "dl", "fig", "cca", "pag", "inc", "ltd", "vol", NULL
+    };
+    size_t ws = i, wl, k;
+
+    while (ws > st && (pd_alpha((unsigned char)t[ws - 1]) ||
+                       (unsigned char)t[ws - 1] >= 0x80))
+        ws--;
+    wl = i - ws;
+    if (wl == 1 && t[ws] != 'I')
+        return 1;
+    if (wl >= 2 && wl <= 4)
+        for (k = 0; ab[k]; k++)
+            if (strlen(ab[k]) == wl && pd_ieq_n(t + ws, ab[k], wl))
+                return 1;
+    k = j;
+    while (k < n && t[k] == ' ')
+        k++;
+    if (k < n) {
+        int l;
+        unsigned cp = utf8_decode(t + k, n - k, &l);
+
+        if (cp < 0x250 && is_letter_cp(cp) && lower_cp(cp) == cp)
+            return 1;
+    }
+    return 0;
+}
+
+static int pd_sent_push(PdSent **v, size_t *k, size_t *cap, const char *t,
+                        size_t s, size_t e)
+{
+    while (e > s && t[e - 1] == ' ')
+        e--;
+    if (e == s)
+        return 0;
+    if (*k == *cap) {
+        size_t nc = *cap ? *cap * 2 : 16;
+        PdSent *nv = (PdSent *)realloc(*v, nc * sizeof **v);
+
+        if (!nv)
+            return -1;
+        *v = nv;
+        *cap = nc;
+    }
+    (*v)[*k].s = s;
+    (*v)[*k].e = e;
+    (*v)[*k].w = pd_count_words(t + s, e - s);
+    (*k)++;
+    return 0;
+}
+
+/* Splits t[0..n) (single-spaced) into sentences. */
+static int pd_sentences(const char *t, size_t n, PdSent **out, size_t *cnt)
+{
+    PdSent *v = NULL;
+    size_t k = 0, cap = 0, i = 0, st = 0;
+
+    while (i < n) {
+        size_t tl = pd_term_len(t + i, n - i), j;
+
+        if (!tl) {
+            i++;
+            continue;
+        }
+        j = i + tl;
+        for (;;) {
+            size_t m = pd_term_len(t + j, n - j);
+
+            if (!m)
+                m = pd_closer_len(t + j, n - j);
+            if (!m)
+                break;
+            j += m;
+        }
+        if (j < n && t[j] != ' ') {                 /* 3.14, e.g.x, a.b */
+            i = j;
+            continue;
+        }
+        if (t[i] == '.' && pd_no_split(t, n, st, i, j)) {
+            i = j;
+            continue;
+        }
+        if (pd_sent_push(&v, &k, &cap, t, st, j))
+            goto fail;
+        while (j < n && t[j] == ' ')
+            j++;
+        st = j;
+        i = j;
+    }
+    if (st < n && pd_sent_push(&v, &k, &cap, t, st, n))
+        goto fail;
+    *out = v;
+    *cnt = k;
+    return 0;
+fail:
+    free(v);
+    return -1;
+}
+
+/* ---------- output ---------- */
+
+/* Adds the passage s[0..n) (blanks at both ends trimmed) with the position
+ * and heading of block m. */
+static int pd_emit_span(PdOut *o, const PdBlock *m, const char *s, size_t n,
+                        int flags)
+{
+    PhraseChunk *ch;
+    size_t hl = 0;
+
+    while (n && *s == ' ') {
+        s++;
+        n--;
+    }
+    while (n && s[n - 1] == ' ')
+        n--;
+    if (n == 0)
+        return 0;
+    if (o->n + 2 > o->cap) {
+        size_t nc = o->cap ? o->cap * 2 : 32;
+        PhraseChunk *nv = (PhraseChunk *)realloc(o->v, nc * sizeof *nv);
+
+        if (!nv)
+            return -1;
+        o->v = nv;
+        o->cap = nc;
+    }
+    ch = &o->v[o->n];
+    memset(ch, 0, sizeof *ch);
+    if ((flags & PHRASE_DOC_HEADING_IN_TEXT) && m->head && *m->head) {
+        const char *sep;
+        size_t sl;
+
+        hl = strlen(m->head);
+        sep = strchr(".!?:", m->head[hl - 1]) ? " " : ". ";
+        sl = strlen(sep);
+        ch->text = (char *)malloc(hl + sl + n + 1);
+        if (!ch->text)
+            return -1;
+        memcpy(ch->text, m->head, hl);
+        memcpy(ch->text + hl, sep, sl);
+        memcpy(ch->text + hl + sl, s, n);
+        ch->text[hl + sl + n] = 0;
+    } else {
+        ch->text = pd_dup(s, n);
+        if (!ch->text)
+            return -1;
+    }
+    if (m->head) {
+        ch->heading = pd_dup(m->head, strlen(m->head));
+        if (!ch->heading) {
+            free(ch->text);
+            ch->text = NULL;
+            return -1;
+        }
+    }
+    ch->offset = m->off;
+    ch->length = m->end - m->off;
+    ch->line = m->line;
+    ch->n_words = pd_count_words(ch->text, strlen(ch->text));
+    o->n++;
+    return 0;
+}
+
+/* A sentence longer than maxw words: cut every maxw words. */
+static int pd_hard_split(PdOut *o, const PdBlock *m, const char *s, size_t n,
+                         size_t maxw, int flags)
+{
+    const char *p = s, *end = s + n, *tok, *ps = s;
+    size_t tl, cnt = 0;
+
+    while (next_token(&p, end, 3, &tok, &tl)) {
+        if (cnt == maxw) {
+            if (pd_emit_span(o, m, ps, (size_t)(tok - ps), flags))
+                return -1;
+            ps = tok;
+            cnt = 0;
+        }
+        cnt++;
+    }
+    if (cnt)
+        return pd_emit_span(o, m, ps, (size_t)(end - ps), flags);
+    return 0;
+}
+
+/* A block longer than maxw words: groups of whole sentences of at most maxw
+ * words (with PHRASE_DOC_OVERLAP the last sentence of a group opens the
+ * next one). */
+static int pd_split_block(PdOut *o, const PdBlock *b, size_t maxw, int flags)
+{
+    PdSent *S = NULL;
+    size_t ns = 0, gs = 0, acc = 0, k;
+    const char *t = b->text;
+    int rc = -1;
+
+    if (pd_sentences(t, strlen(t), &S, &ns))
+        return -1;
+    for (k = 0; k < ns; k++) {
+        if (S[k].w > maxw) {
+            if (acc && pd_emit_span(o, b, t + S[gs].s, S[k - 1].e - S[gs].s, flags))
+                goto done;
+            acc = 0;
+            if (pd_hard_split(o, b, t + S[k].s, S[k].e - S[k].s, maxw, flags))
+                goto done;
+            gs = k + 1;
+            continue;
+        }
+        if (acc && acc + S[k].w > maxw) {
+            size_t ng = k;
+
+            if (pd_emit_span(o, b, t + S[gs].s, S[k - 1].e - S[gs].s, flags))
+                goto done;
+            acc = 0;
+            if ((flags & PHRASE_DOC_OVERLAP) && k - 1 > gs &&
+                S[k - 1].w <= maxw / 3 && S[k - 1].w + S[k].w <= maxw) {
+                ng = k - 1;
+                acc = S[k - 1].w;
+            }
+            gs = ng;
+        }
+        acc += S[k].w;
+    }
+    if (acc && pd_emit_span(o, b, t + S[gs].s, S[ns - 1].e - S[gs].s, flags))
+        goto done;
+    rc = 0;
+done:
+    free(S);
+    return rc;
+}
+
+static int pd_emit_block(PdOut *o, const PdBlock *b, int flags)
+{
+    return pd_emit_span(o, b, b->text, strlen(b->text), flags);
+}
+
+static int pd_pack(PdCtx *c, PdOut *o, size_t maxw, size_t minw, int flags)
+{
+    PdBlock acc;
+    int have = 0;
+    size_t i;
+
+    memset(&acc, 0, sizeof acc);
+    for (i = 0; i < c->nb; i++) {
+        PdBlock *b = &c->b[i];
+
+        if (b->words > maxw) {
+            if (have) {
+                int rc = pd_emit_block(o, &acc, flags);
+
+                free(acc.text);
+                have = 0;
+                if (rc)
+                    return -1;
+            }
+            if (pd_split_block(o, b, maxw, flags))
+                return -1;
+            continue;
+        }
+        if (have && acc.words < minw && acc.words + b->words <= maxw &&
+            acc.sec == b->sec) {
+            size_t la = strlen(acc.text), lb = strlen(b->text);
+            char *t = (char *)malloc(la + 1 + lb + 1);
+
+            if (!t) {
+                free(acc.text);
+                return -1;
+            }
+            memcpy(t, acc.text, la);
+            t[la] = ' ';
+            memcpy(t + la + 1, b->text, lb + 1);
+            free(acc.text);
+            acc.text = t;
+            acc.words += b->words;
+            acc.end = b->end;
+            continue;
+        }
+        if (have) {
+            int rc = pd_emit_block(o, &acc, flags);
+
+            free(acc.text);
+            have = 0;
+            if (rc)
+                return -1;
+        }
+        acc = *b;
+        b->text = NULL;                         /* moved */
+        have = 1;
+    }
+    if (have) {
+        int rc = pd_emit_block(o, &acc, flags);
+
+        free(acc.text);
+        if (rc)
+            return -1;
+    }
+    return 0;
+}
+
+PhraseChunk *phrase_document_split(const char *text, size_t *count,
+                                   size_t max_words, size_t min_words,
+                                   int flags)
+{
+    PdCtx c;
+    PdOut o;
+    size_t len;
+
+    if (count)
+        *count = 0;
+    if (!text)
+        return NULL;
+    if (max_words == 0)
+        max_words = PHRASE_DOC_DEFAULT_MAX_WORDS;
+    if (min_words == 0)
+        min_words = PHRASE_DOC_DEFAULT_MIN_WORDS;
+    if (min_words > max_words)
+        min_words = max_words;
+
+    len = strlen(text);
+    memset(&c, 0, sizeof c);
+    memset(&o, 0, sizeof o);
+    c.keep_code = (flags & PHRASE_DOC_KEEP_CODE) != 0;
+    if (flags & PHRASE_DOC_MARKDOWN)
+        c.md = 1;
+    else if (flags & PHRASE_DOC_PLAIN)
+        c.md = 0;
+    else
+        c.md = pd_looks_markdown(text, len);
+
+    if (pd_scan(&c, text, len) || pd_pack(&c, &o, max_words, min_words, flags)) {
+        size_t i;
+
+        for (i = 0; i < o.n; i++) {
+            free(o.v[i].text);
+            free(o.v[i].heading);
+        }
+        free(o.v);
+        pd_ctx_free(&c);
+        return NULL;
+    }
+    pd_ctx_free(&c);
+    if (!o.v) {
+        o.v = (PhraseChunk *)calloc(1, sizeof *o.v);
+        if (!o.v)
+            return NULL;
+    }
+    memset(&o.v[o.n], 0, sizeof o.v[o.n]);     /* terminator */
+    if (count)
+        *count = o.n;
+    return o.v;
+}
+
+PhraseChunk *phrase_document_split_file(const char *path, size_t *count,
+                                        size_t max_words, size_t min_words,
+                                        int flags)
+{
+    FILE *f;
+    char *buf = NULL;
+    size_t n = 0, cap = 0;
+    PhraseChunk *r;
+
+    if (count)
+        *count = 0;
+    if (!path)
+        return NULL;
+    f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    for (;;) {
+        size_t got;
+
+        if (n + 4097 > cap) {
+            char *nb;
+
+            cap = cap ? cap * 2 : 16384;
+            nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                fclose(f);
+                return NULL;
+            }
+            buf = nb;
+        }
+        got = fread(buf + n, 1, cap - n - 1, f);
+        n += got;
+        if (got == 0)
+            break;
+    }
+    if (ferror(f)) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    if (!buf) {
+        buf = (char *)malloc(1);
+        if (!buf)
+            return NULL;
+    }
+    buf[n] = 0;
+    r = phrase_document_split(buf, count, max_words, min_words, flags);
+    free(buf);
+    return r;
+}
+
+void phrase_document_free(PhraseChunk *chunks)
+{
+    size_t i;
+
+    if (!chunks)
+        return;
+    for (i = 0; chunks[i].text; i++) {
+        free(chunks[i].text);
+        free(chunks[i].heading);
+    }
+    free(chunks);
+}
+
+Curve *phrase_document_to_polylines(const PhraseChunk *chunks, const char *lang,
+                                    int flags, size_t *count)
+{
+    size_t n = 0, i;
+    Curve *v;
+    char sample_lang[8];
+
+    if (count)
+        *count = 0;
+    if (!chunks)
+        return NULL;
+    while (chunks[n].text)
+        n++;
+    v = (Curve *)calloc(n ? n : 1, sizeof *v);
+    if (!v)
+        return NULL;
+
+    if (!lang || (lower(lang[0]) == 'a' && word_equals(lang, strlen(lang), "auto"))) {
+        /* one language for the whole document: detect it on its first
+         * passages, not passage by passage (short passages are unreliable) */
+        PdBuf s = { NULL, 0, 0 };
+        const char *d = "en";
+
+        for (i = 0; i < n && s.n < 4096; i++) {
+            if (pd_put(&s, chunks[i].text, strlen(chunks[i].text)) ||
+                pd_putc(&s, ' '))
+                break;
+        }
+        if (s.p)
+            d = phrase_detect_language(s.p);
+        strncpy(sample_lang, d, sizeof sample_lang - 1);
+        sample_lang[sizeof sample_lang - 1] = 0;
+        free(s.p);
+        lang = sample_lang;
+    }
+    for (i = 0; i < n; i++)
+        if (phrase_to_polyline(chunks[i].text, &v[i], lang, flags) < 0)
+            memset(&v[i], 0, sizeof v[i]);     /* keep the indexes aligned */
+    if (count)
+        *count = n;
+    return v;
+}
+
+void phrase_document_curves_free(Curve *list, size_t count)
+{
+    size_t i;
+
+    if (!list)
+        return;
+    for (i = 0; i < count; i++)
+        curve_free(&list[i]);
+    free(list);
 }

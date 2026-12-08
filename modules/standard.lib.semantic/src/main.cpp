@@ -11,6 +11,14 @@ CONCEPT_DLL_API ON_CREATE_CONTEXT MANAGEMENT_PARAMETERS {
     DEFINE_SCONSTANT("POLY_KEEP_ALL", "0");
     DEFINE_SCONSTANT("POLY_SKIP_STOPWORDS", "1");
     DEFINE_SCONSTANT("PHRASE_FIX_TYPOS", "2");
+
+    DEFINE_SCONSTANT("PHRASE_DOC_AUTO", "0");
+    DEFINE_SCONSTANT("PHRASE_DOC_MARKDOWN", "1");
+    DEFINE_SCONSTANT("PHRASE_DOC_PLAIN", "2");
+    DEFINE_SCONSTANT("PHRASE_DOC_KEEP_CODE", "4");
+    DEFINE_SCONSTANT("PHRASE_DOC_HEADING_IN_TEXT", "8");
+    DEFINE_SCONSTANT("PHRASE_DOC_OVERLAP", "16");
+
     return 0;
 }
 //---------------------------------------------------------------------------
@@ -307,6 +315,52 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_correct, 2, 4);
 
     if (labels)
         delete[] labels;
+END_IMPL
+//---------------------------------------------------------------------------
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_document_split, 1, 5);
+    T_STRING(phrase_document_split, 0)
+    size_t max_words = 0;
+    size_t min_words = 0;
+    int flags = PHRASE_DOC_AUTO | PHRASE_DOC_OVERLAP;
+    if (PARAMETERS_COUNT > 1) {
+        T_NUMBER(phrase_document_split, 1)
+        max_words = (size_t)PARAM_INT(1);
+    }
+    if (PARAMETERS_COUNT > 2) {
+        T_NUMBER(phrase_document_split, 2)
+        min_words = (size_t)PARAM_INT(2);
+    }
+    if (PARAMETERS_COUNT > 3) {
+        T_NUMBER(phrase_document_split, 3)
+        flags = PARAM_INT(3);
+    }
+    if (PARAMETERS_COUNT > 4) {
+        CREATE_ARRAY(PARAMETER(4));
+    }
+
+    CREATE_ARRAY(RESULT);
+
+    size_t count = 0;
+    PhraseChunk *chunks = phrase_document_split(PARAM(0), &count, max_words, min_words, flags);
+    if (chunks) {
+        for (size_t i = 0; i < count; i ++) {
+            Invoke(INVOKE_SET_ARRAY_ELEMENT, RESULT, (INTEGER)i, VARIABLE_STRING, chunks[i].text, (NUMBER)0);
+            if (PARAMETERS_COUNT > 4) {
+                void *newpData = 0;
+                Invoke(INVOKE_ARRAY_VARIABLE, PARAMETER(4), (INTEGER)i, &newpData);
+
+                CREATE_ARRAY(newpData);
+
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"text", VARIABLE_STRING, chunks[i].text, (NUMBER)0);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"heading", VARIABLE_STRING, chunks[i].heading, (NUMBER)0);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"offset", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].offset);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"length", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].length);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"line", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].line);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"n_words", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].n_words);
+            }
+        }
+        phrase_document_free(chunks);
+    }
 END_IMPL
 //---------------------------------------------------------------------------
 CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_svg, 1, 2)

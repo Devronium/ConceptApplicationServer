@@ -17,6 +17,7 @@ extern "C" {
     CONCEPT_FUNCTION(phrase_words_exists);
 
     CONCEPT_FUNCTION(phrase_correct);
+    CONCEPT_FUNCTION(phrase_document_split);
 
     CONCEPT_FUNCTION(phrase_svg);
 }
