@@ -8,6 +8,9 @@ extern "C" {
 }
 //---------------------------------------------------------------------------
 CONCEPT_DLL_API ON_CREATE_CONTEXT MANAGEMENT_PARAMETERS {
+    DEFINE_SCONSTANT("POLY_KEEP_ALL", "0");
+    DEFINE_SCONSTANT("POLY_SKIP_STOPWORDS", "1");
+    DEFINE_SCONSTANT("PHRASE_FIX_TYPOS", "2");
     return 0;
 }
 //---------------------------------------------------------------------------
@@ -270,6 +273,40 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_words_exists, 1, 2)
     }
     NUMBER n = phrase_words_exists(PARAM(0), lang);
     RETURN_NUMBER(n);
+END_IMPL
+//---------------------------------------------------------------------------
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_correct, 2, 4);
+    T_STRING(phrase_correct, 0)
+    T_ARRAY(phrase_correct, 1)
+    const char *lang = NULL;
+    if (PARAMETERS_COUNT > 2) {
+        T_STRING(phrase_correct, 2)
+        lang = PARAM(2);
+        if ((lang) && (!lang[0]))
+            lang = NULL;
+    }
+    int force = 0;
+    if (PARAMETERS_COUNT > 3) {
+        T_NUMBER(phrase_correct, 3)
+        force = PARAM_INT(3);
+    }
+
+    char **labels = GetCharList(PARAMETER(1), Invoke);
+    if ((labels) && (!labels[0])) {
+        delete[] labels;
+        labels = NULL;
+    }
+
+    char *fixed = phrase_correct(PARAM(0), lang, labels, force);
+    if (fixed) {
+        RETURN_STRING(fixed);
+        free(fixed);
+    } else {
+        RETURN_STRING("");
+    }
+
+    if (labels)
+        delete[] labels;
 END_IMPL
 //---------------------------------------------------------------------------
 CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_svg, 1, 2)

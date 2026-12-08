@@ -3639,6 +3639,17 @@ int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
         return -1;
     memset(out, 0, sizeof *out);
 
+    if (flags & PHRASE_FIX_TYPOS) {
+        char *fixed = phrase_correct(phrase, lang, NULL, 0);
+        int rc;
+
+        if (!fixed)
+            return -1;
+        rc = phrase_to_polyline(fixed, out, lang, flags & ~PHRASE_FIX_TYPOS);
+        free(fixed);
+        return rc;
+    }
+
     l = resolve_lang(phrase, lang);
     if (collect_points(phrase, l, flags & POLY_SKIP_STOPWORDS, &c) != 0)
         return -1;
@@ -5639,6 +5650,544 @@ static void sb_add(SBuf *sb, const char *s)
     }
     memcpy(sb->p + sb->len, s, n + 1);
     sb->len += n;
+}
+
+/* ---------- typo / mishearing correction (see phrase_curve.h) ---------- */
+
+#define FIX_MAXCP      32     /* longest word / joined pair considered   */
+#define FIX_MIN_LEN    4      /* shorter keys are never rewritten        */
+#define FIX_RATIO_CTX  0.30   /* max cost / length, context candidate    */
+#define FIX_RATIO_DICT 0.20   /* max cost / length, dictionary candidate */
+#define FIX_KEEP_UNKNOWN 0.40 /* cost per letter of keeping an unknown   */
+#define FIX_KEEP_SUSPECT 0.35 /* ... a known word absent from context    */
+#define FIX_BOUNDARY   0.10   /* joining or splitting words              */
+#define FIX_DICT_BIAS  0.15   /* context wins over dictionary            */
+
+/* mask: one bit per letter present, for a cheap lower bound of the distance */
+typedef struct { unsigned c[FIX_MAXCP]; int n; unsigned mask; } FixKey;
+
+/* A word of the input or of a candidate list: text and folded key. */
+typedef struct { const char *t; size_t len; FixKey k; } FixWord;
+
+static unsigned fix_mask(const unsigned *c, int n)
+{
+    unsigned m = 0;
+    int i;
+
+    for (i = 0; i < n; i++)
+        m |= 1u << (c[i] & 31u);
+    return m;
+}
+
+/* Distance cannot be lower than this: every letter that one key has and the
+ * other lacks needs its own edit, and no such edit costs less than 0.35. */
+static double fix_bound(const FixKey *a, const FixKey *b)
+{
+    unsigned x = a->mask & ~b->mask, y = b->mask & ~a->mask;
+    int nx = 0, ny = 0;
+
+    for (; x; x &= x - 1)
+        nx++;
+    for (; y; y &= y - 1)
+        ny++;
+    return 0.35 * (nx > ny ? nx : ny);
+}
+
+static void fix_key(const char *t, size_t len, FixKey *k)
+{
+    char f[128];
+    size_t n = len < 60 ? lang_normalize(t, len, f, sizeof f, 1) : 0, i = 0;
+
+    k->n = 0;
+    while (i < n && k->n < FIX_MAXCP) {
+        int l;
+        unsigned cp = utf8_decode(f + i, n - i, &l);
+        i += (size_t)l;
+        if (cp != ' ' && cp != '-' && cp != '\'')
+            k->c[k->n++] = cp;
+    }
+    k->mask = fix_mask(k->c, k->n);
+}
+
+static double fix_sub_slow(unsigned a, unsigned b)
+{
+    static const char *const NEAR[] = { "bp", "dt", "gc", "gk", "ck", "vf",
+                                        "zs", "js", "iy" };
+    static const char *const MID[] = { "bd", "mn", "bv", "pt", "lr", "cq" };
+    size_t i;
+
+    if (a == b)
+        return 0.0;
+    if (a >= 128 || b >= 128)
+        return 1.0;
+    for (i = 0; i < sizeof NEAR / sizeof *NEAR; i++)
+        if (strchr(NEAR[i], (int)a) && strchr(NEAR[i], (int)b))
+            return 0.35;
+    for (i = 0; i < sizeof MID / sizeof *MID; i++)
+        if (strchr(MID[i], (int)a) && strchr(MID[i], (int)b))
+            return 0.5;
+    if (strchr("aeiou", (int)a) && strchr("aeiou", (int)b))
+        return 0.7;
+    return 1.0;
+}
+
+/* fix_sub_slow() of every ASCII pair, filled by fix_dictionary() before the
+ * first distance is computed. */
+static double fix_sub_tab[128][128];
+static int fix_sub_ready;
+
+static void fix_sub_build(void)
+{
+    unsigned a, b;
+
+    for (a = 0; a < 128; a++)
+        for (b = 0; b < 128; b++)
+            fix_sub_tab[a][b] = a && b ? fix_sub_slow(a, b)
+                                       : (a == b ? 0.0 : 1.0);
+    fix_sub_ready = 1;
+}
+
+static double fix_sub(unsigned a, unsigned b)
+{
+    if (a < 128 && b < 128)
+        return fix_sub_tab[a][b];
+    return a == b ? 0.0 : 1.0;
+}
+
+/* Weighted Damerau-Levenshtein distance; gives up (returns 1e9) as soon as
+ * the result is certain to exceed `max`. */
+static double fix_dist(const FixKey *a, const FixKey *b, double max)
+{
+    double d[FIX_MAXCP + 1][FIX_MAXCP + 1];
+    double prev_min = 0.0;
+    int i, j;
+
+    if (fix_bound(a, b) > max + 1e-9)
+        return 1e9;
+    for (i = 0; i <= a->n; i++)
+        d[i][0] = i;
+    for (j = 0; j <= b->n; j++)
+        d[0][j] = j;
+    for (i = 1; i <= a->n; i++) {
+        double row_min = i;
+
+        for (j = 1; j <= b->n; j++) {
+            unsigned x = a->c[i - 1], y = b->c[j - 1];
+            double del = i > 1 && x == a->c[i - 2] ? 0.4 : 1.0;
+            double ins = j > 1 && y == b->c[j - 2] ? 0.4 : 1.0;
+            double v = d[i - 1][j - 1] + fix_sub(x, y);
+
+            if (d[i - 1][j] + del < v)
+                v = d[i - 1][j] + del;
+            if (d[i][j - 1] + ins < v)
+                v = d[i][j - 1] + ins;
+            if (i > 1 && j > 1 && x == b->c[j - 2] && y == a->c[i - 2] &&
+                d[i - 2][j - 2] + 0.7 < v)
+                v = d[i - 2][j - 2] + 0.7;
+            d[i][j] = v;
+            if (v < row_min)
+                row_min = v;
+        }
+        /* later rows build on this one or the one before (transposition) */
+        if (row_min > max + 1e-9 && prev_min + 0.7 > max + 1e-9)
+            return 1e9;
+        prev_min = row_min;
+    }
+    return d[a->n][b->n];
+}
+
+/* Best candidate for key k in list; returns its cost or 1e9. `joined` allows
+ * candidates made of two consecutive list words (context phrases). */
+static double fix_search(const FixKey *k, const FixWord *list, size_t n,
+                         int joined, double ratio, const char **out,
+                         size_t *olen)
+{
+    double best = 1e9;
+    size_t i;
+    int two;
+
+    if (k->n < FIX_MIN_LEN)
+        return best;
+    for (i = 0; i < n; i++)
+        for (two = 0; two <= joined; two++) {
+            FixKey c = list[i].k;
+            size_t len = list[i].len;
+            int mx, diff;
+            double d;
+
+            if (two) {
+                /* same context phrase, only blanks / hyphens between */
+                const char *e = list[i].t + list[i].len;
+                if (i + 1 >= n || list[i + 1].t < e ||
+                    !gap_is_blank(e, list[i + 1].t) ||
+                    c.n + list[i + 1].k.n > FIX_MAXCP)
+                    continue;
+                memcpy(c.c + c.n, list[i + 1].k.c,
+                       (size_t)list[i + 1].k.n * sizeof *c.c);
+                c.n += list[i + 1].k.n;
+                c.mask |= list[i + 1].k.mask;
+                len = (size_t)(list[i + 1].t + list[i + 1].len - list[i].t);
+            }
+            mx = k->n > c.n ? k->n : c.n;
+            diff = k->n > c.n ? k->n - c.n : c.n - k->n;
+            if (!c.n || diff * 0.4 > ratio * mx)
+                continue;
+            d = fix_dist(k, &c, ratio * mx);
+            if (d <= ratio * mx && d + (two ? FIX_BOUNDARY : 0.0) < best) {
+                best = d + (two ? FIX_BOUNDARY : 0.0);
+                *out = list[i].t;
+                *olen = len;
+            }
+        }
+    return best;
+}
+
+static int fix_is_known(Lang L, const char *t, size_t len)
+{
+    int isnum = 0;
+
+    if (has_digit(t, len) || memchr(t, '-', len) || memchr(t, '\'', len))
+        return 1;                       /* never rewrite these */
+    if (vocab_find(t, len))
+        return 1;
+    return (L == L_EN ? find_word_en(t, len)
+                      : find_word_lang(L, t, len, &isnum)) != NULL ||
+           compound_number(L, t, len) > 0;
+}
+
+/* Folded dictionary keys of each language: built on first use, then
+ * read-only and kept for the life of the process. */
+static FixWord *fix_dic[L_COUNT];
+static size_t fix_dic_n[L_COUNT];
+static pc_atomic fix_dic_ready[L_COUNT];
+
+static const FixWord *fix_dictionary(Lang L, size_t *count)
+{
+    if (!pc_aload(&fix_dic_ready[L])) {
+        pc_lock();
+        if (!pc_aload(&fix_dic_ready[L])) {
+            if (!fix_sub_ready)
+                fix_sub_build();
+            FixWord *d = malloc(ENGLISH_WORD_COUNT * sizeof *d);
+            size_t i, n = 0;
+            size_t end = L == L_EN ? RO_ONLY_START : ENGLISH_WORD_COUNT;
+
+            if (!d) {
+                pc_unlock();
+                return NULL;
+            }
+            for (i = 0; i < end; i++) {
+                const char *s = lang_word(&english_words[i], L);
+                if (!*s || strchr(s, ' '))
+                    continue;
+                d[n].t = s;
+                d[n].len = strlen(s);
+                fix_key(s, d[n].len, &d[n].k);
+                n++;
+            }
+            fix_dic[L] = d;
+            fix_dic_n[L] = n;
+            pc_astore(&fix_dic_ready[L], 1);
+        }
+        pc_unlock();
+    }
+    *count = fix_dic_n[L];
+    return fix_dic[L];
+}
+
+#define FIX_MIN_GLUE 7        /* shortest word rebuilt from two pieces */
+
+static int fix_same(const FixKey *a, const FixKey *b)
+{
+    return a->n == b->n &&
+           !memcmp(a->c, b->c, (size_t)a->n * sizeof *a->c);
+}
+
+/* 1 when two words are one word typed with a space ("inter net"): together
+ * they spell, letter for letter, a context word, or a dictionary word that
+ * the context also uses in some form ("internetul"), or a dictionary word
+ * while one of the pieces is not a dictionary form itself. */
+static int fix_glue(Lang L, const FixWord *a, const FixWord *b,
+                    const FixWord *ctx, size_t nc)
+{
+    char buf[128];
+    const BasicWord *bw;
+    FixKey k;
+    size_t j, len = a->len + b->len;
+    int q = 0, qa = 0, qb = 0, in_a = 0, in_b = 0;
+
+    if (len >= 60 || !gap_is_blank(a->t + a->len, b->t) ||
+        a->k.n + b->k.n < FIX_MIN_GLUE || a->k.n + b->k.n > FIX_MAXCP ||
+        has_digit(a->t, a->len) || has_digit(b->t, b->len))
+        return 0;
+    memcpy(buf, a->t, a->len);
+    memcpy(buf + a->len, b->t, b->len);
+    fix_key(buf, len, &k);
+    for (j = 0; j < nc; j++) {
+        in_a |= fix_same(&a->k, &ctx[j].k);
+        in_b |= fix_same(&b->k, &ctx[j].k);
+    }
+    if (in_a && in_b)
+        return 0;                       /* both expected as they are */
+    for (j = 0; j < nc; j++)
+        if (fix_same(&k, &ctx[j].k))
+            return 1;
+    bw = L == L_EN ? find_word_en_q(buf, len, &q)
+                   : find_word_lang(L, buf, len, &q);
+    if (!bw || q != (L == L_EN ? 1 : 2))
+        return 0;
+    for (j = 0; j < nc; j++)
+        if (bw == (L == L_EN ? find_word_en(ctx[j].t, ctx[j].len)
+                       : find_word_lang(L, ctx[j].t, ctx[j].len, NULL)))
+            return 1;
+    if (L == L_EN) {
+        find_word_en_q(a->t, a->len, &qa);
+        find_word_en_q(b->t, b->len, &qb);
+        return !qa || !qb;
+    }
+    find_word_lang(L, a->t, a->len, &qa);
+    find_word_lang(L, b->t, b->len, &qb);
+    return qa != 2 || qb != 2;
+}
+
+/* Appends the words of text to *v; 0 on success. */
+static int fix_words(const char *text, FixWord **v, size_t *n, size_t *cap,
+                     int stems)
+{
+    const char *p = text, *end = text + strlen(text), *tok;
+    size_t tl;
+
+    while (next_token(&p, end, 3, &tok, &tl)) {
+        if (*n + 2 > *cap) {
+            size_t nc = *cap ? *cap * 2 : 64;
+            FixWord *nv = realloc(*v, nc * sizeof *nv);
+            if (!nv)
+                return -1;
+            *v = nv;
+            *cap = nc;
+        }
+        (*v)[*n].t = tok;
+        (*v)[*n].len = tl;
+        fix_key(tok, tl, &(*v)[*n].k);
+        (*n)++;
+        {   /* "wifi-ul": the word before the ending is a candidate too */
+            const char *h = memchr(tok, '-', tl);
+
+            if (stems && h && h - tok >= 3 && *n < *cap) {
+                (*v)[*n].t = tok;
+                (*v)[*n].len = (size_t)(h - tok);
+                fix_key(tok, (size_t)(h - tok), &(*v)[*n].k);
+                (*n)++;
+            }
+        }
+    }
+    return 0;
+}
+
+char *phrase_correct(const char *phrase, const char *lang,
+                     const char *const *context, int aggressive)
+{
+    FixWord *in = NULL, *ctx = NULL;
+    const FixWord *dic;
+    size_t n = 0, nc = 0, nd = 0, ci = 0, cc = 0, i, j;
+    double *cost = NULL;
+    struct Step { const char *r[2]; size_t rl[2]; size_t used; int glue; } *step = NULL;
+    SBuf sb = {NULL, 0, 0, 0};
+    const char *pos;
+    Lang L;
+
+    if (!phrase)
+        return NULL;
+    pc_init();
+    L = resolve_lang(phrase, lang);
+    if (fix_words(phrase, &in, &n, &ci, 0))
+        goto fail;
+    for (i = 0; context && context[i]; i++)
+        if (fix_words(context[i], &ctx, &nc, &cc, 1))
+            goto fail;
+    dic = fix_dictionary(L, &nd);
+    cost = malloc((n + 1) * sizeof *cost);
+    step = calloc(n + 1, sizeof *step);
+    if (!dic || !cost || !step)
+        goto fail;
+
+    cost[n] = 0.0;
+    for (i = n; i-- > 0;) {             /* cheapest reading of in[i..n) */
+        int known = fix_is_known(L, in[i].t, in[i].len), in_ctx = 0, suspect;
+        const char *r = NULL, *r2 = NULL;
+        size_t rl = 0, rl2 = 0;
+        double d, keep = 0.0;
+
+        for (j = 0; j < nc && !in_ctx; j++)
+            in_ctx = ctx[j].k.n == in[i].k.n &&
+                     !memcmp(ctx[j].k.c, in[i].k.c,
+                             (size_t)in[i].k.n * sizeof(unsigned));
+        suspect = !in_ctx && in[i].k.n >= FIX_MIN_LEN &&
+                  !has_digit(in[i].t, in[i].len) &&
+                  (!known || (aggressive && nc));
+        if (suspect)
+            keep = in[i].k.n * (known ? FIX_KEEP_SUSPECT : FIX_KEEP_UNKNOWN);
+        cost[i] = keep + cost[i + 1];
+        step[i].used = 1;
+
+        if (suspect) {
+            d = fix_search(&in[i].k, ctx, nc, 1, FIX_RATIO_CTX, &r, &rl);
+            if (!known) {
+                double e = (nc ? 1.0 : FIX_DICT_BIAS) + fix_search(&in[i].k, dic, nd, 0,
+                                           FIX_RATIO_DICT, &r2, &rl2);
+                if (e < d) {
+                    d = e;
+                    r = r2;
+                    rl = rl2;
+                }
+            }
+            if (d + cost[i + 1] < cost[i]) {
+                cost[i] = d + cost[i + 1];
+                step[i].r[0] = r;
+                step[i].rl[0] = rl;
+            }
+            /* split: "cotverde"; not when a context phrase already matched */
+            const char *cr = NULL;
+            size_t crl = 0;
+            if (!known && fix_search(&in[i].k, ctx, nc, 1, FIX_RATIO_CTX,
+                                     &cr, &crl) >= 1e9) {
+                int cut;
+                for (cut = 3; cut <= in[i].k.n - 3; cut++) {
+                    FixKey a, b;
+                    double da, db;
+                    a.n = cut;
+                    b.n = in[i].k.n - cut;
+                    memcpy(a.c, in[i].k.c, (size_t)a.n * sizeof *a.c);
+                    memcpy(b.c, in[i].k.c + cut, (size_t)b.n * sizeof *b.c);
+                    a.mask = fix_mask(a.c, a.n);
+                    b.mask = fix_mask(b.c, b.n);
+                    /* halves: exact or one confusable sound */
+                    const FixWord *lists[2] = { ctx, dic };
+                    size_t counts[2] = { nc, nd };
+                    int side;
+                    const char *pr[2] = { NULL, NULL };
+                    size_t pl[2] = { 0, 0 };
+                    double sum = FIX_BOUNDARY;
+
+                    for (side = 0; side < 2; side++) {
+                        const FixKey *h = side ? &b : &a;
+                        double bd = 1e9;
+                        int s;
+                        for (s = 0; s < 2; s++)
+                            for (j = 0; j < counts[s]; j++) {
+                                const FixWord *w = &lists[s][j];
+                                if (w->k.n != h->n)
+                                    continue;
+                                da = fix_dist(h, &w->k, 0.5);
+                                db = da + (s ? FIX_DICT_BIAS : 0.0);
+                                if (da <= 0.5 && db < bd) {
+                                    bd = db;
+                                    pr[side] = w->t;
+                                    pl[side] = w->len;
+                                }
+                            }
+                        sum += bd;
+                    }
+                    if (sum + cost[i + 1] < cost[i]) {
+                        cost[i] = sum + cost[i + 1];
+                        step[i].r[0] = pr[0];
+                        step[i].rl[0] = pl[0];
+                        step[i].r[1] = pr[1];
+                        step[i].rl[1] = pl[1];
+                        step[i].used = 1;
+                    }
+                }
+            }
+        }
+        /* join two words: "in genta"; the second one must be unknown */
+        if (i + 1 < n && !fix_is_known(L, in[i + 1].t, in[i + 1].len) &&
+            gap_is_blank(in[i].t + in[i].len, in[i + 1].t) &&
+            in[i].k.n + in[i + 1].k.n <= FIX_MAXCP) {
+            FixKey k = in[i].k;
+            memcpy(k.c + k.n, in[i + 1].k.c,
+                   (size_t)in[i + 1].k.n * sizeof *k.c);
+            k.n += in[i + 1].k.n;
+            k.mask |= in[i + 1].k.mask;
+            r = NULL;
+            d = fix_search(&k, ctx, nc, 0, FIX_RATIO_CTX, &r, &rl);
+            if (!r) {
+                d = (nc ? 1.0 : FIX_DICT_BIAS) + fix_search(&k, dic, nd, 0, FIX_RATIO_DICT,
+                                               &r, &rl);
+            }
+            d += FIX_BOUNDARY;
+            if (r && d + cost[i + 2] < cost[i]) {
+                cost[i] = d + cost[i + 2];
+                memset(&step[i], 0, sizeof step[i]);
+                step[i].r[0] = r;
+                step[i].rl[0] = rl;
+                step[i].used = 2;
+            }
+        }
+            if (i + 1 < n && fix_glue(L, &in[i], &in[i + 1], ctx, nc)) {
+            cost[i] = FIX_BOUNDARY + cost[i + 2];
+            memset(&step[i], 0, sizeof step[i]);
+            step[i].r[0] = in[i].t;
+            step[i].rl[0] = in[i].len;
+            step[i].r[1] = in[i + 1].t;
+            step[i].rl[1] = in[i + 1].len;
+            step[i].used = 2;
+            step[i].glue = 1;
+        }
+    }
+
+    /* rebuild, keeping the original punctuation around untouched words */
+    sb_add(&sb, "");
+    pos = phrase;
+    for (i = 0; i < n; i += step[i].used) {
+        const FixWord *last = &in[i + step[i].used - 1];
+        const char *a = step[i].r[0] ? step[i].r[0] : in[i].t;
+        size_t al = step[i].r[0] ? step[i].rl[0] : in[i].len;
+        const char *parts[3];
+        size_t lens[3];
+        int q;
+
+        parts[0] = pos;  lens[0] = (size_t)(in[i].t - pos);
+        parts[1] = a;    lens[1] = al;
+        parts[2] = step[i].r[1];  lens[2] = step[i].rl[1];
+        for (q = 0; q < 3; q++) {
+            size_t o;
+            if (!parts[q])
+                continue;
+            if (q == 2 && !step[i].glue)
+                sb_add(&sb, " ");
+            for (o = 0; o < lens[q]; o++) {
+                char one[2] = { parts[q][o], 0 };
+                sb_add(&sb, one);
+            }
+        }
+        pos = last->t + last->len;
+    }
+    sb_add(&sb, pos);
+    if (sb.err)
+        goto fail;
+    free(in); free(ctx); free(cost); free(step);
+    return sb.p;
+fail:
+    free(in); free(ctx); free(cost); free(step); free(sb.p);
+    return NULL;
+}
+
+int phrase_to_curve_ex(const char *phrase, Curve *out, const char *lang,
+                       int flags)
+{
+    char *fixed;
+    int rc;
+
+    if (!(flags & PHRASE_FIX_TYPOS) || !phrase || !out)
+        return phrase_to_curve(phrase, out, lang);
+    fixed = phrase_correct(phrase, lang, NULL, 0);
+    if (!fixed) {
+        memset(out, 0, sizeof *out);
+        return -1;
+    }
+    rc = phrase_to_curve(fixed, out, lang);
+    free(fixed);
+    return rc;
 }
 
 /* Locale independent number output (always '.' as decimal point), at most

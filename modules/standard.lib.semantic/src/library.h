@@ -16,6 +16,8 @@ extern "C" {
     CONCEPT_FUNCTION(phrase_word_exists);
     CONCEPT_FUNCTION(phrase_words_exists);
 
+    CONCEPT_FUNCTION(phrase_correct);
+
     CONCEPT_FUNCTION(phrase_svg);
 }
 #endif // __LIBRARY_H

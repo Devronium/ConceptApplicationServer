@@ -340,6 +340,38 @@ void   phrase_vocab_unload(void);
 size_t phrase_vocab_size(void);
 
 /* ------------------------------------------------------------------ */
+/* Typo / mishearing correction (optional pre-processing)             */
+/* ------------------------------------------------------------------ */
+/*
+ * Flags for phrase_to_polyline() and phrase_to_curve_ex(): correct the phrase
+ * against the dictionary before building. Only words that are neither in the
+ * dictionary (stemming included) nor in the vocabulary are touched.
+ */
+#define PHRASE_FIX_TYPOS 0x02
+
+/*
+ * Returns a corrected copy of `phrase` (malloc'd, free() it), or NULL on
+ * error. Words are compared by a weighted edit distance in which sounds that
+ * are easily confused (b/p, d/t, b/d, m/n, vowels, ...) cost less; two words
+ * may be joined ("in genta") and one word split ("cotverde").
+ *
+ * context: NULL-terminated list of the phrases you expect (menu labels,
+ * intents); the last element must be NULL. May itself be NULL. Their words are preferred, may be domain words the dictionary
+ * lacks ("dermato"), and allow more distant corrections.
+ *
+ * aggressive != 0: words that DO exist but occur nowhere in the context may
+ * also be replaced by a similar sounding context word ("marele" -> "orele").
+ * Needs a context; it can change correct words, so use it only for noisy
+ * input such as speech recognition with a narrow set of expected phrases.
+ */
+char *phrase_correct(const char *phrase, const char *lang,
+                     const char *const *context, int aggressive);
+
+/* phrase_to_curve() with flags (0 or PHRASE_FIX_TYPOS). */
+int phrase_to_curve_ex(const char *phrase, Curve *out, const char *lang,
+                       int flags);
+
+/* ------------------------------------------------------------------ */
 /* Spline curve                                                       */
 /* ------------------------------------------------------------------ */
 
