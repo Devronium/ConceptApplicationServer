@@ -622,6 +622,7 @@ typedef struct {
     size_t length;    /* in the document (a passage cut out of a long        */
                       /* paragraph reports the whole paragraph)              */
     size_t line;      /* 1-based line where it starts                        */
+    size_t page;      /* PDF: 1-based page of the passage; 0 for other input */
     size_t n_words;   /* words of text, counted as phrase_to_curve() does    */
 } PhraseChunk;
 
@@ -640,6 +641,9 @@ typedef struct {
                                          /* <!doctype html>, <html>, <p>...  */
 #define PHRASE_DOC_HTML_ALL        0x40  /* HTML: keep <nav> <aside> <footer>*/
                                          /* and the part outside <main>      */
+#define PHRASE_DOC_PDF             0x80  /* force PDF (also detected by its  */
+                                         /* "%PDF-" header; binary input:    */
+                                         /* use _buffer or _file)            */
 
 #define PHRASE_DOC_DEFAULT_MAX_WORDS 48  /* used when max_words == 0         */
 #define PHRASE_DOC_DEFAULT_MIN_WORDS 8   /* used when min_words == 0         */
@@ -681,6 +685,16 @@ typedef struct {
  *     `length` and `line` refer to the original HTML source. Other charsets
  *     (windows-1250, ISO-8859-x) must be converted to UTF-8 first; fetching
  *     the page is up to the caller (the library only gets the bytes).
+ *   - PDF (phrase_document_split_buffer() / _file(); a PDF holds NUL bytes, so
+ *     the plain NUL-terminated entry point cannot take it): the text layer is
+ *     extracted without any library (see phrase_pdf_text()); pages give
+ *     `page`; `offset`, `length` and `line` refer to the text that
+ *     phrase_pdf_text() returns (with its form feeds taken out), not to the
+ *     binary file. Lines of a paragraph are joined (a hyphen at the end of a
+ *     line before a lowercase letter is dropped), paragraphs are recognised
+ *     by their vertical gaps, and lines set in a noticeably larger size than
+ *     the body text (>= 1.15 x the most common size) become headings. NULL
+ *     for an encrypted or damaged file.
  *   - sentences end at . ! ? … ؟ 。 followed by a blank, except after an
  *     initial, a common abbreviation (Dr, Mr, Prof, vs, nr, ...) or before a
  *     lowercase letter.
@@ -691,8 +705,25 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
                                    size_t max_words, size_t min_words,
                                    int flags);
 
-/* Reads the whole file `path` (a .txt, .md or .html file) and calls
- * phrase_document_split() on it.
+/* Like phrase_document_split() for data[0..len) that need not be NUL
+ * terminated (a PDF, or any file read into memory). */
+PhraseChunk *phrase_document_split_buffer(const void *data, size_t len,
+                                          size_t *count, size_t max_words,
+                                          size_t min_words, int flags);
+
+/* Text layer of a PDF held in data[0..len), malloc'd, NUL terminated:
+ * paragraphs are separated by blank lines and every page starts with a form
+ * feed ('\f'); *out_len (may be NULL) is the length. NULL for something that
+ * is not a PDF, an encrypted PDF or on out of memory. Pure scans without a
+ * text layer give pages with no text (they need OCR). Free with free().
+ * Supported: Flate / ASCIIHex / ASCII85 streams, object streams, text
+ * through ToUnicode CMaps or simple encodings (WinAnsi, MacRoman, Standard,
+ * /Differences); not supported: encryption, LZW, fonts without any usable
+ * mapping. */
+char *phrase_pdf_text(const void *data, size_t len, size_t *out_len);
+
+/* Reads the whole file `path` (a .txt, .md, .html or .pdf file) and calls
+ * phrase_document_split_buffer() on it.
  * NULL if the file cannot be read or on out of memory. */
 PhraseChunk *phrase_document_split_file(const char *path, size_t *count,
                                         size_t max_words, size_t min_words,

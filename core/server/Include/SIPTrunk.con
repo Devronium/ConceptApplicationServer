@@ -73,6 +73,8 @@ class RTPSession {
 	var NATMode;
 
 	var proxy_id;
+	var media_changed = false;
+	var rtp_accepted = false;
 
 	var encoder;
 	var decoder;
@@ -114,6 +116,7 @@ class RTPSession {
 
 	ParseRTP(var data, var type = null, check_ssrc = true) {
 		type = -1;
+		rtp_accepted = false;
 		if (length data > 12) {
 			RTPHeaderParse(data, null, var profile, var sequence_number, null, var ssrc_id);
 			type = profile & 0x7F;
@@ -144,6 +147,7 @@ class RTPSession {
 			last_timestamp = microseconds();
 
 			last_sequence_number = sequence_number;
+			rtp_accepted = true;
 			// var payload = SubStr(data, 12);
 			StrSlice(var payload, data, 12);
 			if (srtp)
@@ -178,9 +182,15 @@ class RTPSession {
 				} while (packet);
 				return ParseRTP(rtc_channel.getReadMessage(), type, false);
 			}
-			if (nat_remote_host)
-				return ParseRTP(rtp.Read(null, null, maxReadBuffer), type);
-			return ParseRTP(rtp.Read(nat_remote_host, nat_remote_port, maxReadBuffer), type);
+			var src_host;
+			var src_port;
+			var res = ParseRTP(rtp.Read(src_host, src_port, maxReadBuffer), type);
+			// follow the source of validated RTP (NAT rebinding / media server change), not only the first packet
+			if ((rtp_accepted) && (src_host) && ((src_host != nat_remote_host) || (src_port != nat_remote_port))) {
+				nat_remote_host = src_host;
+				nat_remote_port = src_port;
+			}
+			return res;
 		}
 
 		return "";
@@ -292,8 +302,16 @@ class RTPWorker {
 								if (rtp_session) {
 									rtp_session.remote_port = msg.data.remote_port;
 									rtp_session.remote_host = msg.data.remote_host;
-									rtp_session.remote_ssrc_id = msg.data.remote_ssrc_id;
-									rtp_session.remote_ssrc_fail = 0;
+									if (msg.data.remote_type >= 0)
+										rtp_session.remote_type = msg.data.remote_type;
+									if (msg.data.media_changed) {
+										// new remote endpoint: re-learn SSRC / sequence / NAT source from the next packet
+										rtp_session.remote_ssrc_id = 0;
+										rtp_session.remote_ssrc_fail = 0;
+										rtp_session.last_sequence_number = -1;
+										rtp_session.nat_remote_host = "";
+										rtp_session.nat_remote_port = -1;
+									}
 								}
 							}
 							break;
@@ -486,6 +504,7 @@ class SIPSession {
 	var rtc_channel;
 
 	var receivedRTPPackets;
+	var rtp_accepted = false;
 	var sentRTPPackets;
 
 	var delegatedWorker;
@@ -503,8 +522,8 @@ class SIPSession {
 		packet_time = microseconds();
 		timestamp = RandomInteger(140, 140000) * 100;
 		this.s = s;
-		this.SetRTP(msg, rtp_port);
 		this.rtp_port = rtp_port;
+		this.SetRTP(msg, rtp_port);
 		this.chunk_size = chunk_size * 1000;
 		this.tcp_socket = s.use_socket;
 		this.msg = msg;
@@ -525,13 +544,31 @@ class SIPSession {
 
 	SetRTP(msg, rtp_port) {
 		Branch = msg.Branch;
-		rtp = new UDPSocket();
-		try {
-			rtp.Bind(rtp_port);
-		} catch (var exc) {
-			echo "Error binding on port $rtp_port\n";
+		var bound = false;
+		for (var attempt = 0; attempt < 64; attempt ++) {
+			rtp = new UDPSocket();
+			try {
+				rtp.Bind(rtp_port);
+				bound = true;
+				break;
+			} catch (var exc) {
+				echo "Error binding on port $rtp_port, trying next\n";
+				try {
+					rtp.Close();
+				} catch (exc) {
+				}
+				// port busy (other call / OS ephemeral port): use the next RTP/RTCP pair
+				rtp_port += 2;
+				if (rtp_port > RTP_END_PORT)
+					rtp_port = RTP_START_PORT;
+			}
+		}
+		if (!bound) {
+			echo "Unable to bind any RTP port\n";
 			return;
 		}
+		// the SDP must advertise the port that was really bound
+		this.rtp_port = rtp_port;
 
 		this.s.poll.add(rtp.Socket);
 		this.s.rtp_to_session["" + rtp.Socket] = this;
@@ -568,6 +605,10 @@ class SIPSession {
 		var payload = msg.Payload;
 		if (!payload)
 			return;
+
+		var old_remote_host = remote_host;
+		var old_remote_port = remote_port;
+		var old_remote_id = remote_id;
 
 		var rtp_dtmf_type;
 		// sdp_in = msg.PayloadBlob;
@@ -654,6 +695,28 @@ class SIPSession {
 			remote_host = ip;
 			if (!remote_host)
 				remote_host = this.ip;
+		}
+
+		var changed = false;
+		if ((old_remote_host != remote_host) || (old_remote_port != remote_port) || ((old_remote_id) && (old_remote_id != remote_id)))
+			changed = true;
+		if (changed) {
+			// remote media endpoint changed: the old SSRC / sequence / NAT source would make us drop the new stream
+			remote_ssrc_id = 0;
+			remote_ssrc_fail = 0;
+			last_sequence_number = -1;
+			nat_remote_host = "";
+			nat_remote_port = -1;
+		}
+		if (this.delegatedWorker) {
+			// the RTP socket lives in a worker with its own copy of the session: tell it
+			var upd = new RTPSession();
+			upd.CallID = this.CallID;
+			upd.remote_host = remote_host;
+			upd.remote_port = remote_port;
+			upd.remote_type = remote_type;
+			upd.media_changed = changed;
+			RTPWorker.post(this.delegatedWorker, upd, RTP_WORKER_UPDATE);
 		}
 	}
 
@@ -1088,6 +1151,7 @@ class SIPSession {
 
 	ParseRTP(var data, var type = null, check_ssrc = true) {
 		type = -1;
+		rtp_accepted = false;
 		if (length data > 12) {
 			// var data_arr = unpack("U8U8U16U32U32", data);
 			// type = data_arr[1] & 0x7F;
@@ -1127,6 +1191,7 @@ class SIPSession {
 			receivedRTPPackets ++;
 
 			last_sequence_number = sequence_number;
+			rtp_accepted = true;
 			// var payload = SubStr(data, 12);
 			StrSlice(var payload, data, 12);
 			if (srtp)
@@ -1257,9 +1322,15 @@ class SIPSession {
 				} while (packet);
 				return ParseRTP(rtc_channel.getReadMessage(), type, false);
 			}
-			if (nat_remote_host)
-				return ParseRTP(rtp.Read(null, null, maxReadBuffer), type);
-			return ParseRTP(rtp.Read(nat_remote_host, nat_remote_port, maxReadBuffer), type);
+			var src_host;
+			var src_port;
+			var res = ParseRTP(rtp.Read(src_host, src_port, maxReadBuffer), type);
+			// follow the source of validated RTP (NAT rebinding / media server change), not only the first packet
+			if ((rtp_accepted) && (src_host) && ((src_host != nat_remote_host) || (src_port != nat_remote_port))) {
+				nat_remote_host = src_host;
+				nat_remote_port = src_port;
+			}
+			return res;
 		}
 
 		return "";
@@ -2045,6 +2116,8 @@ class SIPStack {
 		RandomSeed(unpack("u32", CryptoRandom(4))[0]);
 
 		this.rtp_port_index = RandomInteger(RTP_START_PORT, RTP_END_PORT);
+		// RTP on even ports, RTCP = RTP + 1
+		this.rtp_port_index -= this.rtp_port_index % 2;
 
 		while (length this.emptyData < 4800)
 			this.emptyData += '\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5\xD5';

@@ -20,6 +20,7 @@ CONCEPT_DLL_API ON_CREATE_CONTEXT MANAGEMENT_PARAMETERS {
     DEFINE_SCONSTANT("PHRASE_DOC_OVERLAP", "16");
     DEFINE_SCONSTANT("PHRASE_DOC_HTML", "32");
     DEFINE_SCONSTANT("PHRASE_DOC_HTML_ALL", "64");
+    DEFINE_SCONSTANT("PHRASE_DOC_PDF", "128");
 
     return 0;
 }
@@ -106,6 +107,8 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_polyline_similarity_bestmatch, 2, 8)
         }
     }
 
+    curve_free(&a);
+
     if (PARAMETERS_COUNT > 3) {
         SET_NUMBER(3, similarity);
     }
@@ -177,6 +180,8 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_curve_similarity_bestmatch, 2, 6)
             }
         }
     }
+
+    curve_free(&a);
 
     if (PARAMETERS_COUNT > 3) {
         SET_NUMBER(3, similarity);

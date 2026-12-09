@@ -6548,6 +6548,7 @@ typedef struct {
     size_t off, end;        /* byte range in the source document           */
     size_t line;            /* 1-based line of the first word              */
     size_t sec;             /* section counter (changes at headings/rules) */
+    size_t page;            /* PDF page (1-based), 0 otherwise             */
     const char *head;       /* nearest heading (owned by PdCtx), or NULL   */
 } PdBlock;
 
@@ -6559,6 +6560,7 @@ typedef struct {
     PdBuf    cur;
     size_t   cur_off, cur_end, cur_line, cur_lines;
     size_t   sec;
+    size_t   page;
     const char *head;
     int      md, keep_code;
     int      html;                     /* text comes from pd_html_to_text() */
@@ -7397,6 +7399,7 @@ static int pd_flush(PdCtx *c)
     b->end = c->cur_end;
     b->line = c->cur_line;
     b->sec = c->sec;
+    b->page = c->page;
     b->head = c->head;
     c->cur.p = NULL;
     c->cur.n = c->cur.cap = 0;
@@ -7536,6 +7539,12 @@ static int pd_scan(PdCtx *c, const char *text, size_t len)
                 if (k == 'R') {
                     if (pd_new_section(c, NULL))
                         return -1;
+                    continue;
+                }
+                if (k == 'P') {                         /* PDF page start */
+                    if (pd_flush(c))
+                        return -1;
+                    c->page++;
                     continue;
                 }
                 if (k == 'L' && pd_flush(c))
@@ -7876,6 +7885,7 @@ static int pd_emit_span(PdOut *o, const PdBlock *m, const char *s, size_t n,
     ch->offset = m->off;
     ch->length = m->end - m->off;
     ch->line = m->line;
+    ch->page = m->page;
     ch->n_words = pd_count_words(ch->text, strlen(ch->text));
     o->n++;
     return 0;
@@ -8015,15 +8025,2491 @@ static int pd_pack(PdCtx *c, PdOut *o, size_t maxw, size_t minw, int flags)
     return 0;
 }
 
-PhraseChunk *phrase_document_split(const char *text, size_t *count,
-                                   size_t max_words, size_t min_words,
-                                   int flags)
+/* ====================================================================== */
+/*  PDF text extraction                                                   */
+/* ====================================================================== */
+/*
+ * pd_pdf_to_text() reads the text of a PDF without any library:
+ *   - the objects are found by scanning the file ("N G obj"), so a damaged
+ *     or missing cross-reference table does not matter; objects packed in
+ *     object streams (PDF 1.5) are unpacked;
+ *   - streams: FlateDecode, ASCIIHexDecode and ASCII85Decode (own inflate);
+ *   - the page tree gives the page order; every page's content stream(s) and
+ *     the form XObjects they draw are interpreted for the text operators
+ *     (Tj TJ ' " Td TD Tm T* Tf TL Tc Tw Tz BT ET q Q Do);
+ *   - characters are decoded with the font's /ToUnicode CMap, else with its
+ *     /Encoding (WinAnsi, MacRoman, Standard, /Differences with glyph names);
+ *   - lines, paragraphs and word gaps are rebuilt from the text positions
+ *     and the font widths.
+ * Not handled: encrypted files, LZW and other exotic filters, predictors,
+ * fonts that map neither through ToUnicode nor through an encoding (many
+ * subset TrueType/CID fonts without ToUnicode), scanned pages without a
+ * text layer (those need OCR).
+ */
+
+static int pdf_isws(int c)
+{
+    return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32;
+}
+
+static int pdf_isdelim(int c)
+{
+    return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' ||
+           c == '{' || c == '}' || c == '/' || c == '%';
+}
+
+/* ---------- inflate (RFC 1951; after Mark Adler's puff) ---------- */
+
+typedef struct {
+    const unsigned char *in;
+    size_t inlen, incnt;
+    unsigned long bitbuf;
+    int bitcnt;
+    PdBuf *out;
+    size_t limit;
+} PdInf;
+
+typedef struct { short count[16]; short symbol[288]; } PdHuff;
+
+static int pdi_bits(PdInf *s, int need)
+{
+    unsigned long val = s->bitbuf;
+
+    while (s->bitcnt < need) {
+        if (s->incnt >= s->inlen)
+            return -1;
+        val |= (unsigned long)s->in[s->incnt++] << s->bitcnt;
+        s->bitcnt += 8;
+    }
+    s->bitbuf = val >> need;
+    s->bitcnt -= need;
+    return (int)(val & ((1UL << need) - 1));
+}
+
+static int pdi_putc(PdInf *s, int c)
+{
+    if (s->out->n >= s->limit)
+        return -1;
+    return pd_putc(s->out, (char)c);
+}
+
+static int pdi_decode(PdInf *s, const PdHuff *h)
+{
+    int len, code = 0, first = 0, index = 0;
+
+    for (len = 1; len <= 15; len++) {
+        int b = pdi_bits(s, 1), count;
+
+        if (b < 0)
+            return -1;
+        code |= b;
+        count = h->count[len];
+        if (code - count < first)
+            return h->symbol[index + (code - first)];
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    return -2;
+}
+
+static int pdi_construct(PdHuff *h, const short *length, int n)
+{
+    int symbol, len, left;
+    short offs[16];
+
+    for (len = 0; len <= 15; len++)
+        h->count[len] = 0;
+    for (symbol = 0; symbol < n; symbol++)
+        h->count[length[symbol]]++;
+    if (h->count[0] == n)
+        return 0;
+    left = 1;
+    for (len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= h->count[len];
+        if (left < 0)
+            return left;
+    }
+    offs[1] = 0;
+    for (len = 1; len < 15; len++)
+        offs[len + 1] = (short)(offs[len] + h->count[len]);
+    for (symbol = 0; symbol < n; symbol++)
+        if (length[symbol] != 0)
+            h->symbol[offs[length[symbol]]++] = (short)symbol;
+    return left;
+}
+
+static int pdi_codes(PdInf *s, const PdHuff *lc, const PdHuff *dc)
+{
+    static const short lens[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19,
+        23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const short lext[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+        2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const short dists[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65,
+        97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577 };
+    static const short dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+        6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    int symbol;
+
+    do {
+        symbol = pdi_decode(s, lc);
+        if (symbol < 0)
+            return symbol;
+        if (symbol < 256) {
+            if (pdi_putc(s, symbol))
+                return -3;
+        } else if (symbol > 256) {
+            int len, e;
+            size_t dist;
+
+            symbol -= 257;
+            if (symbol >= 29)
+                return -4;
+            e = pdi_bits(s, lext[symbol]);
+            if (e < 0)
+                return -1;
+            len = lens[symbol] + e;
+            symbol = pdi_decode(s, dc);
+            if (symbol < 0)
+                return symbol;
+            if (symbol >= 30)
+                return -4;
+            e = pdi_bits(s, dext[symbol]);
+            if (e < 0)
+                return -1;
+            dist = (size_t)dists[symbol] + (size_t)e;
+            if (dist > s->out->n)
+                return -5;
+            while (len--)
+                if (pdi_putc(s, (unsigned char)s->out->p[s->out->n - dist]))
+                    return -3;
+        }
+    } while (symbol != 256);
+    return 0;
+}
+
+static int pdi_fixed(PdInf *s)
+{
+    short lengths[288];
+    PdHuff lc, dc;
+    int i;
+
+    for (i = 0; i < 144; i++) lengths[i] = 8;
+    for (; i < 256; i++) lengths[i] = 9;
+    for (; i < 280; i++) lengths[i] = 7;
+    for (; i < 288; i++) lengths[i] = 8;
+    pdi_construct(&lc, lengths, 288);
+    for (i = 0; i < 30; i++) lengths[i] = 5;
+    pdi_construct(&dc, lengths, 30);
+    return pdi_codes(s, &lc, &dc);
+}
+
+static int pdi_dynamic(PdInf *s)
+{
+    static const short order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12,
+                                     3, 13, 2, 14, 1, 15 };
+    short lengths[320];
+    PdHuff lc, dc;
+    int nlen, ndist, ncode, i, index, err;
+
+    nlen = pdi_bits(s, 5);
+    ndist = pdi_bits(s, 5);
+    ncode = pdi_bits(s, 4);
+    if (nlen < 0 || ndist < 0 || ncode < 0)
+        return -1;
+    nlen += 257;
+    ndist += 1;
+    ncode += 4;
+    if (nlen > 286 || ndist > 30)
+        return -2;
+    for (i = 0; i < ncode; i++) {
+        int b = pdi_bits(s, 3);
+
+        if (b < 0)
+            return -1;
+        lengths[order[i]] = (short)b;
+    }
+    for (; i < 19; i++)
+        lengths[order[i]] = 0;
+    if (pdi_construct(&lc, lengths, 19) != 0)
+        return -3;
+    index = 0;
+    while (index < nlen + ndist) {
+        int symbol = pdi_decode(s, &lc);
+
+        if (symbol < 0)
+            return symbol;
+        if (symbol < 16) {
+            lengths[index++] = (short)symbol;
+        } else {
+            int len = 0, rep;
+
+            if (symbol == 16) {
+                int b;
+
+                if (index == 0)
+                    return -4;
+                len = lengths[index - 1];
+                b = pdi_bits(s, 2);
+                if (b < 0)
+                    return -1;
+                rep = 3 + b;
+            } else if (symbol == 17) {
+                int b = pdi_bits(s, 3);
+
+                if (b < 0)
+                    return -1;
+                rep = 3 + b;
+            } else {
+                int b = pdi_bits(s, 7);
+
+                if (b < 0)
+                    return -1;
+                rep = 11 + b;
+            }
+            if (index + rep > nlen + ndist)
+                return -5;
+            while (rep--)
+                lengths[index++] = (short)len;
+        }
+    }
+    if (lengths[256] == 0)
+        return -6;
+    err = pdi_construct(&lc, lengths, nlen);
+    if (err < 0)
+        return -7;
+    err = pdi_construct(&dc, lengths + nlen, ndist);
+    if (err < 0)
+        return -7;
+    return pdi_codes(s, &lc, &dc);
+}
+
+/* Raw deflate data in[0..n) appended to out; returns 0 or an error (out
+ * keeps what was decoded before it, damaged streams still give text). */
+static int pd_inflate(const unsigned char *in, size_t n, PdBuf *out, size_t limit)
+{
+    PdInf s;
+    int last, type, err = 0;
+
+    memset(&s, 0, sizeof s);
+    s.in = in;
+    s.inlen = n;
+    s.out = out;
+    s.limit = limit;
+    do {
+        last = pdi_bits(&s, 1);
+        type = pdi_bits(&s, 2);
+        if (last < 0 || type < 0) {
+            err = -1;
+            break;
+        }
+        if (type == 0) {
+            unsigned len;
+
+            s.bitbuf = 0;
+            s.bitcnt = 0;
+            if (s.incnt + 4 > s.inlen) {
+                err = -1;
+                break;
+            }
+            len = (unsigned)s.in[s.incnt] | ((unsigned)s.in[s.incnt + 1] << 8);
+            s.incnt += 4;
+            if (s.incnt + len > s.inlen) {
+                len = (unsigned)(s.inlen - s.incnt);
+                err = -1;
+            }
+            if (out->n + len > limit || pd_put(out, (const char *)s.in + s.incnt, len)) {
+                err = -3;
+                break;
+            }
+            s.incnt += len;
+            if (err)
+                break;
+        } else if (type == 1) {
+            err = pdi_fixed(&s);
+        } else if (type == 2) {
+            err = pdi_dynamic(&s);
+        } else {
+            err = -1;
+        }
+        if (err)
+            break;
+    } while (!last);
+    return err;
+}
+
+/* zlib stream (2-byte header ... adler) or, failing that, raw deflate. */
+static int pd_zlib(const unsigned char *in, size_t n, PdBuf *out)
+{
+    size_t skip = 0;
+    int err;
+
+    if (n >= 2 && (in[0] & 0x0F) == 8 && (((unsigned)in[0] << 8) | in[1]) % 31 == 0) {
+        skip = 2;
+        if (in[1] & 0x20)
+            skip += 4;
+    }
+    err = pd_inflate(in + skip, n > skip ? n - skip : 0, out, (size_t)256 << 20);
+    return (err && out->n == 0) ? -1 : 0;
+}
+
+static int pd_hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int pd_asciihex(const unsigned char *in, size_t n, PdBuf *out)
+{
+    int hi = -1;
+    size_t i;
+
+    for (i = 0; i < n && in[i] != '>'; i++) {
+        int v = pd_hexval(in[i]);
+
+        if (v < 0)
+            continue;
+        if (hi < 0) {
+            hi = v;
+        } else {
+            if (pd_putc(out, (char)(hi * 16 + v)))
+                return -1;
+            hi = -1;
+        }
+    }
+    if (hi >= 0 && pd_putc(out, (char)(hi * 16)))
+        return -1;
+    return 0;
+}
+
+static int pd_ascii85(const unsigned char *in, size_t n, PdBuf *out)
+{
+    unsigned long acc = 0;
+    int cnt = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        int c = in[i];
+
+        if (pdf_isws(c))
+            continue;
+        if (c == '~')
+            break;
+        if (c == 'z' && cnt == 0) {
+            if (pd_put(out, "\0\0\0\0", 4))
+                return -1;
+            continue;
+        }
+        if (c < '!' || c > 'u')
+            continue;
+        acc = acc * 85 + (unsigned long)(c - '!');
+        if (++cnt == 5) {
+            char b[4];
+
+            b[0] = (char)(acc >> 24);
+            b[1] = (char)(acc >> 16);
+            b[2] = (char)(acc >> 8);
+            b[3] = (char)acc;
+            if (pd_put(out, b, 4))
+                return -1;
+            acc = 0;
+            cnt = 0;
+        }
+    }
+    if (cnt > 1) {
+        char b[4];
+        int k;
+
+        for (k = cnt; k < 5; k++)
+            acc = acc * 85 + 84;
+        b[0] = (char)(acc >> 24);
+        b[1] = (char)(acc >> 16);
+        b[2] = (char)(acc >> 8);
+        b[3] = (char)acc;
+        if (pd_put(out, b, (size_t)cnt - 1))
+            return -1;
+    }
+    return 0;
+}
+
+/* ---------- PDF syntax (lazy: values are read in place) ---------- */
+
+typedef struct { const char *p, *e; } PV;       /* a value: start, bound */
+
+static PV pv_null(void)
+{
+    PV v;
+
+    v.p = v.e = NULL;
+    return v;
+}
+
+static int pv_ok(PV v)
+{
+    return v.p != NULL && v.p < v.e;
+}
+
+static PV pv_ws(PV v)
+{
+    while (v.p < v.e) {
+        if (pdf_isws((unsigned char)*v.p)) {
+            v.p++;
+        } else if (*v.p == '%') {
+            while (v.p < v.e && *v.p != '\n' && *v.p != '\r')
+                v.p++;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+/* "N G R" at v: 1, the object number and the position after it. */
+static int pv_ref(PV v, long *num, PV *after)
+{
+    const char *p;
+    long a = 0;
+    int nd = 0;
+
+    v = pv_ws(v);
+    p = v.p;
+    while (p < v.e && *p >= '0' && *p <= '9' && nd < 10) {
+        a = a * 10 + (*p - '0');
+        p++;
+        nd++;
+    }
+    if (!nd || p >= v.e || !pdf_isws((unsigned char)*p))
+        return 0;
+    v.p = p;
+    v = pv_ws(v);
+    p = v.p;
+    nd = 0;
+    while (p < v.e && *p >= '0' && *p <= '9' && nd < 6) {
+        p++;
+        nd++;
+    }
+    if (!nd || p >= v.e || !pdf_isws((unsigned char)*p))
+        return 0;
+    v.p = p;
+    v = pv_ws(v);
+    if (v.p < v.e && *v.p == 'R' &&
+        (v.p + 1 >= v.e || pdf_isws((unsigned char)v.p[1]) ||
+         pdf_isdelim((unsigned char)v.p[1]))) {
+        *num = a;
+        if (after) {
+            after->p = v.p + 1;
+            after->e = v.e;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static PV pv_skip_d(PV v, int depth)
+{
+    v = pv_ws(v);
+    if (v.p >= v.e || depth > 30) {
+        v.p = v.e;
+        return v;
+    }
+    switch (*v.p) {
+    case '/':
+        v.p++;
+        while (v.p < v.e && !pdf_isws((unsigned char)*v.p) &&
+               !pdf_isdelim((unsigned char)*v.p))
+            v.p++;
+        return v;
+    case '(': {
+        int d = 0;
+
+        while (v.p < v.e) {
+            char c = *v.p++;
+
+            if (c == '\\') {
+                if (v.p < v.e)
+                    v.p++;
+            } else if (c == '(') {
+                d++;
+            } else if (c == ')' && --d == 0) {
+                break;
+            }
+        }
+        return v;
+    }
+    case '<':
+        if (v.p + 1 < v.e && v.p[1] == '<') {
+            v.p += 2;
+            for (;;) {
+                v = pv_ws(v);
+                if (v.p + 1 >= v.e) {
+                    v.p = v.e;
+                    return v;
+                }
+                if (v.p[0] == '>' && v.p[1] == '>') {
+                    v.p += 2;
+                    return v;
+                }
+                v = pv_skip_d(v, depth + 1);            /* key   */
+                v = pv_skip_d(v, depth + 1);            /* value */
+            }
+        }
+        while (v.p < v.e && *v.p != '>')
+            v.p++;
+        if (v.p < v.e)
+            v.p++;
+        return v;
+    case '[':
+        v.p++;
+        for (;;) {
+            v = pv_ws(v);
+            if (v.p >= v.e)
+                return v;
+            if (*v.p == ']') {
+                v.p++;
+                return v;
+            }
+            v = pv_skip_d(v, depth + 1);
+        }
+    default: {
+        const char *st = v.p;
+        long n;
+        PV af;
+
+        if (*v.p >= '0' && *v.p <= '9' && pv_ref(v, &n, &af))
+            return af;
+        while (v.p < v.e && !pdf_isws((unsigned char)*v.p) &&
+               !pdf_isdelim((unsigned char)*v.p))
+            v.p++;
+        if (v.p == st)
+            v.p++;                                      /* stray ) > ] } */
+        return v;
+    }
+    }
+}
+
+static PV pv_skip(PV v)
+{
+    return pv_skip_d(v, 0);
+}
+
+static int pv_is_name(PV v, const char *n)
+{
+    size_t l = strlen(n);
+
+    v = pv_ws(v);
+    if (v.p >= v.e || *v.p != '/')
+        return 0;
+    v.p++;
+    return (size_t)(v.e - v.p) >= l && memcmp(v.p, n, l) == 0 &&
+           (v.p + l >= v.e || pdf_isws((unsigned char)v.p[l]) ||
+            pdf_isdelim((unsigned char)v.p[l]));
+}
+
+/* Value of /key in the dictionary at d (not dereferenced), or a null PV. */
+static PV pv_dict_get(PV d, const char *key)
+{
+    size_t kl = strlen(key);
+
+    d = pv_ws(d);
+    if (d.p == NULL || d.p + 1 >= d.e || d.p[0] != '<' || d.p[1] != '<')
+        return pv_null();
+    d.p += 2;
+    for (;;) {
+        PV val;
+        const char *q;
+
+        d = pv_ws(d);
+        if (d.p + 1 >= d.e || *d.p != '/')
+            return pv_null();
+        q = d.p + 1;
+        while (q < d.e && !pdf_isws((unsigned char)*q) && !pdf_isdelim((unsigned char)*q))
+            q++;
+        val.p = q;
+        val.e = d.e;
+        val = pv_ws(val);
+        if (val.p >= val.e)
+            return pv_null();
+        if ((size_t)(q - (d.p + 1)) == kl && memcmp(d.p + 1, key, kl) == 0)
+            return val;
+        d = pv_skip(val);
+    }
+}
+
+static int pv_name(PV v, char *buf, size_t cap)
+{
+    size_t n = 0;
+
+    v = pv_ws(v);
+    if (v.p >= v.e || *v.p != '/' || cap == 0)
+        return 0;
+    v.p++;
+    while (v.p < v.e && !pdf_isws((unsigned char)*v.p) &&
+           !pdf_isdelim((unsigned char)*v.p)) {
+        char c = *v.p++;
+
+        if (c == '#' && v.p + 1 < v.e && pd_hexval(v.p[0]) >= 0 && pd_hexval(v.p[1]) >= 0) {
+            c = (char)(pd_hexval(v.p[0]) * 16 + pd_hexval(v.p[1]));
+            v.p += 2;
+        }
+        if (n + 1 < cap)
+            buf[n++] = c;
+    }
+    buf[n] = 0;
+    return 1;
+}
+
+static int pv_num(PV v, double *out)
+{
+    char buf[48];
+    size_t n = 0;
+    int digits = 0;
+
+    v = pv_ws(v);
+    while (v.p < v.e && n < sizeof buf - 1 &&
+           ((*v.p >= '0' && *v.p <= '9') || *v.p == '-' || *v.p == '+' || *v.p == '.')) {
+        if (*v.p >= '0' && *v.p <= '9')
+            digits = 1;
+        buf[n++] = *v.p++;
+    }
+    if (!digits)
+        return 0;
+    buf[n] = 0;
+    *out = strtod(buf, NULL);
+    return 1;
+}
+
+static int pv_int(PV v, long *out)
+{
+    double d;
+
+    if (!pv_num(v, &d))
+        return 0;
+    *out = (long)d;
+    return 1;
+}
+
+/* Decodes the literal "(...)" or hex "<...>" string at s into out; returns
+ * the position after it. */
+static const char *pdf_str_decode(const char *s, const char *e, PdBuf *out)
+{
+    if (s >= e)
+        return e;
+    if (*s == '<') {
+        int hi = -1;
+
+        s++;
+        while (s < e && *s != '>') {
+            int v = pd_hexval((unsigned char)*s++);
+
+            if (v < 0)
+                continue;
+            if (hi < 0) {
+                hi = v;
+            } else {
+                pd_putc(out, (char)(hi * 16 + v));
+                hi = -1;
+            }
+        }
+        if (hi >= 0)
+            pd_putc(out, (char)(hi * 16));
+        return s < e ? s + 1 : e;
+    } else {
+        int depth = 0;
+
+        while (s < e) {
+            char c = *s++;
+
+            if (c == '(') {
+                if (depth++ == 0)
+                    continue;
+            } else if (c == ')') {
+                if (--depth == 0)
+                    break;
+            } else if (c == '\\' && s < e) {
+                char x = *s++;
+
+                switch (x) {
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case '\r':
+                    if (s < e && *s == '\n')
+                        s++;
+                    continue;
+                case '\n':
+                    continue;
+                default:
+                    if (x >= '0' && x <= '7') {
+                        int v = x - '0', k;
+
+                        for (k = 0; k < 2 && s < e && *s >= '0' && *s <= '7'; k++)
+                            v = v * 8 + (*s++ - '0');
+                        c = (char)v;
+                    } else {
+                        c = x;
+                    }
+                }
+            }
+            pd_putc(out, c);
+        }
+        return s;
+    }
+}
+
+/* ---------- the document: object table ---------- */
+
+typedef struct { long num; size_t order; int buf; size_t off; } PdfEnt;
+
+typedef struct {
+    const char *d;
+    size_t n;
+    PdfEnt *ent;
+    size_t nent, capent, nsorted;
+    char **ostm_p;
+    size_t *ostm_n;
+    size_t nostm;
+    size_t order;
+    int encrypted;
+} PdfDoc;
+
+static const char *pd_find(const char *h, const char *e, const char *lit)
+{
+    size_t l = strlen(lit);
+
+    while (h < e) {
+        const char *q = (const char *)memchr(h, lit[0], (size_t)(e - h));
+
+        if (!q || (size_t)(e - q) < l)
+            return NULL;
+        if (memcmp(q, lit, l) == 0)
+            return q;
+        h = q + 1;
+    }
+    return NULL;
+}
+
+static int pdf_add_ent(PdfDoc *D, long num, int buf, size_t off)
+{
+    if (D->nent == D->capent) {
+        size_t nc = D->capent ? D->capent * 2 : 1024;
+        PdfEnt *ne = (PdfEnt *)realloc(D->ent, nc * sizeof *ne);
+
+        if (!ne)
+            return -1;
+        D->ent = ne;
+        D->capent = nc;
+    }
+    D->ent[D->nent].num = num;
+    D->ent[D->nent].order = D->order++;
+    D->ent[D->nent].buf = buf;
+    D->ent[D->nent].off = off;
+    D->nent++;
+    return 0;
+}
+
+static int pdf_ent_cmp(const void *a, const void *b)
+{
+    const PdfEnt *x = (const PdfEnt *)a, *y = (const PdfEnt *)b;
+
+    if (x->num != y->num)
+        return x->num < y->num ? -1 : 1;
+    if (x->order != y->order)
+        return x->order < y->order ? -1 : 1;
+    return 0;
+}
+
+static PV pdf_obj(PdfDoc *D, long num)
+{
+    size_t lo = 0, hi = D->nsorted;
+    const PdfEnt *en;
+    PV v;
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (D->ent[mid].num <= num)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0 || D->ent[lo - 1].num != num)
+        return pv_null();
+    en = &D->ent[lo - 1];
+    if (en->buf < 0) {
+        v.p = D->d + en->off;
+        v.e = D->d + D->n;
+    } else {
+        v.p = D->ostm_p[en->buf] + en->off;
+        v.e = D->ostm_p[en->buf] + D->ostm_n[en->buf];
+    }
+    return v;
+}
+
+static PV pdf_deref(PdfDoc *D, PV v)
+{
+    int i;
+    long num;
+
+    for (i = 0; i < 10 && pv_ok(v); i++) {
+        if (!pv_ref(v, &num, NULL))
+            break;
+        v = pdf_obj(D, num);
+    }
+    return pv_ok(v) ? pv_ws(v) : pv_null();
+}
+
+static int pdf_scan(PdfDoc *D)
+{
+    const char *base = D->d, *e = base + D->n, *p = base;
+
+    while (p < e) {
+        const char *q = pd_find(p, e, "obj"), *a, *ne, *eo, *st;
+        long num = 0;
+        int nd = 0;
+
+        if (!q)
+            break;
+        p = q + 3;
+        if (q == base || !pdf_isws((unsigned char)q[-1]))
+            continue;                                   /* "endobj" etc. */
+        if (q + 3 < e && !(pdf_isws((unsigned char)q[3]) || pdf_isdelim((unsigned char)q[3])))
+            continue;
+        a = q - 1;
+        while (a > base && pdf_isws((unsigned char)*a))
+            a--;
+        if (!(*a >= '0' && *a <= '9'))
+            continue;
+        while (a > base && a[-1] >= '0' && a[-1] <= '9')
+            a--;                                        /* generation */
+        if (a == base || !pdf_isws((unsigned char)a[-1]))
+            continue;
+        a--;
+        while (a > base && pdf_isws((unsigned char)*a))
+            a--;
+        if (!(*a >= '0' && *a <= '9'))
+            continue;
+        ne = a + 1;
+        while (a > base && a[-1] >= '0' && a[-1] <= '9')
+            a--;
+        for (; a < ne && nd < 10; a++, nd++)
+            num = num * 10 + (*a - '0');
+        if (a < ne)
+            continue;
+        if (pdf_add_ent(D, num, -1, (size_t)(q + 3 - base)))
+            return -1;
+
+        eo = pd_find(p, e, "endobj");
+        if (!eo)
+            eo = e;
+        st = pd_find(p, eo, "stream");
+        while (st && st > p && st[-1] == 'd')
+            st = pd_find(st + 6, eo, "stream");
+        if (st) {
+            const char *es = pd_find(st + 6, e, "endstream");
+
+            p = es ? es + 9 : e;
+        } else {
+            p = eo < e ? eo + 6 : e;
+        }
+    }
+    return 0;
+}
+
+/* Decoded data of the stream object `obj` appended to out. */
+static int pdf_filters(PdfDoc *D, PV dict, const unsigned char *raw, size_t n, PdBuf *out);
+
+static int pdf_stream(PdfDoc *D, PV obj, PdBuf *out)
+{
+    PV dict = pv_ws(obj), after, len;
+    const char *s, *dstart, *dend = NULL;
+    long L;
+
+    if (!pv_ok(dict))
+        return -1;
+    after = pv_ws(pv_skip(dict));
+    if (after.e - after.p < 6 || memcmp(after.p, "stream", 6) != 0)
+        return -1;
+    s = after.p + 6;
+    if (s < after.e && *s == '\r')
+        s++;
+    if (s < after.e && *s == '\n')
+        s++;
+    dstart = s;
+    len = pdf_deref(D, pv_dict_get(dict, "Length"));
+    if (pv_ok(len) && pv_int(len, &L) && L >= 0 && (size_t)L <= (size_t)(after.e - dstart)) {
+        const char *t = dstart + L;
+
+        while (t < after.e && pdf_isws((unsigned char)*t))
+            t++;
+        if (after.e - t >= 9 && memcmp(t, "endstream", 9) == 0)
+            dend = dstart + L;
+    }
+    if (!dend) {
+        const char *es = pd_find(dstart, after.e, "endstream");
+
+        if (!es)
+            return -1;
+        dend = es;
+        if (dend > dstart && dend[-1] == '\n')
+            dend--;
+        if (dend > dstart && dend[-1] == '\r')
+            dend--;
+    }
+    return pdf_filters(D, dict, (const unsigned char *)dstart, (size_t)(dend - dstart), out);
+}
+
+static int pdf_filters(PdfDoc *D, PV dict, const unsigned char *raw, size_t n, PdBuf *out)
+{
+    PV f = pdf_deref(D, pv_dict_get(dict, "Filter"));
+    char names[8][24];
+    int nf = 0, i, rc = 0;
+    PdBuf a = { NULL, 0, 0 }, b = { NULL, 0, 0 };
+    const unsigned char *cur = raw;
+    size_t curn = n;
+
+    if (pv_ok(f)) {
+        if (*f.p == '/') {
+            pv_name(f, names[nf++], 24);
+        } else if (*f.p == '[') {
+            PV it = f;
+
+            it.p++;
+            while (nf < 8) {
+                PV el;
+
+                it = pv_ws(it);
+                if (it.p >= it.e || *it.p == ']')
+                    break;
+                el = pdf_deref(D, it);
+                if (pv_ok(el) && *el.p == '/')
+                    pv_name(el, names[nf++], 24);
+                it = pv_skip(it);
+            }
+        }
+    }
+    for (i = 0; i < nf; i++) {
+        PdBuf *dst = (i & 1) ? &b : &a;
+
+        dst->n = 0;
+        if (dst->p)
+            dst->p[0] = 0;
+        if (!strcmp(names[i], "FlateDecode") || !strcmp(names[i], "Fl"))
+            rc = pd_zlib(cur, curn, dst);
+        else if (!strcmp(names[i], "ASCIIHexDecode") || !strcmp(names[i], "AHx"))
+            rc = pd_asciihex(cur, curn, dst);
+        else if (!strcmp(names[i], "ASCII85Decode") || !strcmp(names[i], "A85"))
+            rc = pd_ascii85(cur, curn, dst);
+        else
+            rc = -1;                                    /* LZW, images ... */
+        if (rc)
+            break;
+        cur = (const unsigned char *)dst->p;
+        curn = dst->n;
+    }
+    if (!rc && curn && pd_put(out, (const char *)cur, curn))
+        rc = -1;
+    free(a.p);
+    free(b.p);
+    return rc;
+}
+
+/* Unpacks the object streams (/Type /ObjStm) into the object table. */
+static int pdf_unpack_objstm(PdfDoc *D)
+{
+    size_t i, n0 = D->nent;
+
+    for (i = 0; i < n0; i++) {
+        PV o, d, v;
+        PdBuf st = { NULL, 0, 0 };
+        long cnt = 0, first = 0, k;
+        const char *hp;
+        PV t;
+
+        if (D->ent[i].buf >= 0)
+            continue;
+        o.p = D->d + D->ent[i].off;
+        o.e = D->d + D->n;
+        o = pv_ws(o);
+        if (!pv_ok(o))
+            continue;
+        d = o;
+        t = pv_dict_get(d, "Type");
+        if (!pv_ok(t) || !pv_is_name(t, "ObjStm"))
+            continue;
+        v = pdf_deref(D, pv_dict_get(d, "N"));
+        if (!pv_ok(v) || !pv_int(v, &cnt))
+            continue;
+        v = pdf_deref(D, pv_dict_get(d, "First"));
+        if (!pv_ok(v) || !pv_int(v, &first))
+            continue;
+        if (pdf_stream(D, o, &st) || cnt <= 0 || first <= 0 || (size_t)first > st.n) {
+            free(st.p);
+            continue;
+        }
+        {
+            char **np = (char **)realloc(D->ostm_p, (D->nostm + 1) * sizeof *np);
+            size_t *nn;
+
+            if (!np) {
+                free(st.p);
+                return -1;
+            }
+            D->ostm_p = np;
+            nn = (size_t *)realloc(D->ostm_n, (D->nostm + 1) * sizeof *nn);
+            if (!nn) {
+                free(st.p);
+                return -1;
+            }
+            D->ostm_n = nn;
+            D->ostm_p[D->nostm] = st.p;
+            D->ostm_n[D->nostm] = st.n;
+            D->nostm++;
+        }
+        hp = st.p;
+        {
+            PV h;
+
+            h.p = hp;
+            h.e = st.p + first;
+            for (k = 0; k < cnt; k++) {
+                long onum, ooff;
+
+                h = pv_ws(h);
+                if (h.p >= h.e || !pv_int(h, &onum))
+                    break;
+                h = pv_skip(h);
+                h = pv_ws(h);
+                if (h.p >= h.e || !pv_int(h, &ooff))
+                    break;
+                h = pv_skip(h);
+                if (ooff >= 0 && (size_t)(first + ooff) < st.n)
+                    if (pdf_add_ent(D, onum, (int)D->nostm - 1, (size_t)(first + ooff)))
+                        return -1;
+            }
+        }
+    }
+    if (D->nent)
+        qsort(D->ent, D->nent, sizeof *D->ent, pdf_ent_cmp);
+    D->nsorted = D->nent;
+    return 0;
+}
+
+typedef struct { PV page, res; } PdfPage;
+typedef struct { PdfPage *v; size_t n, cap; } PdfPages;
+
+static int pdf_walk(PdfDoc *D, PV node, PV inh, int depth, PdfPages *P)
+{
+    PV nd = pdf_deref(D, node), kids, res;
+
+    if (!pv_ok(nd) || depth > 40 || P->n > 200000)
+        return 0;
+    if (nd.p + 1 >= nd.e || nd.p[0] != '<')
+        return 0;
+    res = pv_dict_get(nd, "Resources");
+    if (pv_ok(res))
+        inh = res;
+    kids = pdf_deref(D, pv_dict_get(nd, "Kids"));
+    if (pv_ok(kids) && *kids.p == '[') {
+        PV it = kids;
+
+        it.p++;
+        for (;;) {
+            it = pv_ws(it);
+            if (it.p >= it.e || *it.p == ']')
+                break;
+            if (pdf_walk(D, it, inh, depth + 1, P))
+                return -1;
+            it = pv_skip(it);
+        }
+        return 0;
+    }
+    if (P->n == P->cap) {
+        size_t nc = P->cap ? P->cap * 2 : 64;
+        PdfPage *np = (PdfPage *)realloc(P->v, nc * sizeof *np);
+
+        if (!np)
+            return -1;
+        P->v = np;
+        P->cap = nc;
+    }
+    P->v[P->n].page = nd;
+    P->v[P->n].res = inh;
+    P->n++;
+    return 0;
+}
+
+/* The pages in order: through the /Root /Pages tree, else every /Type /Page
+ * object in object-number order. */
+static int pdf_pages(PdfDoc *D, PdfPages *P)
+{
+    const char *p = D->d, *e = p + D->n, *q = p;
+    PV best = pv_null(), none = pv_null();
+
+    while ((q = pd_find(q, e, "/Root")) != NULL) {
+        PV v;
+        long num;
+
+        v.p = q + 5;
+        v.e = e;
+        if (pv_ref(v, &num, NULL)) {
+            PV cat = pdf_obj(D, num);
+
+            if (pv_ok(cat)) {
+                PV pg = pv_dict_get(cat, "Pages");
+
+                if (pv_ok(pg))
+                    best = pg;
+            }
+        }
+        q += 5;
+    }
+    if (pv_ok(best) && pdf_walk(D, best, none, 0, P))
+        return -1;
+    if (P->n == 0) {
+        size_t i;
+
+        for (i = 0; i < D->nent; i++) {
+            PV o = pdf_obj(D, D->ent[i].num), t;
+
+            if (i + 1 < D->nent && D->ent[i + 1].num == D->ent[i].num)
+                continue;                               /* superseded */
+            if (!pv_ok(o))
+                continue;
+            t = pv_dict_get(o, "Type");
+            if (pv_ok(t) && pv_is_name(t, "Page")) {
+                if (P->n == P->cap) {
+                    size_t nc = P->cap ? P->cap * 2 : 64;
+                    PdfPage *np = (PdfPage *)realloc(P->v, nc * sizeof *np);
+
+                    if (!np)
+                        return -1;
+                    P->v = np;
+                    P->cap = nc;
+                }
+                P->v[P->n].page = pv_ws(o);
+                P->v[P->n].res = pv_dict_get(o, "Resources");
+                P->n++;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- fonts ---------- */
+
+typedef struct { unsigned lo, hi, last, pfx_off; unsigned pfx_len; } PdCm;
+typedef struct { unsigned lo, hi; double w; } PdCw;
+
+typedef struct {
+    const char *key;                    /* the font object (cache key)      */
+    int code2;                          /* 2-byte codes (Type0)             */
+    int nbytes_cs;                      /* from the ToUnicode codespace     */
+    int undecodable;                    /* Type0 without ToUnicode          */
+    PdCm *cm;
+    size_t ncm, capcm;
+    char *pool;
+    size_t npool, cappool;
+    unsigned enc[256];                  /* simple fonts: code -> code point */
+    double w[256];                      /* simple fonts: widths (<0 = none) */
+    double dw;
+    PdCw *cw;
+    size_t ncw, capcw;
+} PdFont;
+
+static const unsigned PD_CP1252[32] = {
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030,
+    0x0160, 0x2039, 0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D,
+    0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178
+};
+
+static const unsigned PD_MACROMAN[128] = {
+    0xC4, 0xC5, 0xC7, 0xC9, 0xD1, 0xD6, 0xDC, 0xE1, 0xE0, 0xE2, 0xE4, 0xE3, 0xE5, 0xE7, 0xE9, 0xE8,
+    0xEA, 0xEB, 0xED, 0xEC, 0xEE, 0xEF, 0xF1, 0xF3, 0xF2, 0xF4, 0xF6, 0xF5, 0xFA, 0xF9, 0xFB, 0xFC,
+    0x2020, 0xB0, 0xA2, 0xA3, 0xA7, 0x2022, 0xB6, 0xDF, 0xAE, 0xA9, 0x2122, 0xB4, 0xA8, 0x2260, 0xC6, 0xD8,
+    0x221E, 0xB1, 0x2264, 0x2265, 0xA5, 0xB5, 0x2202, 0x2211, 0x220F, 0x3C0, 0x222B, 0xAA, 0xBA, 0x3A9, 0xE6, 0xF8,
+    0xBF, 0xA1, 0xAC, 0x221A, 0x192, 0x2248, 0x2206, 0xAB, 0xBB, 0x2026, 0x20, 0xC0, 0xC3, 0xD5, 0x152, 0x153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0xF7, 0x25CA, 0xFF, 0x178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0xB7, 0x201A, 0x201E, 0x2030, 0xC2, 0xCA, 0xC1, 0xCB, 0xC8, 0xCD, 0xCE, 0xCF, 0xCC, 0xD3, 0xD4,
+    0, 0xD2, 0xDA, 0xDB, 0xD9, 0x131, 0x2C6, 0x2DC, 0xAF, 0x2D8, 0x2D9, 0x2DA, 0xB8, 0x2DD, 0x2DB, 0x2C7
+};
+
+static const struct { const char *n; unsigned cp; } PD_GLYPH[] = {
+    {"space", 0x20}, {"exclam", 0x21}, {"quotedbl", 0x22}, {"numbersign", 0x23},
+    {"dollar", 0x24}, {"percent", 0x25}, {"ampersand", 0x26}, {"quotesingle", 0x27},
+    {"parenleft", 0x28}, {"parenright", 0x29}, {"asterisk", 0x2A}, {"plus", 0x2B},
+    {"comma", 0x2C}, {"hyphen", 0x2D}, {"minus", 0x2212}, {"period", 0x2E},
+    {"slash", 0x2F}, {"zero", 0x30}, {"one", 0x31}, {"two", 0x32}, {"three", 0x33},
+    {"four", 0x34}, {"five", 0x35}, {"six", 0x36}, {"seven", 0x37}, {"eight", 0x38},
+    {"nine", 0x39}, {"colon", 0x3A}, {"semicolon", 0x3B}, {"less", 0x3C},
+    {"equal", 0x3D}, {"greater", 0x3E}, {"question", 0x3F}, {"at", 0x40},
+    {"bracketleft", 0x5B}, {"backslash", 0x5C}, {"bracketright", 0x5D},
+    {"asciicircum", 0x5E}, {"underscore", 0x5F}, {"grave", 0x60},
+    {"braceleft", 0x7B}, {"bar", 0x7C}, {"braceright", 0x7D}, {"asciitilde", 0x7E},
+    {"bullet", 0x2022}, {"endash", 0x2013}, {"emdash", 0x2014}, {"quoteleft", 0x2018},
+    {"quoteright", 0x2019}, {"quotesinglbase", 0x201A}, {"quotedblleft", 0x201C},
+    {"quotedblright", 0x201D}, {"quotedblbase", 0x201E}, {"guillemotleft", 0xAB},
+    {"guillemotright", 0xBB}, {"guilsinglleft", 0x2039}, {"guilsinglright", 0x203A},
+    {"ellipsis", 0x2026}, {"dagger", 0x2020}, {"daggerdbl", 0x2021},
+    {"perthousand", 0x2030}, {"fi", 0xFB01}, {"fl", 0xFB02}, {"ff", 0xFB00},
+    {"ffi", 0xFB03}, {"ffl", 0xFB04}, {"copyright", 0xA9}, {"registered", 0xAE},
+    {"trademark", 0x2122}, {"degree", 0xB0}, {"section", 0xA7}, {"paragraph", 0xB6},
+    {"Euro", 0x20AC}, {"nbspace", 0xA0}, {"nonbreakingspace", 0xA0},
+    {"sfthyphen", 0xAD}, {"periodcentered", 0xB7}, {"plusminus", 0xB1},
+    {"multiply", 0xD7}, {"divide", 0xF7}, {"exclamdown", 0xA1},
+    {"questiondown", 0xBF}, {"cent", 0xA2}, {"sterling", 0xA3}, {"yen", 0xA5},
+    {"currency", 0xA4}, {"brokenbar", 0xA6}, {"dieresis", 0xA8},
+    {"ordfeminine", 0xAA}, {"logicalnot", 0xAC}, {"macron", 0xAF}, {"acute", 0xB4},
+    {"mu", 0xB5}, {"cedilla", 0xB8}, {"ordmasculine", 0xBA}, {"onequarter", 0xBC},
+    {"onehalf", 0xBD}, {"threequarters", 0xBE}, {"onesuperior", 0xB9},
+    {"twosuperior", 0xB2}, {"threesuperior", 0xB3},
+    {"Abreve", 0x102}, {"abreve", 0x103}, {"Aogonek", 0x104}, {"aogonek", 0x105},
+    {"Cacute", 0x106}, {"cacute", 0x107}, {"Ccaron", 0x10C}, {"ccaron", 0x10D},
+    {"Dcaron", 0x10E}, {"dcaron", 0x10F}, {"Dcroat", 0x110}, {"dcroat", 0x111},
+    {"Eogonek", 0x118}, {"eogonek", 0x119}, {"Ecaron", 0x11A}, {"ecaron", 0x11B},
+    {"Gbreve", 0x11E}, {"gbreve", 0x11F}, {"Idotaccent", 0x130}, {"dotlessi", 0x131},
+    {"Lslash", 0x141}, {"lslash", 0x142}, {"Nacute", 0x143}, {"nacute", 0x144},
+    {"Ncaron", 0x147}, {"ncaron", 0x148}, {"OE", 0x152}, {"oe", 0x153},
+    {"Rcaron", 0x158}, {"rcaron", 0x159}, {"Sacute", 0x15A}, {"sacute", 0x15B},
+    {"Scedilla", 0x15E}, {"scedilla", 0x15F}, {"Scaron", 0x160}, {"scaron", 0x161},
+    {"Tcedilla", 0x162}, {"tcedilla", 0x163}, {"Tcaron", 0x164}, {"tcaron", 0x165},
+    {"Uring", 0x16E}, {"uring", 0x16F}, {"Uhungarumlaut", 0x170},
+    {"uhungarumlaut", 0x171}, {"Ydieresis", 0x178}, {"Zacute", 0x179},
+    {"zacute", 0x17A}, {"Zdotaccent", 0x17B}, {"zdotaccent", 0x17C},
+    {"Zcaron", 0x17D}, {"zcaron", 0x17E}, {"Scommaaccent", 0x218},
+    {"scommaaccent", 0x219}, {"Tcommaaccent", 0x21A}, {"tcommaaccent", 0x21B},
+    {"florin", 0x192}, {"circumflex", 0x2C6}, {"tilde", 0x2DC}, {NULL, 0}
+};
+
+static const char *const PD_L1U[32] = {
+    "Agrave", "Aacute", "Acircumflex", "Atilde", "Adieresis", "Aring", "AE", "Ccedilla",
+    "Egrave", "Eacute", "Ecircumflex", "Edieresis", "Igrave", "Iacute", "Icircumflex",
+    "Idieresis", "Eth", "Ntilde", "Ograve", "Oacute", "Ocircumflex", "Otilde",
+    "Odieresis", "", "Oslash", "Ugrave", "Uacute", "Ucircumflex", "Udieresis",
+    "Yacute", "Thorn", "germandbls"
+};
+static const char *const PD_L1L[32] = {
+    "agrave", "aacute", "acircumflex", "atilde", "adieresis", "aring", "ae", "ccedilla",
+    "egrave", "eacute", "ecircumflex", "edieresis", "igrave", "iacute", "icircumflex",
+    "idieresis", "eth", "ntilde", "ograve", "oacute", "ocircumflex", "otilde",
+    "odieresis", "", "oslash", "ugrave", "uacute", "ucircumflex", "udieresis",
+    "yacute", "thorn", "ydieresis"
+};
+
+/* Adobe glyph name -> code point (the Latin subset, uniXXXX, uXXXX). */
+static unsigned pd_glyph_cp(const char *name)
+{
+    char nm[64];
+    size_t i, l;
+
+    for (l = 0; name[l] && name[l] != '.' && l < sizeof nm - 1; l++)
+        nm[l] = name[l];
+    nm[l] = 0;
+    if (l == 1 && pd_alpha((unsigned char)nm[0]))
+        return (unsigned char)nm[0];
+    if (l == 7 && memcmp(nm, "uni", 3) == 0) {
+        unsigned v = 0;
+
+        for (i = 3; i < 7; i++) {
+            int h = pd_hexval((unsigned char)nm[i]);
+
+            if (h < 0)
+                return 0;
+            v = v * 16 + (unsigned)h;
+        }
+        return v;
+    }
+    if (l >= 5 && l <= 7 && nm[0] == 'u') {
+        unsigned v = 0;
+
+        for (i = 1; i < l; i++) {
+            int h = pd_hexval((unsigned char)nm[i]);
+
+            if (h < 0)
+                return 0;
+            v = v * 16 + (unsigned)h;
+        }
+        return v;
+    }
+    for (i = 0; i < 32; i++) {
+        if (PD_L1U[i][0] && strcmp(nm, PD_L1U[i]) == 0)
+            return 0xC0 + (unsigned)i;
+        if (PD_L1L[i][0] && strcmp(nm, PD_L1L[i]) == 0)
+            return 0xE0 + (unsigned)i;
+    }
+    for (i = 0; PD_GLYPH[i].n; i++)
+        if (strcmp(nm, PD_GLYPH[i].n) == 0)
+            return PD_GLYPH[i].cp;
+    return 0;
+}
+
+static void pd_base_encoding(unsigned *enc, int base)
+{
+    unsigned c;
+
+    for (c = 0; c < 256; c++) {
+        unsigned cp = 0;
+
+        if (c >= 0x20 && c < 0x7F)
+            cp = c;
+        else if (c >= 0x80 && base == 1)
+            cp = PD_MACROMAN[c - 0x80];
+        else if (c >= 0x80 && c < 0xA0)
+            cp = PD_CP1252[c - 0x80];
+        else if (c >= 0xA0)
+            cp = c == 0xA0 ? 0x20 : c;
+        enc[c] = cp;
+    }
+    if (base == 2) {                                    /* StandardEncoding */
+        enc[0x27] = 0x2019;
+        enc[0x60] = 0x2018;
+        enc[0xAE] = 0xFB01;
+        enc[0xAF] = 0xFB02;
+        for (c = 0x80; c < 0xA0; c++)
+            enc[c] = 0;
+    }
+}
+
+static int pdf_cm_cmp(const void *a, const void *b)
+{
+    const PdCm *x = (const PdCm *)a, *y = (const PdCm *)b;
+
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+static int pdf_cw_cmp(const void *a, const void *b)
+{
+    const PdCw *x = (const PdCw *)a, *y = (const PdCw *)b;
+
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+static int pdf_cm_add(PdFont *f, unsigned lo, unsigned hi, const unsigned *cps, size_t n)
+{
+    PdCm *c;
+    size_t i;
+    char tmp[8];
+
+    if (n == 0 || n > 8 || hi < lo)
+        return 0;
+    if (f->ncm == f->capcm) {
+        size_t nc = f->capcm ? f->capcm * 2 : 256;
+        PdCm *nm = (PdCm *)realloc(f->cm, nc * sizeof *nm);
+
+        if (!nm)
+            return -1;
+        f->cm = nm;
+        f->capcm = nc;
+    }
+    c = &f->cm[f->ncm];
+    c->lo = lo;
+    c->hi = hi;
+    c->last = cps[n - 1];
+    c->pfx_off = (unsigned)f->npool;
+    c->pfx_len = 0;
+    for (i = 0; i + 1 < n; i++) {
+        size_t l = utf8_encode(cps[i], tmp);
+
+        if (f->npool + l > f->cappool) {
+            size_t nc = f->cappool ? f->cappool * 2 : 256;
+            char *np = (char *)realloc(f->pool, nc);
+
+            if (!np)
+                return -1;
+            f->pool = np;
+            f->cappool = nc;
+        }
+        memcpy(f->pool + f->npool, tmp, l);
+        f->npool += l;
+        c->pfx_len += (unsigned)l;
+    }
+    f->ncm++;
+    return 0;
+}
+
+/* One token of a CMap: 1 = <hex> (bytes in buf), 2 = '[', 3 = ']', 4 = a
+ * keyword starting with "end", 5 = another word / character. */
+static int pdf_cm_tok(const char **pp, const char *e, unsigned char *buf, size_t cap, size_t *n)
+{
+    const char *p = *pp;
+
+    while (p < e && pdf_isws((unsigned char)*p))
+        p++;
+    *pp = p;
+    if (p >= e)
+        return 0;
+    if (*p == '<' && !(p + 1 < e && p[1] == '<')) {
+        int hi = -1;
+
+        *n = 0;
+        p++;
+        while (p < e && *p != '>') {
+            int v = pd_hexval((unsigned char)*p++);
+
+            if (v < 0)
+                continue;
+            if (hi < 0) {
+                hi = v;
+            } else {
+                if (*n < cap)
+                    buf[(*n)++] = (unsigned char)(hi * 16 + v);
+                hi = -1;
+            }
+        }
+        if (hi >= 0 && *n < cap)
+            buf[(*n)++] = (unsigned char)(hi * 16);
+        *pp = p < e ? p + 1 : e;
+        return 1;
+    }
+    if (*p == '[') {
+        *pp = p + 1;
+        return 2;
+    }
+    if (*p == ']') {
+        *pp = p + 1;
+        return 3;
+    }
+    if (pd_alpha((unsigned char)*p)) {
+        int is_end = (e - p >= 3 && memcmp(p, "end", 3) == 0);
+
+        while (p < e && !pdf_isws((unsigned char)*p) && !pdf_isdelim((unsigned char)*p))
+            p++;
+        *pp = p;
+        return is_end ? 4 : 5;
+    }
+    *pp = p + 1;
+    return 5;
+}
+
+static unsigned pd_be(const unsigned char *b, size_t n)
+{
+    unsigned v = 0;
+    size_t i;
+
+    for (i = 0; i < n && i < 4; i++)
+        v = (v << 8) | b[i];
+    return v;
+}
+
+/* UTF-16BE bytes -> code points. */
+static size_t pd_utf16(const unsigned char *b, size_t n, unsigned *cps, size_t cap)
+{
+    size_t i = 0, k = 0;
+
+    if (n == 1) {
+        cps[0] = b[0];
+        return 1;
+    }
+    while (i + 1 < n && k < cap) {
+        unsigned u = ((unsigned)b[i] << 8) | b[i + 1];
+
+        i += 2;
+        if (u >= 0xD800 && u < 0xDC00 && i + 1 < n) {
+            unsigned l = ((unsigned)b[i] << 8) | b[i + 1];
+
+            if (l >= 0xDC00 && l < 0xE000) {
+                u = 0x10000 + ((u - 0xD800) << 10) + (l - 0xDC00);
+                i += 2;
+            }
+        }
+        cps[k++] = u;
+    }
+    return k;
+}
+
+static void pdf_parse_cmap(PdFont *f, const char *s, size_t n)
+{
+    const char *p = s, *e = s + n;
+
+    for (;;) {
+        const char *q = pd_find(p, e, "begin");
+        unsigned char a[16], b[16], c[64];
+        size_t na, nb, nc;
+        int k;
+
+        if (!q)
+            break;
+        if (e - q >= 19 && memcmp(q, "begincodespacerange", 19) == 0) {
+            p = q + 19;
+            for (;;) {
+                k = pdf_cm_tok(&p, e, a, sizeof a, &na);
+                if (k == 0 || k == 4)
+                    break;
+                if (k == 1 && (int)na > f->nbytes_cs)
+                    f->nbytes_cs = (int)na;
+            }
+        } else if (e - q >= 11 && memcmp(q, "beginbfchar", 11) == 0) {
+            p = q + 11;
+            for (;;) {
+                unsigned cps[8];
+                size_t ncp;
+
+                k = pdf_cm_tok(&p, e, a, sizeof a, &na);
+                if (k == 0 || k == 4)
+                    break;
+                if (k != 1)
+                    continue;
+                k = pdf_cm_tok(&p, e, c, sizeof c, &nc);
+                if (k != 1)
+                    continue;
+                ncp = pd_utf16(c, nc, cps, 8);
+                if (pdf_cm_add(f, pd_be(a, na), pd_be(a, na), cps, ncp))
+                    return;
+            }
+        } else if (e - q >= 12 && memcmp(q, "beginbfrange", 12) == 0) {
+            p = q + 12;
+            for (;;) {
+                unsigned lo, hi, cps[8];
+                size_t ncp;
+
+                k = pdf_cm_tok(&p, e, a, sizeof a, &na);
+                if (k == 0 || k == 4)
+                    break;
+                if (k != 1)
+                    continue;
+                k = pdf_cm_tok(&p, e, b, sizeof b, &nb);
+                if (k != 1)
+                    continue;
+                lo = pd_be(a, na);
+                hi = pd_be(b, nb);
+                k = pdf_cm_tok(&p, e, c, sizeof c, &nc);
+                if (k == 1) {
+                    ncp = pd_utf16(c, nc, cps, 8);
+                    if (pdf_cm_add(f, lo, hi, cps, ncp))
+                        return;
+                } else if (k == 2) {
+                    unsigned code = lo;
+
+                    for (;;) {
+                        k = pdf_cm_tok(&p, e, c, sizeof c, &nc);
+                        if (k != 1)
+                            break;
+                        ncp = pd_utf16(c, nc, cps, 8);
+                        if (pdf_cm_add(f, code, code, cps, ncp))
+                            return;
+                        code++;
+                    }
+                } else if (k == 0 || k == 4) {
+                    break;
+                }
+            }
+        } else {
+            p = q + 5;
+        }
+    }
+    if (f->ncm)
+        qsort(f->cm, f->ncm, sizeof *f->cm, pdf_cm_cmp);
+}
+
+static size_t pdf_cm_lookup(const PdFont *f, unsigned code, char *out)
+{
+    size_t lo = 0, hi = f->ncm, k;
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (f->cm[mid].lo <= code)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (k = 1; k <= 4 && lo >= k; k++) {
+        const PdCm *c = &f->cm[lo - k];
+
+        if (code >= c->lo && code <= c->hi) {
+            size_t n = c->pfx_len;
+
+            if (n)
+                memcpy(out, f->pool + c->pfx_off, n);
+            n += utf8_encode(c->last + (code - c->lo), out + n);
+            return n;
+        }
+    }
+    return 0;
+}
+
+static double pdf_font_width(const PdFont *f, unsigned code)
+{
+    if (f->code2) {
+        size_t lo = 0, hi = f->ncw, k;
+
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+
+            if (f->cw[mid].lo <= code)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (k = 1; k <= 3 && lo >= k; k++)
+            if (code >= f->cw[lo - k].lo && code <= f->cw[lo - k].hi)
+                return f->cw[lo - k].w;
+        return f->dw;
+    }
+    return (code < 256 && f->w[code] >= 0) ? f->w[code] : f->dw;
+}
+
+static int pdf_cw_add(PdFont *f, unsigned lo, unsigned hi, double w)
+{
+    if (f->ncw == f->capcw) {
+        size_t nc = f->capcw ? f->capcw * 2 : 256;
+        PdCw *nw = (PdCw *)realloc(f->cw, nc * sizeof *nw);
+
+        if (!nw)
+            return -1;
+        f->cw = nw;
+        f->capcw = nc;
+    }
+    f->cw[f->ncw].lo = lo;
+    f->cw[f->ncw].hi = hi;
+    f->cw[f->ncw].w = w;
+    f->ncw++;
+    return 0;
+}
+
+static void pdf_font_encoding(PdfDoc *D, PdFont *f, PV d)
+{
+    PV e = pdf_deref(D, pv_dict_get(d, "Encoding")), diffs = pv_null();
+    char nm[40];
+    int base = 0;
+
+    if (pv_ok(e) && *e.p == '/') {
+        if (pv_name(e, nm, sizeof nm)) {
+            if (!strcmp(nm, "MacRomanEncoding"))
+                base = 1;
+            else if (!strcmp(nm, "StandardEncoding"))
+                base = 2;
+        }
+    } else if (pv_ok(e) && e.p + 1 < e.e && e.p[0] == '<') {
+        PV be = pdf_deref(D, pv_dict_get(e, "BaseEncoding"));
+
+        if (pv_ok(be) && pv_name(be, nm, sizeof nm)) {
+            if (!strcmp(nm, "MacRomanEncoding"))
+                base = 1;
+            else if (!strcmp(nm, "StandardEncoding"))
+                base = 2;
+        }
+        diffs = pdf_deref(D, pv_dict_get(e, "Differences"));
+    }
+    pd_base_encoding(f->enc, base);
+    if (pv_ok(diffs) && *diffs.p == '[') {
+        PV it = diffs;
+        long code = 0;
+
+        it.p++;
+        for (;;) {
+            it = pv_ws(it);
+            if (it.p >= it.e || *it.p == ']')
+                break;
+            if (*it.p == '/') {
+                if (pv_name(it, nm, sizeof nm) && code >= 0 && code < 256)
+                    f->enc[code] = pd_glyph_cp(nm);
+                code++;
+            } else {
+                long v;
+
+                if (pv_int(it, &v))
+                    code = v;
+            }
+            it = pv_skip(it);
+        }
+    }
+}
+
+static void pdf_font_widths(PdfDoc *D, PdFont *f, PV d, int is0)
+{
+    if (is0) {
+        PV df = pdf_deref(D, pv_dict_get(d, "DescendantFonts")), x, w;
+        double dwv;
+
+        if (!pv_ok(df) || *df.p != '[')
+            return;
+        x = df;
+        x.p++;
+        x = pdf_deref(D, pv_ws(x));
+        if (!pv_ok(x))
+            return;
+        w = pdf_deref(D, pv_dict_get(x, "DW"));
+        f->dw = (pv_ok(w) && pv_num(w, &dwv)) ? dwv : 1000;
+        w = pdf_deref(D, pv_dict_get(x, "W"));
+        if (pv_ok(w) && *w.p == '[') {
+            PV it = w;
+
+            it.p++;
+            for (;;) {
+                long c1;
+                double v;
+
+                it = pv_ws(it);
+                if (it.p >= it.e || *it.p == ']')
+                    break;
+                if (!pv_int(it, &c1))
+                    break;
+                it = pv_skip(it);
+                it = pv_ws(it);
+                if (it.p >= it.e)
+                    break;
+                if (*it.p == '[') {
+                    long c = c1;
+
+                    it.p++;
+                    for (;;) {
+                        it = pv_ws(it);
+                        if (it.p >= it.e || *it.p == ']') {
+                            it.p++;
+                            break;
+                        }
+                        if (pv_num(it, &v))
+                            pdf_cw_add(f, (unsigned)c, (unsigned)c, v);
+                        c++;
+                        it = pv_skip(it);
+                    }
+                } else {
+                    long c2;
+
+                    if (!pv_int(it, &c2))
+                        break;
+                    it = pv_skip(it);
+                    it = pv_ws(it);
+                    if (pv_num(it, &v))
+                        pdf_cw_add(f, (unsigned)c1, (unsigned)c2, v);
+                    it = pv_skip(it);
+                }
+            }
+            if (f->ncw)
+                qsort(f->cw, f->ncw, sizeof *f->cw, pdf_cw_cmp);
+        }
+    } else {
+        PV fc = pdf_deref(D, pv_dict_get(d, "FirstChar"));
+        PV ws = pdf_deref(D, pv_dict_get(d, "Widths"));
+        PV fd = pdf_deref(D, pv_dict_get(d, "FontDescriptor"));
+        long first = 0;
+        double mw;
+
+        if (pv_ok(fd)) {
+            PV m = pdf_deref(D, pv_dict_get(fd, "MissingWidth"));
+
+            if (pv_ok(m) && pv_num(m, &mw) && mw > 0)
+                f->dw = mw;
+        }
+        if (pv_ok(fc))
+            pv_int(fc, &first);
+        if (pv_ok(ws) && *ws.p == '[') {
+            PV it = ws;
+            long c = first;
+
+            it.p++;
+            for (;;) {
+                double v;
+                PV el;
+
+                it = pv_ws(it);
+                if (it.p >= it.e || *it.p == ']')
+                    break;
+                el = pdf_deref(D, it);
+                if (pv_ok(el) && pv_num(el, &v) && c >= 0 && c < 256)
+                    f->w[c] = v;
+                c++;
+                it = pv_skip(it);
+            }
+        }
+    }
+}
+
+static PdFont *pdf_font_load(PdfDoc *D, PV fobj)
+{
+    PdFont *f = (PdFont *)calloc(1, sizeof *f);
+    PV d = pv_ws(fobj), t, tu;
+    char nm[32];
+    int is0, i;
+
+    if (!f)
+        return NULL;
+    f->key = fobj.p;
+    f->dw = 500;
+    for (i = 0; i < 256; i++)
+        f->w[i] = -1;
+    t = pv_dict_get(d, "Subtype");
+    is0 = pv_ok(t) && pv_name(t, nm, sizeof nm) && strcmp(nm, "Type0") == 0;
+    f->code2 = is0;
+    tu = pdf_deref(D, pv_dict_get(d, "ToUnicode"));
+    if (pv_ok(tu)) {
+        PdBuf cm = { NULL, 0, 0 };
+
+        if (pdf_stream(D, tu, &cm) == 0 && cm.n)
+            pdf_parse_cmap(f, cm.p, cm.n);
+        free(cm.p);
+    }
+    if (!is0)
+        pdf_font_encoding(D, f, d);
+    else if (!f->ncm)
+        f->undecodable = 1;
+    if (f->ncm && f->nbytes_cs)
+        f->code2 = f->nbytes_cs >= 2;
+    pdf_font_widths(D, f, d, is0);
+    return f;
+}
+
+static void pdf_font_free(PdFont *f)
+{
+    if (!f)
+        return;
+    free(f->cm);
+    free(f->pool);
+    free(f->cw);
+    free(f);
+}
+
+/* ---------- content streams ---------- */
+
+typedef struct {
+    double fsize, tc, tw, th, tl;
+    PdFont *font;
+} PdTS;
+
+typedef struct {
+    PdfDoc *D;
+    PdBuf *out;
+    PdFont **fonts;
+    size_t nfonts, capfonts;
+    PdTS ts, stk[32];
+    int sp;
+    double tm[6], tlm[6];
+    int have_last, pend, started, depth, oom;
+    double last_x, last_y, prev_gap;
+    int dry, in_head;                   /* dry: first pass, only measures    */
+    double body, cur_eff;               /* body text size; size of this run  */
+    struct { double key, w; } hist[48];
+    int nhist;
+} PdfCtx;
+
+typedef struct {
+    int type;                           /* 1 number 2 string 3 name 4 array 5 other */
+    double num;
+    const char *s, *e;
+} PdOp;
+
+static PdFont *pdf_get_font(PdfCtx *c, PV res, const char *name)
+{
+    PV fd = pdf_deref(c->D, pv_dict_get(res, "Font")), fv, fo;
+    size_t i;
+    PdFont *f;
+
+    if (!pv_ok(fd))
+        return NULL;
+    fv = pv_dict_get(fd, name);
+    fo = pdf_deref(c->D, fv);
+    if (!pv_ok(fo))
+        return NULL;
+    for (i = 0; i < c->nfonts; i++)
+        if (c->fonts[i]->key == fo.p)
+            return c->fonts[i];
+    f = pdf_font_load(c->D, fo);
+    if (!f) {
+        c->oom = 1;
+        return NULL;
+    }
+    if (c->nfonts == c->capfonts) {
+        size_t nc = c->capfonts ? c->capfonts * 2 : 16;
+        PdFont **nf = (PdFont **)realloc(c->fonts, nc * sizeof *nf);
+
+        if (!nf) {
+            pdf_font_free(f);
+            c->oom = 1;
+            return NULL;
+        }
+        c->fonts = nf;
+        c->capfonts = nc;
+    }
+    c->fonts[c->nfonts++] = f;
+    return f;
+}
+
+/* Text (UTF-8) of one character; pending separators are written first. */
+static void pdf_put(PdfCtx *c, const char *u, size_t n)
+{
+    PdBuf *o = c->out;
+
+    int is_head;
+
+    if (n == 0)
+        return;
+    if ((n == 1 && (u[0] == ' ' || (unsigned char)u[0] < 0x20)) ||
+        (n == 2 && (unsigned char)u[0] == 0xC2 && (unsigned char)u[1] == 0xA0)) {
+        if (!c->dry && c->pend < 1)
+            c->pend = 1;
+        return;
+    }
+    if (c->dry) {                                       /* size histogram */
+        double key = floor(c->cur_eff * 2 + 0.5) / 2;
+        int i;
+
+        for (i = 0; i < c->nhist; i++)
+            if (c->hist[i].key == key)
+                break;
+        if (i == c->nhist) {
+            if (c->nhist == 48)
+                return;
+            c->hist[c->nhist].key = key;
+            c->hist[c->nhist].w = 0;
+            c->nhist++;
+        }
+        c->hist[i].w += 1;
+        return;
+    }
+    is_head = c->body > 0 && c->cur_eff >= 1.15 * c->body;
+    if (is_head != c->in_head && c->started)
+        c->pend = 3;
+    else if (is_head && c->pend > 2)
+        c->pend = 2;                                    /* wrapped heading */
+    if (c->started && c->pend) {
+        if (c->pend >= 3) {
+            if (pd_put(o, "\n\n", 2))
+                c->oom = 1;
+        } else if (c->pend == 2) {
+            char last = o->n ? o->p[o->n - 1] : 0;
+            char prev = o->n > 1 ? o->p[o->n - 2] : 0;
+
+            if (last == '-' && (pd_alpha((unsigned char)prev) || (unsigned char)prev >= 0x80) &&
+                (((unsigned char)u[0] >= 'a' && (unsigned char)u[0] <= 'z') ||
+                 ((unsigned char)u[0] >= 0xC3 && (unsigned char)u[0] <= 0xC5)))
+                o->n--, o->p[o->n] = 0;                 /* inter-\nnet */
+            else if (pd_putc(o, ' '))
+                c->oom = 1;
+        } else if (o->n && o->p[o->n - 1] != ' ' && o->p[o->n - 1] != '\n') {
+            if (pd_putc(o, ' '))
+                c->oom = 1;
+        }
+    }
+    if (is_head && !c->in_head && pd_put(o, "\x01H ", 3))
+        c->oom = 1;
+    c->in_head = is_head;
+    c->pend = 0;
+    c->started = 1;
+    if (pd_put(o, u, n))
+        c->oom = 1;
+}
+
+/* Called at the start of every text-showing operator: compares the current
+ * text position with the end of the previous text. */
+static void pdf_begin_run(PdfCtx *c)
+{
+    double eff = c->ts.fsize * sqrt(c->tm[2] * c->tm[2] + c->tm[3] * c->tm[3]);
+    double x = c->tm[4], y = c->tm[5], dy;
+
+    if (eff <= 0)
+        eff = c->ts.fsize > 0 ? c->ts.fsize : 10;
+    c->cur_eff = eff;
+    if (!c->have_last)
+        return;
+    dy = c->last_y - y;
+    if (fabs(dy) <= 0.5 * eff) {
+        double gap = x - c->last_x;
+
+        if (gap > 0.17 * eff || gap < -eff)
+            if (c->pend < 1)
+                c->pend = 1;
+    } else if (dy > 0) {                                /* next line down */
+        if ((c->prev_gap > 0 && dy > 1.45 * c->prev_gap) || dy > 2.2 * eff) {
+            c->pend = 3;
+        } else {
+            if (c->pend < 2)
+                c->pend = 2;
+            c->prev_gap = dy;
+        }
+    } else if (dy < -eff) {                             /* back up: column */
+        c->pend = 3;
+    } else if (c->pend < 1) {
+        c->pend = 1;
+    }
+}
+
+static void pdf_show(PdfCtx *c, const char *bytes, size_t n)
+{
+    const PdFont *f = c->ts.font;
+    const unsigned char *b = (const unsigned char *)bytes;
+    size_t i = 0;
+
+    if (!f || f->undecodable)
+        return;
+    while (i < n) {
+        unsigned code;
+        char u[64];
+        size_t ul = 0;
+        double w;
+
+        if (f->code2 && i + 1 < n) {
+            code = ((unsigned)b[i] << 8) | b[i + 1];
+            i += 2;
+        } else {
+            code = b[i++];
+        }
+        if (f->ncm)
+            ul = pdf_cm_lookup(f, code, u);
+        if (!ul && !f->code2 && code < 256 && f->enc[code])
+            ul = utf8_encode(f->enc[code], u);
+        if (ul)
+            pdf_put(c, u, ul);
+        w = pdf_font_width(f, code) / 1000.0 * c->ts.fsize + c->ts.tc;
+        if (!f->code2 && code == 32)
+            w += c->ts.tw;
+        w *= c->ts.th;
+        c->tm[4] += w * c->tm[0];
+        c->tm[5] += w * c->tm[1];
+        c->last_x = c->tm[4];
+        c->last_y = c->tm[5];
+        c->have_last = 1;
+    }
+}
+
+static void pdf_show_op(PdfCtx *c, const PdOp *o)
+{
+    PdBuf sb = { NULL, 0, 0 };
+
+    pdf_begin_run(c);
+    if (o->type == 2) {
+        pdf_str_decode(o->s, o->e, &sb);
+        pdf_show(c, sb.p, sb.n);
+    } else if (o->type == 4) {
+        PV it;
+
+        it.p = o->s;
+        it.e = o->e;
+        for (;;) {
+            it = pv_ws(it);
+            if (it.p >= it.e)
+                break;
+            if (*it.p == '(' || *it.p == '<') {
+                sb.n = 0;
+                if (sb.p)
+                    sb.p[0] = 0;
+                pdf_str_decode(it.p, it.e, &sb);
+                pdf_show(c, sb.p, sb.n);
+            } else {
+                double v;
+
+                if (pv_num(it, &v)) {
+                    double adj = -v / 1000.0 * c->ts.fsize * c->ts.th;
+
+                    c->tm[4] += adj * c->tm[0];
+                    c->tm[5] += adj * c->tm[1];
+                    c->last_x = c->tm[4];
+                    c->last_y = c->tm[5];
+                    if (v < -170 && c->pend < 1)
+                        c->pend = 1;
+                }
+            }
+            it = pv_skip(it);
+        }
+    }
+    free(sb.p);
+}
+
+static void pdf_td(PdfCtx *c, double tx, double ty)
+{
+    c->tlm[4] += tx * c->tlm[0] + ty * c->tlm[2];
+    c->tlm[5] += tx * c->tlm[1] + ty * c->tlm[3];
+    memcpy(c->tm, c->tlm, sizeof c->tm);
+}
+
+static void pdf_ident(double *m)
+{
+    m[0] = 1; m[1] = 0; m[2] = 0; m[3] = 1; m[4] = 0; m[5] = 0;
+}
+
+static void pdf_run(PdfCtx *c, const char *s, size_t n, PV res);
+
+static void pdf_do(PdfCtx *c, PV res, const PdOp *o)
+{
+    char nm[48];
+    PV xd = pdf_deref(c->D, pv_dict_get(res, "XObject")), xo, d, t, xr;
+    size_t l = (size_t)(o->e - o->s);
+    PdBuf st = { NULL, 0, 0 };
+    PdTS save;
+    double sm[6], sl[6];
+
+    if (c->depth >= 5 || !pv_ok(xd) || l == 0 || l >= sizeof nm)
+        return;
+    memcpy(nm, o->s, l);
+    nm[l] = 0;
+    xo = pdf_deref(c->D, pv_dict_get(xd, nm));
+    if (!pv_ok(xo))
+        return;
+    d = xo;
+    t = pv_dict_get(d, "Subtype");
+    if (!pv_ok(t) || !pv_is_name(t, "Form"))
+        return;
+    if (pdf_stream(c->D, xo, &st) || st.n == 0) {
+        free(st.p);
+        return;
+    }
+    xr = pdf_deref(c->D, pv_dict_get(d, "Resources"));
+    save = c->ts;
+    memcpy(sm, c->tm, sizeof sm);
+    memcpy(sl, c->tlm, sizeof sl);
+    c->depth++;
+    pdf_run(c, st.p, st.n, pv_ok(xr) ? xr : res);
+    c->depth--;
+    c->ts = save;
+    memcpy(c->tm, sm, sizeof sm);
+    memcpy(c->tlm, sl, sizeof sl);
+    free(st.p);
+}
+
+static void pdf_run(PdfCtx *c, const char *s, size_t n, PV res)
+{
+    const char *p = s, *e = s + n;
+    PdOp a[24];
+    int na = 0;
+
+    while (p < e && !c->oom) {
+        unsigned char ch;
+        PdOp o;
+        int push = 1;
+
+        while (p < e && pdf_isws((unsigned char)*p))
+            p++;
+        if (p >= e)
+            break;
+        ch = (unsigned char)*p;
+        memset(&o, 0, sizeof o);
+        if (ch == '%') {
+            while (p < e && *p != '\n' && *p != '\r')
+                p++;
+            continue;
+        }
+        if (ch == '(' || (ch == '<' && !(p + 1 < e && p[1] == '<'))) {
+            PV v;
+
+            v.p = p;
+            v.e = e;
+            v = pv_skip(v);
+            o.type = 2;
+            o.s = p;
+            o.e = v.p;
+            p = v.p;
+        } else if (ch == '<') {
+            PV v;
+
+            v.p = p;
+            v.e = e;
+            v = pv_skip(v);
+            o.type = 5;
+            p = v.p;
+        } else if (ch == '[') {
+            PV v;
+
+            v.p = p;
+            v.e = e;
+            v = pv_skip(v);
+            o.type = 4;
+            o.s = p + 1;
+            o.e = (v.p > p + 1 && v.p[-1] == ']') ? v.p - 1 : v.p;
+            p = v.p;
+        } else if (ch == '/') {
+            const char *q = p + 1;
+
+            while (q < e && !pdf_isws((unsigned char)*q) && !pdf_isdelim((unsigned char)*q))
+                q++;
+            o.type = 3;
+            o.s = p + 1;
+            o.e = q;
+            p = q;
+        } else if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.') {
+            PV v;
+            const char *q = p;
+
+            v.p = p;
+            v.e = e;
+            while (q < e && !pdf_isws((unsigned char)*q) && !pdf_isdelim((unsigned char)*q))
+                q++;
+            if (pv_num(v, &o.num))
+                o.type = 1;
+            else
+                push = 0;
+            p = q;
+        } else if (ch == ']' || ch == ')' || ch == '>' || ch == '{' || ch == '}') {
+            p++;
+            continue;
+        } else {
+            char op[8];
+            size_t l = 0;
+            const char *q = p;
+
+            while (q < e && !pdf_isws((unsigned char)*q) && !pdf_isdelim((unsigned char)*q)) {
+                if (l < sizeof op - 1)
+                    op[l++] = *q;
+                q++;
+            }
+            op[l] = 0;
+            p = q;
+            if (l == 0)
+                p++;
+            if (!strcmp(op, "Tj")) {
+                if (na >= 1) pdf_show_op(c, &a[na - 1]);
+            } else if (!strcmp(op, "TJ")) {
+                if (na >= 1) pdf_show_op(c, &a[na - 1]);
+            } else if (!strcmp(op, "Td")) {
+                if (na >= 2 && a[na - 2].type == 1 && a[na - 1].type == 1)
+                    pdf_td(c, a[na - 2].num, a[na - 1].num);
+            } else if (!strcmp(op, "TD")) {
+                if (na >= 2 && a[na - 2].type == 1 && a[na - 1].type == 1) {
+                    c->ts.tl = -a[na - 1].num;
+                    pdf_td(c, a[na - 2].num, a[na - 1].num);
+                }
+            } else if (!strcmp(op, "Tm")) {
+                if (na >= 6) {
+                    int k;
+
+                    for (k = 0; k < 6; k++)
+                        c->tm[k] = c->tlm[k] = a[na - 6 + k].num;
+                }
+            } else if (!strcmp(op, "T*")) {
+                pdf_td(c, 0, -c->ts.tl);
+            } else if (!strcmp(op, "Tf")) {
+                if (na >= 2 && a[na - 2].type == 3 && a[na - 1].type == 1) {
+                    char nm[48];
+                    size_t nl = (size_t)(a[na - 2].e - a[na - 2].s);
+
+                    if (nl < sizeof nm) {
+                        memcpy(nm, a[na - 2].s, nl);
+                        nm[nl] = 0;
+                        c->ts.font = pdf_get_font(c, res, nm);
+                    } else {
+                        c->ts.font = NULL;
+                    }
+                    c->ts.fsize = a[na - 1].num;
+                }
+            } else if (!strcmp(op, "BT")) {
+                pdf_ident(c->tm);
+                pdf_ident(c->tlm);
+            } else if (!strcmp(op, "'")) {
+                pdf_td(c, 0, -c->ts.tl);
+                if (na >= 1) pdf_show_op(c, &a[na - 1]);
+            } else if (!strcmp(op, "\"")) {
+                if (na >= 3) {
+                    c->ts.tw = a[na - 3].num;
+                    c->ts.tc = a[na - 2].num;
+                }
+                pdf_td(c, 0, -c->ts.tl);
+                if (na >= 1) pdf_show_op(c, &a[na - 1]);
+            } else if (!strcmp(op, "TL")) {
+                if (na >= 1) c->ts.tl = a[na - 1].num;
+            } else if (!strcmp(op, "Tc")) {
+                if (na >= 1) c->ts.tc = a[na - 1].num;
+            } else if (!strcmp(op, "Tw")) {
+                if (na >= 1) c->ts.tw = a[na - 1].num;
+            } else if (!strcmp(op, "Tz")) {
+                if (na >= 1) c->ts.th = a[na - 1].num / 100.0;
+            } else if (!strcmp(op, "q")) {
+                if (c->sp < 32) c->stk[c->sp++] = c->ts;
+            } else if (!strcmp(op, "Q")) {
+                if (c->sp > 0) c->ts = c->stk[--c->sp];
+            } else if (!strcmp(op, "Do")) {
+                if (na >= 1 && a[na - 1].type == 3) pdf_do(c, res, &a[na - 1]);
+            } else if (!strcmp(op, "BI")) {                     /* inline image */
+                const char *q2 = p;
+
+                for (;;) {
+                    q2 = pd_find(q2, e, "EI");
+                    if (!q2) {
+                        q2 = e;
+                        break;
+                    }
+                    if (pdf_isws((unsigned char)q2[-1]) &&
+                        (q2 + 2 >= e || pdf_isws((unsigned char)q2[2]))) {
+                        q2 += 2;
+                        break;
+                    }
+                    q2 += 2;
+                }
+                p = q2;
+            }
+            na = 0;
+            continue;
+        }
+        if (push) {
+            if (na == 24) {
+                memmove(a, a + 1, 23 * sizeof a[0]);
+                na = 23;
+            }
+            a[na++] = o;
+        }
+    }
+}
+
+static void pdf_page_reset(PdfCtx *c)
+{
+    memset(&c->ts, 0, sizeof c->ts);
+    c->ts.th = 1;
+    c->sp = 0;
+    pdf_ident(c->tm);
+    pdf_ident(c->tlm);
+    c->have_last = 0;
+    c->pend = 0;
+    c->started = 0;
+    c->prev_gap = 0;
+    c->in_head = 0;
+    c->last_x = c->last_y = 0;
+}
+
+static int pdf_run_pages(PdfCtx *C, PdfPages *P)
+{
+    PdfDoc *D = C->D;
+    size_t i;
+
+    for (i = 0; i < P->n && !C->oom; i++) {
+        PV res = pdf_deref(D, P->v[i].res), ct;
+
+        if (!C->dry && pd_put(C->out, "\n\n\x01P\n\n", 6))
+            return -1;
+        pdf_page_reset(C);
+        ct = pdf_deref(D, pv_dict_get(P->v[i].page, "Contents"));
+        if (!pv_ok(ct))
+            continue;
+        if (*ct.p == '[') {
+            PV it = ct;
+
+            it.p++;
+            for (;;) {
+                PV so;
+                PdBuf st = { NULL, 0, 0 };
+
+                it = pv_ws(it);
+                if (it.p >= it.e || *it.p == ']')
+                    break;
+                so = pdf_deref(D, it);
+                if (pv_ok(so) && pdf_stream(D, so, &st) == 0 && st.n)
+                    pdf_run(C, st.p, st.n, res);
+                free(st.p);
+                it = pv_skip(it);
+            }
+        } else {
+            PdBuf st = { NULL, 0, 0 };
+
+            if (pdf_stream(D, ct, &st) == 0 && st.n)
+                pdf_run(C, st.p, st.n, res);
+            free(st.p);
+        }
+    }
+    return 0;
+}
+
+/* Text of the PDF in data[0..len): paragraphs separated by blank lines and
+ * every page started by a line "\x01P". Returns 0 or -1 (not a PDF,
+ * encrypted, no pages, out of memory). */
+static int pd_pdf_to_text(const char *data, size_t len, PdBuf *out)
+{
+    PdfDoc D;
+    PdfPages P;
+    PdfCtx C;
+    size_t k;
+    int rc = -1;
+    const char *hdr, *enc;
+
+    memset(&D, 0, sizeof D);
+    memset(&P, 0, sizeof P);
+    memset(&C, 0, sizeof C);
+    D.d = data;
+    D.n = len;
+    hdr = pd_find(data, data + (len < 1024 ? len : 1024), "%PDF-");
+    if (!hdr)
+        return -1;
+    enc = pd_find(data, data + len, "/Encrypt");
+    if (enc) {
+        PV v;
+
+        v.p = enc + 8;
+        v.e = data + len;
+        v = pv_ws(v);
+        if (v.p < v.e && ((*v.p >= '0' && *v.p <= '9') || *v.p == '<'))
+            return -1;                                  /* encrypted */
+    }
+    if (pdf_scan(&D))
+        goto done;
+    if (D.nent)
+        qsort(D.ent, D.nent, sizeof *D.ent, pdf_ent_cmp);
+    D.nsorted = D.nent;
+    if (pdf_unpack_objstm(&D))
+        goto done;
+    if (pdf_pages(&D, &P) || P.n == 0)
+        goto done;
+
+    C.D = &D;
+    C.out = out;
+    C.dry = 1;                                          /* pass 1: sizes */
+    if (pdf_run_pages(&C, &P))
+        goto done;
+    {
+        int bi = -1, j;
+
+        for (j = 0; j < C.nhist; j++)
+            if (bi < 0 || C.hist[j].w > C.hist[bi].w)
+                bi = j;
+        C.body = bi >= 0 ? C.hist[bi].key : 0;
+    }
+    C.dry = 0;                                          /* pass 2: text  */
+    if (pdf_run_pages(&C, &P))
+        goto done;
+    rc = C.oom ? -1 : 0;
+done:
+    for (k = 0; k < C.nfonts; k++)
+        pdf_font_free(C.fonts[k]);
+    free(C.fonts);
+    for (k = 0; k < D.nostm; k++)
+        free(D.ostm_p[k]);
+    free(D.ostm_p);
+    free(D.ostm_n);
+    free(D.ent);
+    free(P.v);
+    return rc;
+}
+
+char *phrase_pdf_text(const void *data, size_t len, size_t *out_len)
+{
+    PdBuf b = { NULL, 0, 0 };
+    size_t i, k = 0;
+
+    if (out_len)
+        *out_len = 0;
+    if (!data || pd_pdf_to_text((const char *)data, len, &b)) {
+        free(b.p);
+        return NULL;
+    }
+    if (!b.p) {
+        b.p = (char *)malloc(1);
+        if (!b.p)
+            return NULL;
+        b.n = 0;
+    }
+    for (i = 0; i < b.n; i++) {                         /* "\x01P" -> form feed */
+        if (b.p[i] == 1 && i + 1 < b.n && b.p[i + 1] == 'P') {
+            b.p[k++] = '\f';
+            i++;
+        } else {
+            b.p[k++] = b.p[i];
+        }
+    }
+    b.p[k] = 0;
+    if (out_len)
+        *out_len = k;
+    return b.p;
+}
+
+static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
+                                  size_t max_words, size_t min_words,
+                                  int flags)
 {
     PdCtx c;
     PdOut o;
     PdBuf conv = { NULL, 0, 0 };
-    size_t len;
-    int ok, html;
+    int ok, html, pdf;
 
     if (count)
         *count = 0;
@@ -8036,14 +10522,24 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
     if (min_words > max_words)
         min_words = max_words;
 
-    len = strlen(text);
     memset(&c, 0, sizeof c);
     memset(&o, 0, sizeof o);
     c.keep_code = (flags & PHRASE_DOC_KEEP_CODE) != 0;
-    html = (flags & PHRASE_DOC_HTML) ||
+    pdf = (flags & PHRASE_DOC_PDF) ||
+          (len >= 5 && memcmp(text, "%PDF-", 5) == 0);
+    html = !pdf && ((flags & PHRASE_DOC_HTML) ||
            (!(flags & (PHRASE_DOC_MARKDOWN | PHRASE_DOC_PLAIN)) &&
-            pd_looks_html(text, len));
-    if (html) {
+            pd_looks_html(text, len)));
+    if (pdf) {
+        if (pd_pdf_to_text(text, len, &conv)) {
+            free(conv.p);
+            return NULL;
+        }
+        c.html = 1;                     /* marked text, like HTML's */
+        c.src = conv.p ? conv.p : "";
+        c.src_len = conv.n;
+        c.md = 0;
+    } else if (html) {
         if (pd_html_to_text(text, len, flags, &conv, &c.marks, &c.nmarks)) {
             free(conv.p);
             return NULL;
@@ -8059,8 +10555,8 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
     else
         c.md = pd_looks_markdown(text, len);
 
-    ok = html ? pd_scan(&c, conv.p ? conv.p : "", conv.n)
-              : pd_scan(&c, text, len);
+    ok = (html || pdf) ? pd_scan(&c, conv.p ? conv.p : "", conv.n)
+                       : pd_scan(&c, text, len);
     free(conv.p);
     if (ok || pd_pack(&c, &o, max_words, min_words, flags)) {
         size_t i;
@@ -8083,6 +10579,28 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
     if (count)
         *count = o.n;
     return o.v;
+}
+
+PhraseChunk *phrase_document_split(const char *text, size_t *count,
+                                   size_t max_words, size_t min_words,
+                                   int flags)
+{
+    if (count)
+        *count = 0;
+    if (!text)
+        return NULL;
+    return pd_split_impl(text, strlen(text), count, max_words, min_words, flags);
+}
+
+PhraseChunk *phrase_document_split_buffer(const void *data, size_t len,
+                                          size_t *count, size_t max_words,
+                                          size_t min_words, int flags)
+{
+    if (count)
+        *count = 0;
+    if (!data)
+        return NULL;
+    return pd_split_impl((const char *)data, len, count, max_words, min_words, flags);
 }
 
 PhraseChunk *phrase_document_split_file(const char *path, size_t *count,
@@ -8133,7 +10651,7 @@ PhraseChunk *phrase_document_split_file(const char *path, size_t *count,
             return NULL;
     }
     buf[n] = 0;
-    r = phrase_document_split(buf, count, max_words, min_words, flags);
+    r = phrase_document_split_buffer(buf, n, count, max_words, min_words, flags);
     free(buf);
     return r;
 }
