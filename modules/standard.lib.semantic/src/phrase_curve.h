@@ -634,6 +634,12 @@ typedef struct {
 #define PHRASE_DOC_OVERLAP         0x10  /* when a long paragraph is cut, the*/
                                          /* last sentence of a passage also  */
                                          /* opens the next one               */
+#define PHRASE_DOC_HTML            0x20  /* force HTML (a web page); it is   */
+                                         /* also detected: a document that   */
+                                         /* starts with a tag such as        */
+                                         /* <!doctype html>, <html>, <p>...  */
+#define PHRASE_DOC_HTML_ALL        0x40  /* HTML: keep <nav> <aside> <footer>*/
+                                         /* and the part outside <main>      */
 
 #define PHRASE_DOC_DEFAULT_MAX_WORDS 48  /* used when max_words == 0         */
 #define PHRASE_DOC_DEFAULT_MIN_WORDS 8   /* used when min_words == 0         */
@@ -662,6 +668,19 @@ typedef struct {
  *     kept. In plain text only rules (--- === ***), block quote marks (>),
  *     list markers and URLs are treated specially (URLs are dropped in both,
  *     since they would only become unknown words);
+ *   - HTML (a web page, UTF-8; detected, or forced with PHRASE_DOC_HTML):
+ *     the text is extracted first. <title> becomes the first heading;
+ *     h1..h6 become headings; p, div, section, li, tr, blockquote ... are
+ *     paragraph breaks and every <li> is its own unit; <br> is a line break
+ *     inside a paragraph, <hr> a section break. Dropped with their content:
+ *     script, style, head, svg, iframe, noscript, template, canvas, select,
+ *     button, <pre> (unless KEEP_CODE) and, unless PHRASE_DOC_HTML_ALL, nav,
+ *     aside and footer; and when the page has a <main>, only that is read
+ *     (PHRASE_DOC_HTML_ALL reads the whole body). Comments are ignored and
+ *     entities (&amp; &eacute; &#8217; &#x2019; ...) are decoded. `offset`,
+ *     `length` and `line` refer to the original HTML source. Other charsets
+ *     (windows-1250, ISO-8859-x) must be converted to UTF-8 first; fetching
+ *     the page is up to the caller (the library only gets the bytes).
  *   - sentences end at . ! ? … ؟ 。 followed by a blank, except after an
  *     initial, a common abbreviation (Dr, Mr, Prof, vs, nr, ...) or before a
  *     lowercase letter.
@@ -672,7 +691,8 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
                                    size_t max_words, size_t min_words,
                                    int flags);
 
-/* Reads the whole file `path` and calls phrase_document_split() on it.
+/* Reads the whole file `path` (a .txt, .md or .html file) and calls
+ * phrase_document_split() on it.
  * NULL if the file cannot be read or on out of memory. */
 PhraseChunk *phrase_document_split_file(const char *path, size_t *count,
                                         size_t max_words, size_t min_words,

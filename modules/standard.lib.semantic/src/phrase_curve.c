@@ -6551,6 +6551,8 @@ typedef struct {
     const char *head;       /* nearest heading (owned by PdCtx), or NULL   */
 } PdBlock;
 
+typedef struct { size_t conv, src; } PdMark;  /* converted pos -> source pos */
+
 typedef struct {
     PdBlock *b;   size_t nb, capb;
     char   **heads; size_t nh, caph;
@@ -6559,6 +6561,10 @@ typedef struct {
     size_t   sec;
     const char *head;
     int      md, keep_code;
+    int      html;                     /* text comes from pd_html_to_text() */
+    const char *src; size_t src_len;   /* the original document (html)      */
+    PdMark  *marks; size_t nmarks;     /* offset map (html)                 */
+    size_t   lc_off, lc_line;          /* line-number cursor (html)         */
 } PdCtx;
 
 typedef struct { PhraseChunk *v; size_t n, cap; } PdOut;
@@ -6866,6 +6872,497 @@ static int pd_has_closing(const char *p, const char *end)
     return 0;
 }
 
+/* ---------- HTML -> text ---------- */
+/*
+ * pd_html_to_text() turns a web page into a text with the structure the
+ * scanner understands: paragraphs separated by blank lines, and lines that
+ * start with a control character as structure marks (cannot occur in real
+ * text, which has its control characters turned into blanks):
+ *     "\x01H title"   heading        "\x01L item"   list item
+ *     "\x01R"         horizontal rule (new section)
+ * The text of <script>, <style>, <head>, <svg>, <iframe>, <select>, <button>,
+ * <noscript>, <template>, <canvas> ..., of <pre> (unless
+ * PHRASE_DOC_KEEP_CODE) and, unless PHRASE_DOC_HTML_ALL, of <nav>, <aside>
+ * and <footer> is dropped. Unless PHRASE_DOC_HTML_ALL, when the page has a
+ * <main> only its content is converted. <title> becomes the first heading.
+ * Entities are decoded.
+ * Checkpoints (converted position -> source position) are recorded at every
+ * break of the text so that offsets can be reported in the original page.
+ */
+
+typedef struct {
+    PdBuf   out;
+    PdMark *mk;
+    size_t  nmk, capmk;
+    int     pend, sp, gap, in_head;
+    const char *prefix;
+} PdH;
+
+static const char *const PD_H_SKIP[] = {
+    "script", "style", "noscript", "svg", "template", "head", "iframe",
+    "canvas", "select", "button", "object", "embed", "math", NULL
+};
+static const char *const PD_H_CHROME[] = { "nav", "aside", "footer", NULL };
+static const char *const PD_H_BLOCK[] = {
+    "p", "div", "section", "article", "main", "header", "blockquote", "ul",
+    "ol", "dl", "dd", "dt", "table", "thead", "tbody", "tfoot", "tr", "caption",
+    "figure", "figcaption", "address", "fieldset", "details", "summary",
+    "form", "body", "html", "center", "pre", NULL
+};
+
+static const struct { const char *n; unsigned cp; } PD_ENT[] = {
+    {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''},
+    {"nbsp", 0xA0}, {"hellip", 0x2026}, {"mdash", 0x2014}, {"ndash", 0x2013},
+    {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201C}, {"rdquo", 0x201D},
+    {"laquo", 0xAB}, {"raquo", 0xBB}, {"bull", 0x2022}, {"copy", 0xA9},
+    {"reg", 0xAE}, {"trade", 0x2122}, {"euro", 0x20AC}, {"szlig", 0xDF},
+    {"Agrave", 0xC0}, {"Aacute", 0xC1}, {"Acirc", 0xC2}, {"Atilde", 0xC3},
+    {"Auml", 0xC4}, {"Aring", 0xC5}, {"Ccedil", 0xC7}, {"Egrave", 0xC8},
+    {"Eacute", 0xC9}, {"Ecirc", 0xCA}, {"Euml", 0xCB}, {"Igrave", 0xCC},
+    {"Iacute", 0xCD}, {"Icirc", 0xCE}, {"Iuml", 0xCF}, {"Ntilde", 0xD1},
+    {"Ograve", 0xD2}, {"Oacute", 0xD3}, {"Ocirc", 0xD4}, {"Otilde", 0xD5},
+    {"Ouml", 0xD6}, {"Oslash", 0xD8}, {"Ugrave", 0xD9}, {"Uacute", 0xDA},
+    {"Ucirc", 0xDB}, {"Uuml", 0xDC}, {"Yacute", 0xDD}, {"Abreve", 0x102},
+    {"Ccaron", 0x10C}, {"Scedil", 0x15E}, {"Scaron", 0x160}, {"Tcedil", 0x162},
+    {"Zcaron", 0x17D}, {NULL, 0}
+};
+
+static unsigned pd_ent_cp(const char *nm)
+{
+    size_t k;
+    char up[12];
+
+    for (k = 0; PD_ENT[k].n; k++)
+        if (strcmp(PD_ENT[k].n, nm) == 0)
+            return PD_ENT[k].cp;
+    if (nm[0] >= 'a' && nm[0] <= 'z' && strlen(nm) < sizeof up) {
+        strcpy(up, nm);                             /* eacute <- Eacute + 32 */
+        up[0] = (char)(up[0] - 32);
+        for (k = 0; PD_ENT[k].n; k++)
+            if (PD_ENT[k].cp >= 0xC0 && PD_ENT[k].cp < 0x200 &&
+                strcmp(PD_ENT[k].n, up) == 0)
+                return PD_ENT[k].cp + (PD_ENT[k].cp < 0x100 ? 32u : 1u);
+    }
+    return 0;
+}
+
+/* Decodes the entity at h[i] ('&'); returns the source bytes it uses (0 = not
+ * an entity), the UTF-8 result in out[0..*olen). */
+static size_t pd_entity(const char *h, size_t i, size_t to, char *out, size_t *olen)
+{
+    size_t j = i + 1;
+    unsigned cp = 0;
+
+    if (j < to && h[j] == '#') {
+        int hex = 0;
+        size_t d = 0;
+
+        j++;
+        if (j < to && (h[j] == 'x' || h[j] == 'X')) {
+            hex = 1;
+            j++;
+        }
+        for (; j < to && d < 8; j++, d++) {
+            int c = (unsigned char)h[j], v;
+
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (hex && c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (hex && c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            else break;
+            cp = cp * (hex ? 16u : 10u) + (unsigned)v;
+        }
+        if (d == 0 || j >= to || h[j] != ';')
+            return 0;
+        j++;
+    } else {
+        char nm[12];
+        size_t nl = 0;
+
+        while (j < to && nl < 11 && pd_alnum((unsigned char)h[j]))
+            nm[nl++] = h[j++];
+        if (nl == 0 || j >= to || h[j] != ';')
+            return 0;
+        nm[nl] = 0;
+        j++;
+        cp = pd_ent_cp(nm);
+    }
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000))
+        return 0;
+    if (cp < 0x20 || cp == 0xA0 || cp == ' ') {
+        out[0] = ' ';
+        *olen = 1;
+    } else {
+        *olen = utf8_encode(cp, out);
+    }
+    return j - i;
+}
+
+/* Case-insensitive search for lit in s[0..n). */
+static const char *pd_ifind(const char *s, size_t n, const char *lit)
+{
+    size_t l = strlen(lit), i;
+
+    if (l == 0 || n < l)
+        return NULL;
+    for (i = 0; i + l <= n; i++)
+        if (pd_ieq_n(s + i, lit, l))
+            return s + i;
+    return NULL;
+}
+
+static int pd_in(const char *n, const char *const *l)
+{
+    size_t k;
+
+    for (k = 0; l[k]; k++)
+        if (strcmp(n, l[k]) == 0)
+            return 1;
+    return 0;
+}
+
+static int pd_h_mark(PdH *s, size_t src)
+{
+    if (s->nmk == s->capmk) {
+        size_t nc = s->capmk ? s->capmk * 2 : 256;
+        PdMark *nm = (PdMark *)realloc(s->mk, nc * sizeof *nm);
+
+        if (!nm)
+            return -1;
+        s->mk = nm;
+        s->capmk = nc;
+    }
+    s->mk[s->nmk].conv = s->out.n;
+    s->mk[s->nmk].src = src;
+    s->nmk++;
+    return 0;
+}
+
+static void pd_h_break(PdH *s, int lvl)
+{
+    if (s->in_head)
+        s->sp = 1;                      /* a heading stays on one line */
+    else if (lvl > s->pend)
+        s->pend = lvl;
+}
+
+/* Visible text bytes b[0..n) that come from source position src. */
+static int pd_h_put(PdH *s, const char *b, size_t n, size_t src)
+{
+    if (s->out.n) {
+        if (s->pend) {
+            if (pd_putc(&s->out, '\n') || (s->pend > 1 && pd_putc(&s->out, '\n')))
+                return -1;
+        } else if (s->sp && s->out.p[s->out.n - 1] != ' ' &&
+                   s->out.p[s->out.n - 1] != '\n') {
+            if (pd_putc(&s->out, ' '))
+                return -1;
+        }
+    }
+    if (s->prefix) {
+        if (pd_put(&s->out, s->prefix, strlen(s->prefix)))
+            return -1;
+        s->prefix = NULL;
+    }
+    if (s->gap || s->nmk == 0) {
+        if (pd_h_mark(s, src))
+            return -1;
+        s->gap = 0;
+    }
+    if (pd_put(&s->out, b, n))
+        return -1;
+    s->pend = 0;
+    s->sp = 0;
+    return 0;
+}
+
+/* The tag, comment or declaration at h[i] ('<'): handles it and returns the
+ * position after it; returns i when it is not a tag (a lone '<' is text) and
+ * (size_t)-1 on out of memory. */
+static size_t pd_h_tag(PdH *s, const char *h, size_t i, size_t to, int flags)
+{
+    size_t j = i + 1, nl = 0;
+    int closing = 0;
+    char name[16], q = 0;
+
+    if (j >= to)
+        return i;
+    if (h[j] == '!' || h[j] == '?') {
+        if (j + 2 < to && h[j] == '!' && h[j + 1] == '-' && h[j + 2] == '-') {
+            const char *e = pd_ifind(h + j + 3, to - j - 3, "-->");
+
+            return e ? (size_t)(e - h) + 3 : to;
+        }
+        while (j < to && h[j] != '>')
+            j++;
+        return j < to ? j + 1 : to;
+    }
+    if (h[j] == '/') {
+        closing = 1;
+        j++;
+    }
+    if (j >= to || !pd_alpha((unsigned char)h[j]))
+        return i;
+    while (j < to && pd_alnum((unsigned char)h[j])) {
+        if (nl < 15)
+            name[nl++] = (char)((h[j] >= 'A' && h[j] <= 'Z') ? h[j] + 32 : h[j]);
+        j++;
+    }
+    name[nl] = 0;
+    while (j < to) {                                /* end of the tag */
+        if (q) {
+            if (h[j] == q)
+                q = 0;
+        } else if (h[j] == '"' || h[j] == '\'') {
+            q = h[j];
+        } else if (h[j] == '>') {
+            break;
+        }
+        j++;
+    }
+    if (j >= to)
+        return i;                                   /* unterminated: text */
+    j++;
+
+    if (!closing) {
+        int chrome = !(flags & PHRASE_DOC_HTML_ALL) && pd_in(name, PD_H_CHROME);
+        int pre = strcmp(name, "pre") == 0 && !(flags & PHRASE_DOC_KEEP_CODE);
+
+        if (pd_in(name, PD_H_SKIP) || chrome || pre) {
+            char close[20];
+            const char *e;
+
+            close[0] = '<';
+            close[1] = '/';
+            memcpy(close + 2, name, nl + 1);
+            e = pd_ifind(h + j, to - j, close);
+            if (e) {
+                size_t k = (size_t)(e - h) + 2 + nl;
+
+                while (k < to && h[k] != '>')
+                    k++;
+                if (chrome || pre)
+                    pd_h_break(s, 2);
+                else
+                    s->sp = 1;
+                return k < to ? k + 1 : to;
+            }
+            if (strcmp(name, "script") == 0 || strcmp(name, "style") == 0)
+                return to;                          /* unclosed: all is code */
+        }
+    }
+    if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && name[2] == 0) {
+        if (!closing) {
+            pd_h_break(s, 2);
+            s->in_head = 1;
+            s->prefix = "\x01H ";
+        } else {
+            s->in_head = 0;
+            s->prefix = NULL;
+            pd_h_break(s, 2);
+        }
+    } else if (strcmp(name, "li") == 0) {
+        if (!closing) {
+            pd_h_break(s, 1);
+            s->prefix = "\x01L ";
+        } else {
+            s->prefix = NULL;
+        }
+    } else if (strcmp(name, "br") == 0) {
+        pd_h_break(s, 1);
+    } else if (strcmp(name, "hr") == 0) {
+        pd_h_break(s, 2);
+        if (!s->in_head && s->out.n) {
+            if (pd_put(&s->out, "\n\n\x01R", 4))
+                return (size_t)-1;
+            s->pend = 2;
+            s->prefix = NULL;
+        }
+    } else if (strcmp(name, "td") == 0 || strcmp(name, "th") == 0) {
+        s->sp = 1;
+    } else if (pd_in(name, PD_H_BLOCK)) {
+        pd_h_break(s, 2);
+    }
+    return j;
+}
+
+static int pd_h_run(PdH *s, const char *h, size_t i, size_t to, int flags)
+{
+    while (i < to) {
+        unsigned char ch = (unsigned char)h[i];
+
+        if (ch == '<') {
+            size_t j = pd_h_tag(s, h, i, to, flags);
+
+            if (j == (size_t)-1)
+                return -1;
+            if (j != i) {
+                i = j;
+                s->gap = 1;
+                continue;
+            }
+        }
+        if (ch == '&') {
+            char eb[8];
+            size_t el = 0, used = pd_entity(h, i, to, eb, &el);
+
+            if (used) {
+                if (el == 1 && eb[0] == ' ')
+                    s->sp = 1;
+                else if (pd_h_put(s, eb, el, i))
+                    return -1;
+                i += used;
+                s->gap = 1;
+                continue;
+            }
+        }
+        if (ch == ' ' || ch < 0x20 || ch == 0x7F) {
+            if (ch != ' ' || (i + 1 < to && (h[i + 1] == ' ' ||
+                                             (unsigned char)h[i + 1] < 0x20)))
+                s->gap = 1;
+            s->sp = 1;
+            i++;
+            continue;
+        }
+        if (ch == 0xC2 && i + 1 < to && (unsigned char)h[i + 1] == 0xA0) {
+            s->sp = 1;
+            s->gap = 1;
+            i += 2;
+            continue;
+        }
+        if (pd_h_put(s, h + i, 1, i))
+            return -1;
+        i++;
+    }
+    return 0;
+}
+
+/* The content of the first <name ...>...</name> of h[0..len): 1 and its
+ * range, or 0. */
+static int pd_find_el(const char *h, size_t len, const char *name,
+                      size_t *cs, size_t *ce)
+{
+    char open[20], close[20];
+    size_t nl = strlen(name), from = 0;
+    const char *p, *e;
+
+    open[0] = '<';
+    memcpy(open + 1, name, nl + 1);
+    memcpy(close, "</", 2);
+    memcpy(close + 2, name, nl + 1);
+    while ((p = pd_ifind(h + from, len - from, open)) != NULL) {
+        size_t k = (size_t)(p - h) + 1 + nl;
+
+        if (k < len && (h[k] == '>' || h[k] == ' ' || h[k] == '\t' ||
+                        h[k] == '\n' || h[k] == '\r' || h[k] == '/')) {
+            while (k < len && h[k] != '>')
+                k++;
+            if (k >= len)
+                return 0;
+            k++;
+            e = pd_ifind(h + k, len - k, close);
+            *cs = k;
+            *ce = e ? (size_t)(e - h) : len;
+            return 1;
+        }
+        from = (size_t)(p - h) + 1;
+    }
+    return 0;
+}
+
+static int pd_html_to_text(const char *h, size_t len, int flags, PdBuf *out,
+                           PdMark **marks, size_t *nmarks)
+{
+    PdH s;
+    size_t from = 0, to = len, a, b;
+    int rc;
+
+    memset(&s, 0, sizeof s);
+    if (len >= 3 && memcmp(h, "\xEF\xBB\xBF", 3) == 0)
+        from = 3;
+    if (pd_find_el(h, len, "title", &a, &b)) {
+        s.prefix = "\x01H ";
+        s.in_head = 1;
+        s.gap = 1;
+        rc = pd_h_run(&s, h, a, b, flags);
+        s.in_head = 0;
+        s.prefix = NULL;
+        s.pend = 2;
+        if (rc)
+            goto fail;
+    }
+    if (!(flags & PHRASE_DOC_HTML_ALL) && pd_find_el(h, len, "main", &a, &b)) {
+        from = a;
+        to = b;
+    }
+    s.gap = 1;
+    if (pd_h_run(&s, h, from, to, flags))
+        goto fail;
+    *out = s.out;
+    *marks = s.mk;
+    *nmarks = s.nmk;
+    return 0;
+fail:
+    free(s.out.p);
+    free(s.mk);
+    return -1;
+}
+
+static int pd_looks_html(const char *t, size_t len)
+{
+    size_t n = len < 4096 ? len : 4096, i = 0, k;
+    static const char *const tags[] = {
+        "<html", "<head", "<body", "<p>", "<p ", "<div", "<h1", "<h2", "<h3",
+        "<article", "<section", "<title", "<ul", "<table", "<meta", NULL
+    };
+
+    if (n >= 3 && memcmp(t, "\xEF\xBB\xBF", 3) == 0)
+        i = 3;
+    while (i < n && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r'))
+        i++;
+    if (i >= n || t[i] != '<')
+        return 0;
+    if (pd_ifind(t + i, n - i, "<!doctype html"))
+        return 1;
+    for (k = 0; tags[k]; k++)
+        if (pd_ifind(t + i, n - i, tags[k]))
+            return 1;
+    return 0;
+}
+
+/* Source position of a position of the converted text. */
+static size_t pd_map(const PdCtx *c, size_t pos)
+{
+    size_t lo = 0, hi = c->nmarks, r;
+
+    if (!c->marks || !hi)
+        return pos;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (c->marks[mid].conv <= pos)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    r = lo == 0 ? c->marks[0].src : c->marks[lo - 1].src + (pos - c->marks[lo - 1].conv);
+    return r > c->src_len ? c->src_len : r;
+}
+
+static size_t pd_src_line(PdCtx *c, size_t off)
+{
+    size_t i;
+
+    if (off < c->lc_off || c->lc_line == 0) {
+        c->lc_off = 0;
+        c->lc_line = 1;
+    }
+    for (i = c->lc_off; i < off && i < c->src_len; i++)
+        if (c->src[i] == '\n')
+            c->lc_line++;
+    c->lc_off = off;
+    return c->lc_line;
+}
+
 /* ---------- blocks ---------- */
 
 static int pd_flush(PdCtx *c)
@@ -6947,10 +7444,15 @@ static int pd_add_line(PdCtx *c, const char *base, const char *a,
     if (was_empty) {
         c->cur_off = (size_t)(a - base);
         c->cur_line = line_no;
+        if (c->html) {
+            c->cur_off = pd_map(c, c->cur_off);
+            c->cur_line = pd_src_line(c, c->cur_off);
+        }
         c->cur_lines = 0;
     }
     c->cur_lines++;
-    c->cur_end = (size_t)(b - base);
+    c->cur_end = c->html ? pd_map(c, (size_t)(b - base) - 1) + 1
+                         : (size_t)(b - base);
     return 0;
 }
 
@@ -7008,6 +7510,38 @@ static int pd_scan(PdCtx *c, const char *text, size_t len)
         }
         if (a == b) {
             if (pd_flush(c))
+                return -1;
+            continue;
+        }
+        if (c->html) {                      /* text made by pd_html_to_text */
+            if ((unsigned char)*a == 1 && b - a >= 2) {
+                char k = a[1];
+
+                a += 2;
+                while (a < b && *a == ' ')
+                    a++;
+                if (k == 'H') {
+                    PdBuf h = { NULL, 0, 0 };
+
+                    if (pd_clean(&h, a, b, 0)) {
+                        free(h.p);
+                        return -1;
+                    }
+                    if (pd_new_section(c, h.n ? h.p : NULL))
+                        return -1;
+                    if (!h.n)
+                        free(h.p);
+                    continue;
+                }
+                if (k == 'R') {
+                    if (pd_new_section(c, NULL))
+                        return -1;
+                    continue;
+                }
+                if (k == 'L' && pd_flush(c))
+                    return -1;
+            }
+            if (a < b && pd_add_line(c, text, a, b, line_no, 0))
                 return -1;
             continue;
         }
@@ -7108,6 +7642,7 @@ static void pd_ctx_free(PdCtx *c)
         free(c->heads[i]);
     free(c->heads);
     free(c->cur.p);
+    free(c->marks);
 }
 
 static int pd_looks_markdown(const char *text, size_t len)
@@ -7486,7 +8021,9 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
 {
     PdCtx c;
     PdOut o;
+    PdBuf conv = { NULL, 0, 0 };
     size_t len;
+    int ok, html;
 
     if (count)
         *count = 0;
@@ -7503,14 +8040,29 @@ PhraseChunk *phrase_document_split(const char *text, size_t *count,
     memset(&c, 0, sizeof c);
     memset(&o, 0, sizeof o);
     c.keep_code = (flags & PHRASE_DOC_KEEP_CODE) != 0;
-    if (flags & PHRASE_DOC_MARKDOWN)
+    html = (flags & PHRASE_DOC_HTML) ||
+           (!(flags & (PHRASE_DOC_MARKDOWN | PHRASE_DOC_PLAIN)) &&
+            pd_looks_html(text, len));
+    if (html) {
+        if (pd_html_to_text(text, len, flags, &conv, &c.marks, &c.nmarks)) {
+            free(conv.p);
+            return NULL;
+        }
+        c.html = 1;
+        c.src = text;
+        c.src_len = len;
+        c.md = 0;
+    } else if (flags & PHRASE_DOC_MARKDOWN)
         c.md = 1;
     else if (flags & PHRASE_DOC_PLAIN)
         c.md = 0;
     else
         c.md = pd_looks_markdown(text, len);
 
-    if (pd_scan(&c, text, len) || pd_pack(&c, &o, max_words, min_words, flags)) {
+    ok = html ? pd_scan(&c, conv.p ? conv.p : "", conv.n)
+              : pd_scan(&c, text, len);
+    free(conv.p);
+    if (ok || pd_pack(&c, &o, max_words, min_words, flags)) {
         size_t i;
 
         for (i = 0; i < o.n; i++) {

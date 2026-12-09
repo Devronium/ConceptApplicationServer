@@ -18,6 +18,8 @@ CONCEPT_DLL_API ON_CREATE_CONTEXT MANAGEMENT_PARAMETERS {
     DEFINE_SCONSTANT("PHRASE_DOC_KEEP_CODE", "4");
     DEFINE_SCONSTANT("PHRASE_DOC_HEADING_IN_TEXT", "8");
     DEFINE_SCONSTANT("PHRASE_DOC_OVERLAP", "16");
+    DEFINE_SCONSTANT("PHRASE_DOC_HTML", "32");
+    DEFINE_SCONSTANT("PHRASE_DOC_HTML_ALL", "64");
 
     return 0;
 }
@@ -346,17 +348,19 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_document_split, 1, 5);
         for (size_t i = 0; i < count; i ++) {
             Invoke(INVOKE_SET_ARRAY_ELEMENT, RESULT, (INTEGER)i, VARIABLE_STRING, chunks[i].text, (NUMBER)0);
             if (PARAMETERS_COUNT > 4) {
+
                 void *newpData = 0;
                 Invoke(INVOKE_ARRAY_VARIABLE, PARAMETER(4), (INTEGER)i, &newpData);
 
                 CREATE_ARRAY(newpData);
 
-                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"text", VARIABLE_STRING, chunks[i].text, (NUMBER)0);
-                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"heading", VARIABLE_STRING, chunks[i].heading, (NUMBER)0);
-                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"offset", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].offset);
-                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"length", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].length);
-                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"line", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].line);
-                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, (INTEGER)"n_words", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].n_words);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, "text", VARIABLE_STRING, chunks[i].text, (NUMBER)0);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, "heading", VARIABLE_STRING, chunks[i].heading, (NUMBER)0);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, "offset", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].offset);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, "length", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].length);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, "line", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].line);
+                Invoke(INVOKE_SET_ARRAY_ELEMENT_BY_KEY, newpData, "n_words", VARIABLE_NUMBER, (const char *)"", (NUMBER)chunks[i].n_words);
+
             }
         }
         phrase_document_free(chunks);
