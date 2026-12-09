@@ -17,9 +17,10 @@ define DEFAULT_MODULO_SIZE	64
 define NO_FRAGMENTATION_SIZE	DEFAULT_MODULO_SIZE
 define MAX_STRUCTURE_SIZE	0x2000
 
-include LucyIndex.con
+include FTIndex.con
 // define FULLTEXT_INDEX_TYPE	BM25Index
-define FULLTEXT_INDEX_TYPE	LucyIndex
+// define FULLTEXT_INDEX_TYPE	LucyIndex
+define FULLTEXT_INDEX_TYPE	FTIndex
 define WITH_APACHE_LUCY		true
 
 define BM25_GRAPH_LEVEL		5

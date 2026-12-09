@@ -1,0 +1,282 @@
+import standard.lib.thread
+import standard.search.fulltext
+import standard.lang.serialize
+import standard.C.io
+import standard.lib.str
+
+include DirectoryList.con
+
+class FTIndex {
+	public var lang = "en";
+	public var[] fields;
+
+	protected var indexname;
+	protected var name;
+	protected var ft;
+
+	protected var locked = false;
+	protected var notcommited;
+
+	FTIndex(indexname, fields = null, lang = "en") {
+		// a single file now (the old index was a directory named "<indexname>.data")
+		this.indexname = indexname + ".ftx";
+		this.name = indexname + ".lock";
+		if (fields) {
+			for (var i = 0; i < length fields; i++) {
+				var f = fields[i];
+				if (f)
+					this.fields[length this.fields] = f;
+			}
+		}
+		this.lang = lang ?? "en";
+	}
+
+	Reopen() {
+		this.commit();
+	}
+
+	Lock(write = false) {
+		locked = 1 + write;
+		if (write)
+			return WorkerSharedRWLock(this.name, RWLOCK_WRITE);
+		return WorkerSharedRWLock(this.name, RWLOCK_READ);
+	}
+
+	Unlock(write = false) {
+		if (locked) {
+			locked = false;
+			if (write)
+				return WorkerSharedRWLock(this.name, RWUNLOCK_WRITE);
+			return WorkerSharedRWLock(this.name, RWUNLOCK_READ);
+		}
+		return false;
+	}
+
+	ReleaseLock() {
+		if (locked == 1)
+			this.Unlock();
+		else
+		if (locked == 2)
+			this.Unlock(true);
+	}
+
+	SetIndexLock(lock) {
+		if (lock)
+			this.Lock(lock == 2);
+		else
+			this.ReleaseLock();
+	}
+
+	document(o, dummy1 = null, dummy2 = null) {
+		return o;
+	}
+
+	samefields(fields) {
+		if (!this.fields) {
+			if (fields)
+				return false;
+			return true;
+		}
+		if (!fields)
+			return false;
+
+		if (length fields != length this.fields)
+			return false;
+
+		for (var i = 0; i < length fields; i++) {
+			var k = fields[i];
+			if (k) {
+				var found = false;
+				for (var j = 0; j < length this.fields; j++) {
+					var k2 = this.fields[j];
+					if ((k2) && (k2 == k)) {
+						found = true;
+						break;
+					}
+				}
+				if (!found)
+					return false;
+			}
+		}
+		return true;
+	}
+
+	totext(o, level = 0) {
+		if (level > 0x100)
+			return "";
+		switch (typeof o) {
+			case "string":
+				return o;
+			case "numeric":
+				return "" + o;
+			case "class":
+				o = ToArray(o);
+				// no break here
+			case "array":
+				var text = "";
+				for (var i = 0; i < length o; i++) {
+					var e = totext(o[i], level + 1);
+					if (e) {
+						if (text)
+							text += " ";
+						text += e;
+					}
+				}
+				return text;
+		}
+		return "";
+	}
+
+	// the text of the indexed fields only (all the fields are merged into one text)
+	protected filter_text(o) {
+		var text = "";
+		for (var i = 0; i < length fields; i++) {
+			var f = fields[i];
+			if (IsSet(o, f)) {
+				var e = totext(o[f]);
+				if (e) {
+					if (text)
+						text += " ";
+					text += e;
+				}
+			}
+		}
+		return text;
+	}
+
+	// opens the index on first use. Every add() replaces the document that has the same key.
+	protected openindex() {
+		if (ft)
+			return true;
+		ft = fulltext_open(this.indexname, this.lang, 0);
+		if (!ft) {
+			// unknown language, or the index was created with another one: use the language of the file
+			ft = fulltext_open(this.indexname, "", 0);
+		}
+		if (!ft) {
+			ft = null;
+			return false;
+		}
+		return true;
+	}
+
+	update(document, id, changed_keys = null, graph = null, do_flush = true, var wordcache = null, cache1 = null, cache2 = null, check_existing_index = true, sync_index = true) {
+		if (!this.openindex())
+			return false;
+
+		var text;
+		if (fields) {
+			if (changed_keys) {
+				var key_exists = false;
+				for (var i = 0; i < length changed_keys; i++) {
+					var k = changed_keys[i];
+					if (k) {
+						for (var j = 0; j < length fields; j++) {
+							var k2 = fields[j];
+							if (k == k2) {
+								key_exists = true;
+								break;
+							}
+						}
+						if (key_exists)
+							break;
+					}
+				}
+				if (!key_exists)
+					return false;
+			}
+			text = filter_text(document);
+		} else {
+			text = totext(document);
+			if (!text)
+				return false;
+		}
+
+		// check_existing_index is not needed anymore: the index is opened with FULLTEXT_UPDATE_OR_ADD,
+		// so fulltext_add replaces the previous version of the document (same key) by itself
+		if (fulltext_add(ft, text, "" + id) != 0)
+			return false;
+
+		if (do_flush)
+			this.commit();
+		else
+			notcommited++;
+		if (notcommited > 5000)
+			this.commit();
+		return true;
+	}
+
+	// removes the document from the index
+	remove(id) {
+		if (!this.openindex())
+			return false;
+		return fulltext_remove(ft, "" + id) >= 0;
+	}
+
+	commit() {
+		if (ft)
+			fulltext_flush(ft);
+		notcommited = 0;
+	}
+
+	flush() {
+		this.commit();
+	}
+
+	// merges all the segments into one and reclaims the unused space (can take a while)
+	optimize() {
+		if (!this.openindex())
+			return false;
+		return fulltext_optimize(ft) == 0;
+	}
+
+	// total receives the number of matching documents (not only the returned window)
+	search(query, start = 0, len = 20, var total = null) {
+		var[] arr;
+		total = 0;
+		if (this.openindex()) {
+			if (len <= 0)
+				len = 20;
+			var keys = fulltext_search(ft, query, start, len, total);
+			if (keys) {
+				for (var i = 0; i < length keys; i++) {
+					var id = value keys[i];
+					if (id)
+						arr[length arr] = id;
+				}
+			}
+		}
+		return arr;
+	}
+
+	// closes the index (pending documents are written first)
+	ResetIndex() {
+		if (ft) {
+			fulltext_close(ft);
+			ft = null;
+		}
+		notcommited = 0;
+	}
+
+	Close() {
+		this.ResetIndex();
+	}
+
+	dumpcache(dummy1 = null, dummy2 = null, dummy3 = null) {
+		// dummy
+		this.commit();
+	}
+
+	ResetCache() {
+		// dummy
+	}
+
+	Delete() {
+		this.ResetIndex();
+		_unlink(this.indexname);
+	}
+
+	finalize() {
+		this.ResetIndex();
+	}
+}
