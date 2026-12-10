@@ -108,7 +108,10 @@ am_standard_search_fulltext_so_OBJECTS = stdlibrary.$(OBJEXT) \
 	stem_russian.$(OBJEXT) stem_french.$(OBJEXT) \
 	stem_spanish.$(OBJEXT) stem_german.$(OBJEXT) \
 	stem_swedish.$(OBJEXT) stem_hungarian.$(OBJEXT) \
-	stem_turkish.$(OBJEXT)
+	stem_turkish.$(OBJEXT) stem_danish.$(OBJEXT) \
+	stem_greek.$(OBJEXT) stem_serbian.$(OBJEXT) \
+	stem_czech.$(OBJEXT) stem_dutch.$(OBJEXT) \
+	stem_italian.$(OBJEXT)
 standard_search_fulltext_so_OBJECTS =  \
 	$(am_standard_search_fulltext_so_OBJECTS)
 standard_search_fulltext_so_LDADD = $(LDADD)
@@ -130,11 +133,14 @@ am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/api.Po ./$(DEPDIR)/fulltext.Po \
 	./$(DEPDIR)/main.Po ./$(DEPDIR)/snowball_runtime.Po \
 	./$(DEPDIR)/stdlibrary.Po ./$(DEPDIR)/stem_arabic.Po \
-	./$(DEPDIR)/stem_english.Po ./$(DEPDIR)/stem_finnish.Po \
-	./$(DEPDIR)/stem_french.Po ./$(DEPDIR)/stem_german.Po \
-	./$(DEPDIR)/stem_hungarian.Po ./$(DEPDIR)/stem_norwegian.Po \
-	./$(DEPDIR)/stem_polish.Po ./$(DEPDIR)/stem_portuguese.Po \
-	./$(DEPDIR)/stem_romanian.Po ./$(DEPDIR)/stem_russian.Po \
+	./$(DEPDIR)/stem_czech.Po ./$(DEPDIR)/stem_danish.Po \
+	./$(DEPDIR)/stem_dutch.Po ./$(DEPDIR)/stem_english.Po \
+	./$(DEPDIR)/stem_finnish.Po ./$(DEPDIR)/stem_french.Po \
+	./$(DEPDIR)/stem_german.Po ./$(DEPDIR)/stem_greek.Po \
+	./$(DEPDIR)/stem_hungarian.Po ./$(DEPDIR)/stem_italian.Po \
+	./$(DEPDIR)/stem_norwegian.Po ./$(DEPDIR)/stem_polish.Po \
+	./$(DEPDIR)/stem_portuguese.Po ./$(DEPDIR)/stem_romanian.Po \
+	./$(DEPDIR)/stem_russian.Po ./$(DEPDIR)/stem_serbian.Po \
 	./$(DEPDIR)/stem_spanish.Po ./$(DEPDIR)/stem_swedish.Po \
 	./$(DEPDIR)/stem_turkish.Po
 am__mv = mv -f
@@ -295,7 +301,7 @@ top_srcdir = @top_srcdir@
 AM_CFLAGS = -Wall -std=c99 -O2 -fPIC
 AM_CXXFLAGS = -Wall -O2 -fPIC
 AM_LDFLAGS = -shared
-standard_search_fulltext_so_SOURCES = stdlibrary.cpp stdlibrary.h main.cpp AnsiTypes.h fulltext.c stemmers/api.c stemmers/stem_norwegian.c stemmers/snowball_runtime.c stemmers/stem_polish.c stemmers/stem_arabic.c stemmers/stem_portuguese.c stemmers/stem_english.c stemmers/stem_romanian.c stemmers/stem_finnish.c stemmers/stem_russian.c stemmers/stem_french.c stemmers/stem_spanish.c stemmers/stem_german.c stemmers/stem_swedish.c stemmers/stem_hungarian.c stemmers/stem_turkish.c
+standard_search_fulltext_so_SOURCES = stdlibrary.cpp stdlibrary.h main.cpp AnsiTypes.h fulltext.c stemmers/api.c stemmers/stem_norwegian.c stemmers/snowball_runtime.c stemmers/stem_polish.c stemmers/stem_arabic.c stemmers/stem_portuguese.c stemmers/stem_english.c stemmers/stem_romanian.c stemmers/stem_finnish.c stemmers/stem_russian.c stemmers/stem_french.c stemmers/stem_spanish.c stemmers/stem_german.c stemmers/stem_swedish.c stemmers/stem_hungarian.c stemmers/stem_turkish.c stemmers/stem_danish.c stemmers/stem_greek.c stemmers/stem_serbian.c stemmers/stem_czech.c stemmers/stem_dutch.c stemmers/stem_italian.c
 all: all-am
 
 .SUFFIXES:
@@ -388,16 +394,22 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/snowball_runtime.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stdlibrary.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_arabic.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_czech.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_danish.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_dutch.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_english.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_finnish.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_french.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_german.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_greek.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_hungarian.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_italian.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_norwegian.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_polish.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_portuguese.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_romanian.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_russian.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_serbian.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_spanish.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_swedish.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stem_turkish.Po@am__quote@ # am--include-marker
@@ -646,6 +658,90 @@ stem_turkish.obj: stemmers/stem_turkish.c
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_turkish.obj `if test -f 'stemmers/stem_turkish.c'; then $(CYGPATH_W) 'stemmers/stem_turkish.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_turkish.c'; fi`
 
+stem_danish.o: stemmers/stem_danish.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_danish.o -MD -MP -MF $(DEPDIR)/stem_danish.Tpo -c -o stem_danish.o `test -f 'stemmers/stem_danish.c' || echo '$(srcdir)/'`stemmers/stem_danish.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_danish.Tpo $(DEPDIR)/stem_danish.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_danish.c' object='stem_danish.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_danish.o `test -f 'stemmers/stem_danish.c' || echo '$(srcdir)/'`stemmers/stem_danish.c
+
+stem_danish.obj: stemmers/stem_danish.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_danish.obj -MD -MP -MF $(DEPDIR)/stem_danish.Tpo -c -o stem_danish.obj `if test -f 'stemmers/stem_danish.c'; then $(CYGPATH_W) 'stemmers/stem_danish.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_danish.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_danish.Tpo $(DEPDIR)/stem_danish.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_danish.c' object='stem_danish.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_danish.obj `if test -f 'stemmers/stem_danish.c'; then $(CYGPATH_W) 'stemmers/stem_danish.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_danish.c'; fi`
+
+stem_greek.o: stemmers/stem_greek.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_greek.o -MD -MP -MF $(DEPDIR)/stem_greek.Tpo -c -o stem_greek.o `test -f 'stemmers/stem_greek.c' || echo '$(srcdir)/'`stemmers/stem_greek.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_greek.Tpo $(DEPDIR)/stem_greek.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_greek.c' object='stem_greek.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_greek.o `test -f 'stemmers/stem_greek.c' || echo '$(srcdir)/'`stemmers/stem_greek.c
+
+stem_greek.obj: stemmers/stem_greek.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_greek.obj -MD -MP -MF $(DEPDIR)/stem_greek.Tpo -c -o stem_greek.obj `if test -f 'stemmers/stem_greek.c'; then $(CYGPATH_W) 'stemmers/stem_greek.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_greek.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_greek.Tpo $(DEPDIR)/stem_greek.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_greek.c' object='stem_greek.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_greek.obj `if test -f 'stemmers/stem_greek.c'; then $(CYGPATH_W) 'stemmers/stem_greek.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_greek.c'; fi`
+
+stem_serbian.o: stemmers/stem_serbian.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_serbian.o -MD -MP -MF $(DEPDIR)/stem_serbian.Tpo -c -o stem_serbian.o `test -f 'stemmers/stem_serbian.c' || echo '$(srcdir)/'`stemmers/stem_serbian.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_serbian.Tpo $(DEPDIR)/stem_serbian.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_serbian.c' object='stem_serbian.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_serbian.o `test -f 'stemmers/stem_serbian.c' || echo '$(srcdir)/'`stemmers/stem_serbian.c
+
+stem_serbian.obj: stemmers/stem_serbian.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_serbian.obj -MD -MP -MF $(DEPDIR)/stem_serbian.Tpo -c -o stem_serbian.obj `if test -f 'stemmers/stem_serbian.c'; then $(CYGPATH_W) 'stemmers/stem_serbian.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_serbian.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_serbian.Tpo $(DEPDIR)/stem_serbian.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_serbian.c' object='stem_serbian.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_serbian.obj `if test -f 'stemmers/stem_serbian.c'; then $(CYGPATH_W) 'stemmers/stem_serbian.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_serbian.c'; fi`
+
+stem_czech.o: stemmers/stem_czech.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_czech.o -MD -MP -MF $(DEPDIR)/stem_czech.Tpo -c -o stem_czech.o `test -f 'stemmers/stem_czech.c' || echo '$(srcdir)/'`stemmers/stem_czech.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_czech.Tpo $(DEPDIR)/stem_czech.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_czech.c' object='stem_czech.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_czech.o `test -f 'stemmers/stem_czech.c' || echo '$(srcdir)/'`stemmers/stem_czech.c
+
+stem_czech.obj: stemmers/stem_czech.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_czech.obj -MD -MP -MF $(DEPDIR)/stem_czech.Tpo -c -o stem_czech.obj `if test -f 'stemmers/stem_czech.c'; then $(CYGPATH_W) 'stemmers/stem_czech.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_czech.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_czech.Tpo $(DEPDIR)/stem_czech.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_czech.c' object='stem_czech.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_czech.obj `if test -f 'stemmers/stem_czech.c'; then $(CYGPATH_W) 'stemmers/stem_czech.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_czech.c'; fi`
+
+stem_dutch.o: stemmers/stem_dutch.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_dutch.o -MD -MP -MF $(DEPDIR)/stem_dutch.Tpo -c -o stem_dutch.o `test -f 'stemmers/stem_dutch.c' || echo '$(srcdir)/'`stemmers/stem_dutch.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_dutch.Tpo $(DEPDIR)/stem_dutch.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_dutch.c' object='stem_dutch.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_dutch.o `test -f 'stemmers/stem_dutch.c' || echo '$(srcdir)/'`stemmers/stem_dutch.c
+
+stem_dutch.obj: stemmers/stem_dutch.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_dutch.obj -MD -MP -MF $(DEPDIR)/stem_dutch.Tpo -c -o stem_dutch.obj `if test -f 'stemmers/stem_dutch.c'; then $(CYGPATH_W) 'stemmers/stem_dutch.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_dutch.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_dutch.Tpo $(DEPDIR)/stem_dutch.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_dutch.c' object='stem_dutch.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_dutch.obj `if test -f 'stemmers/stem_dutch.c'; then $(CYGPATH_W) 'stemmers/stem_dutch.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_dutch.c'; fi`
+
+stem_italian.o: stemmers/stem_italian.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_italian.o -MD -MP -MF $(DEPDIR)/stem_italian.Tpo -c -o stem_italian.o `test -f 'stemmers/stem_italian.c' || echo '$(srcdir)/'`stemmers/stem_italian.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_italian.Tpo $(DEPDIR)/stem_italian.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_italian.c' object='stem_italian.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_italian.o `test -f 'stemmers/stem_italian.c' || echo '$(srcdir)/'`stemmers/stem_italian.c
+
+stem_italian.obj: stemmers/stem_italian.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT stem_italian.obj -MD -MP -MF $(DEPDIR)/stem_italian.Tpo -c -o stem_italian.obj `if test -f 'stemmers/stem_italian.c'; then $(CYGPATH_W) 'stemmers/stem_italian.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_italian.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/stem_italian.Tpo $(DEPDIR)/stem_italian.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='stemmers/stem_italian.c' object='stem_italian.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o stem_italian.obj `if test -f 'stemmers/stem_italian.c'; then $(CYGPATH_W) 'stemmers/stem_italian.c'; else $(CYGPATH_W) '$(srcdir)/stemmers/stem_italian.c'; fi`
+
 .cpp.o:
 @am__fastdepCXX_TRUE@	$(AM_V_CXX)$(CXXCOMPILE) -MT $@ -MD -MP -MF $(DEPDIR)/$*.Tpo -c -o $@ $<
 @am__fastdepCXX_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/$*.Tpo $(DEPDIR)/$*.Po
@@ -793,16 +889,22 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/snowball_runtime.Po
 	-rm -f ./$(DEPDIR)/stdlibrary.Po
 	-rm -f ./$(DEPDIR)/stem_arabic.Po
+	-rm -f ./$(DEPDIR)/stem_czech.Po
+	-rm -f ./$(DEPDIR)/stem_danish.Po
+	-rm -f ./$(DEPDIR)/stem_dutch.Po
 	-rm -f ./$(DEPDIR)/stem_english.Po
 	-rm -f ./$(DEPDIR)/stem_finnish.Po
 	-rm -f ./$(DEPDIR)/stem_french.Po
 	-rm -f ./$(DEPDIR)/stem_german.Po
+	-rm -f ./$(DEPDIR)/stem_greek.Po
 	-rm -f ./$(DEPDIR)/stem_hungarian.Po
+	-rm -f ./$(DEPDIR)/stem_italian.Po
 	-rm -f ./$(DEPDIR)/stem_norwegian.Po
 	-rm -f ./$(DEPDIR)/stem_polish.Po
 	-rm -f ./$(DEPDIR)/stem_portuguese.Po
 	-rm -f ./$(DEPDIR)/stem_romanian.Po
 	-rm -f ./$(DEPDIR)/stem_russian.Po
+	-rm -f ./$(DEPDIR)/stem_serbian.Po
 	-rm -f ./$(DEPDIR)/stem_spanish.Po
 	-rm -f ./$(DEPDIR)/stem_swedish.Po
 	-rm -f ./$(DEPDIR)/stem_turkish.Po
@@ -857,16 +959,22 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/snowball_runtime.Po
 	-rm -f ./$(DEPDIR)/stdlibrary.Po
 	-rm -f ./$(DEPDIR)/stem_arabic.Po
+	-rm -f ./$(DEPDIR)/stem_czech.Po
+	-rm -f ./$(DEPDIR)/stem_danish.Po
+	-rm -f ./$(DEPDIR)/stem_dutch.Po
 	-rm -f ./$(DEPDIR)/stem_english.Po
 	-rm -f ./$(DEPDIR)/stem_finnish.Po
 	-rm -f ./$(DEPDIR)/stem_french.Po
 	-rm -f ./$(DEPDIR)/stem_german.Po
+	-rm -f ./$(DEPDIR)/stem_greek.Po
 	-rm -f ./$(DEPDIR)/stem_hungarian.Po
+	-rm -f ./$(DEPDIR)/stem_italian.Po
 	-rm -f ./$(DEPDIR)/stem_norwegian.Po
 	-rm -f ./$(DEPDIR)/stem_polish.Po
 	-rm -f ./$(DEPDIR)/stem_portuguese.Po
 	-rm -f ./$(DEPDIR)/stem_romanian.Po
 	-rm -f ./$(DEPDIR)/stem_russian.Po
+	-rm -f ./$(DEPDIR)/stem_serbian.Po
 	-rm -f ./$(DEPDIR)/stem_spanish.Po
 	-rm -f ./$(DEPDIR)/stem_swedish.Po
 	-rm -f ./$(DEPDIR)/stem_turkish.Po
