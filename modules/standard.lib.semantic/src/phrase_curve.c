@@ -10502,6 +10502,767 @@ char *phrase_pdf_text(const void *data, size_t len, size_t *out_len)
     return b.p;
 }
 
+/* ====================================================================== */
+/*  DOCX text extraction                                                  */
+/* ====================================================================== */
+/*
+ * A .docx is a ZIP archive; its text is in word/document.xml. pd_docx_to_text()
+ * reads the ZIP central directory, inflates word/document.xml (and
+ * word/styles.xml, to know which paragraph styles are headings / list
+ * styles) with the inflate above and walks the XML:
+ *   - w:p paragraphs become blank-line separated paragraphs; a heading style
+ *     ("heading N", Title, Subtitle, or an outline level) becomes a
+ *     "\x01H" line, a numbered / bulleted paragraph a "\x01L" line;
+ *   - the text is that of w:t (tracked deletions - w:delText - and field
+ *     codes are not text); w:tab and w:br are blanks, a page break ends the
+ *     paragraph; mc:Fallback copies of text boxes are skipped;
+ *   - a table row becomes one paragraph (cells separated by blanks);
+ *   - headers, footers, footnotes and comments are not read.
+ */
+
+typedef struct { char *id; int head, list; } PdStyle;
+typedef struct { PdStyle *v; size_t n, cap; } PdStyles;
+
+static unsigned pd_u16(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+static unsigned long pd_u32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* Contents of the member `name` of the ZIP archive z[0..n) appended to out.
+ * 0 = ok, 1 = no such member, -1 = damaged / unsupported. */
+static int pd_zip_read(const unsigned char *z, size_t n, const char *name, PdBuf *out)
+{
+    size_t nl = strlen(name), i, start, cd, entries, k;
+    int found;
+
+    if (n < 22)
+        return -1;
+    start = n > 65557 ? n - 65557 : 0;
+    found = 0;
+    for (i = n - 22 + 1; i > start; ) {                 /* end of central dir */
+        i--;
+        if (z[i] == 'P' && z[i + 1] == 'K' && z[i + 2] == 5 && z[i + 3] == 6) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found)
+        return -1;
+    entries = pd_u16(z + i + 10);
+    cd = (size_t)pd_u32(z + i + 16);
+    if (cd == 0xFFFFFFFFUL || cd >= n)
+        return -1;                                      /* zip64 */
+    for (k = 0; k < entries; k++) {
+        unsigned method, fl, el, cl;
+        unsigned long csize, usize, lho;
+        size_t p;
+
+        if (cd + 46 > n || pd_u32(z + cd) != 0x02014B50UL)
+            return -1;
+        method = pd_u16(z + cd + 10);
+        csize = pd_u32(z + cd + 20);
+        usize = pd_u32(z + cd + 24);
+        fl = pd_u16(z + cd + 28);
+        el = pd_u16(z + cd + 30);
+        cl = pd_u16(z + cd + 32);
+        lho = pd_u32(z + cd + 42);
+        if (cd + 46 + fl > n)
+            return -1;
+        if (fl == nl && memcmp(z + cd + 46, name, nl) == 0) {
+            unsigned lfl, lel;
+
+            if (lho + 30 > n || pd_u32(z + lho) != 0x04034B50UL)
+                return -1;
+            lfl = pd_u16(z + lho + 26);
+            lel = pd_u16(z + lho + 28);
+            p = (size_t)lho + 30 + lfl + lel;
+            if (p > n || csize > n - p)
+                return -1;
+            if (usize > ((unsigned long)256 << 20))
+                return -1;
+            if (method == 0)
+                return pd_put(out, (const char *)z + p, csize) ? -1 : 0;
+            if (method == 8) {
+                int err = pd_inflate(z + p, csize, out, (size_t)256 << 20);
+
+                return (err && out->n == 0) ? -1 : 0;
+            }
+            return -1;
+        }
+        cd += 46 + fl + el + cl;
+    }
+    return 1;
+}
+
+/* ---------- a small XML tokenizer ---------- */
+
+typedef struct {
+    const char *ts, *te;        /* text before the tag */
+    const char *a, *b;          /* the tag: '<' .. '>' (b is past the '>') */
+    char name[48];              /* local name (prefix removed) */
+    int closing, selfclose, special;
+} PdX;
+
+/* 0 at the end of the input (the last text is still in ts..te). */
+static int pd_xml_next(const char **pp, const char *e, PdX *t)
+{
+    const char *p = *pp, *q, *g;
+    size_t l = 0;
+
+    t->ts = p;
+    t->closing = t->selfclose = t->special = 0;
+    t->name[0] = 0;
+    q = p < e ? (const char *)memchr(p, '<', (size_t)(e - p)) : NULL;
+    if (!q) {
+        t->te = e;
+        t->a = t->b = NULL;
+        *pp = e;
+        return 0;
+    }
+    t->te = q;
+    t->a = q;
+    if (q + 1 < e && (q[1] == '!' || q[1] == '?')) {
+        t->special = 1;
+        if (e - q >= 4 && memcmp(q, "<!--", 4) == 0) {
+            g = pd_find(q + 4, e, "-->");
+            t->b = g ? g + 3 : e;
+        } else if (e - q >= 9 && memcmp(q, "<![CDATA[", 9) == 0) {
+            g = pd_find(q + 9, e, "]]>");
+            t->b = g ? g + 3 : e;
+        } else {
+            g = (const char *)memchr(q, '>', (size_t)(e - q));
+            t->b = g ? g + 1 : e;
+        }
+        *pp = t->b;
+        return 1;
+    }
+    {
+        char quote = 0;
+
+        g = q + 1;
+        while (g < e) {
+            if (quote) {
+                if (*g == quote)
+                    quote = 0;
+            } else if (*g == '"' || *g == '\'') {
+                quote = *g;
+            } else if (*g == '>') {
+                break;
+            }
+            g++;
+        }
+    }
+    t->b = g < e ? g + 1 : e;
+    *pp = t->b;
+    {
+        const char *s = q + 1, *x;
+
+        if (s < e && *s == '/') {
+            t->closing = 1;
+            s++;
+        }
+        x = s;
+        while (x < t->b && *x != ' ' && *x != '\t' && *x != '\n' && *x != '\r' &&
+               *x != '/' && *x != '>')
+            x++;
+        {
+            const char *ls = s, *c;
+
+            for (c = s; c < x; c++)
+                if (*c == ':')
+                    ls = c + 1;
+            for (; ls < x && l < sizeof t->name - 1; ls++)
+                t->name[l++] = *ls;
+            t->name[l] = 0;
+        }
+        if (t->b - t->a >= 2 && t->b[-2] == '/')
+            t->selfclose = 1;
+    }
+    return 1;
+}
+
+/* The value of the attribute whose local name is `attr` in tag t. */
+static int pd_xml_attr(const PdX *t, const char *attr, char *out, size_t cap)
+{
+    const char *p = t->a + 1, *e = t->b;
+    size_t al = strlen(attr);
+
+    if (p < e && *p == '/')
+        p++;
+    while (p < e && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '>' && *p != '/')
+        p++;                                            /* element name */
+    for (;;) {
+        const char *ns, *ne, *ls;
+        char q;
+
+        while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+            p++;
+        if (p >= e || *p == '>' || *p == '/')
+            return 0;
+        ns = p;
+        while (p < e && *p != '=' && *p != ' ' && *p != '\t' && *p != '>' && *p != '/')
+            p++;
+        ne = p;
+        while (p < e && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p >= e || *p != '=')
+            continue;
+        p++;
+        while (p < e && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p >= e || (*p != '"' && *p != '\''))
+            return 0;
+        q = *p++;
+        {
+            const char *vs = p, *c;
+
+            while (p < e && *p != q)
+                p++;
+            ls = ns;
+            for (c = ns; c < ne; c++)
+                if (*c == ':')
+                    ls = c + 1;
+            if ((size_t)(ne - ls) == al && memcmp(ls, attr, al) == 0) {
+                size_t l = (size_t)(p - vs);
+
+                if (l >= cap)
+                    l = cap - 1;
+                memcpy(out, vs, l);
+                out[l] = 0;
+                return 1;
+            }
+            if (p < e)
+                p++;
+        }
+    }
+}
+
+/* Text of an element (entities decoded, controls to blanks). */
+static int pd_xml_text(PdBuf *b, const char *s, const char *e)
+{
+    while (s < e) {
+        unsigned char c = (unsigned char)*s;
+
+        if (c == '&') {
+            char eb[8];
+            size_t el = 0, used = pd_entity(s, 0, (size_t)(e - s), eb, &el);
+
+            if (used) {
+                if (pd_put(b, eb, el))
+                    return -1;
+                s += used;
+                continue;
+            }
+        }
+        if (c < 0x20 || c == 0x7F) {
+            if (pd_putc(b, ' '))
+                return -1;
+        } else if (pd_putc(b, (char)c)) {
+            return -1;
+        }
+        s++;
+    }
+    return 0;
+}
+
+/* ---------- styles ---------- */
+
+static PdStyle *pd_style_get(PdStyles *S, const char *id)
+{
+    size_t i;
+
+    for (i = 0; i < S->n; i++)
+        if (strcmp(S->v[i].id, id) == 0)
+            return &S->v[i];
+    if (S->n == S->cap) {
+        size_t nc = S->cap ? S->cap * 2 : 32;
+        PdStyle *nv = (PdStyle *)realloc(S->v, nc * sizeof *nv);
+
+        if (!nv)
+            return NULL;
+        S->v = nv;
+        S->cap = nc;
+    }
+    S->v[S->n].id = pd_dup(id, strlen(id));
+    if (!S->v[S->n].id)
+        return NULL;
+    S->v[S->n].head = S->v[S->n].list = 0;
+    return &S->v[S->n++];
+}
+
+static void pd_styles_free(PdStyles *S)
+{
+    size_t i;
+
+    for (i = 0; i < S->n; i++)
+        free(S->v[i].id);
+    free(S->v);
+    memset(S, 0, sizeof *S);
+}
+
+static int pd_styles_parse(const char *x, size_t n, PdStyles *S)
+{
+    const char *p = x, *e = x + n;
+    PdX t;
+    PdStyle *cur = NULL;
+    char val[96];
+
+    while (pd_xml_next(&p, e, &t)) {
+        if (t.special)
+            continue;
+        if (!strcmp(t.name, "style")) {
+            if (t.closing) {
+                cur = NULL;
+            } else if (pd_xml_attr(&t, "styleId", val, sizeof val)) {
+                cur = pd_style_get(S, val);
+                if (!cur)
+                    return -1;
+                if (t.selfclose)
+                    cur = NULL;
+            }
+        } else if (cur && !t.closing && !strcmp(t.name, "name")) {
+            if (pd_xml_attr(&t, "val", val, sizeof val)) {
+                size_t i;
+
+                for (i = 0; val[i]; i++)
+                    if (val[i] >= 'A' && val[i] <= 'Z')
+                        val[i] = (char)(val[i] + 32);
+                if (!strncmp(val, "heading", 7) || !strcmp(val, "title") ||
+                    !strcmp(val, "subtitle"))
+                    cur->head = 1;
+                else if (!strncmp(val, "list bullet", 11) || !strncmp(val, "list number", 11) ||
+                         !strcmp(val, "list paragraph"))
+                    cur->list = 1;
+            }
+        } else if (cur && !t.closing && !strcmp(t.name, "numPr")) {
+            cur->list = 1;
+        } else if (cur && !t.closing && !strcmp(t.name, "outlineLvl")) {
+            if (pd_xml_attr(&t, "val", val, sizeof val) && val[0] >= '0' && val[0] <= '8')
+                cur->head = 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- document.xml ---------- */
+
+typedef struct {
+    PdBuf txt;                  /* the paragraph being read */
+    char style[96];
+    int numbered, outline, in_ppr, in_t, fallback, tbl;
+    int force_head;             /* ODT: this paragraph is a text:h */
+} PdDx;
+
+/* Writes the paragraph in d as one unit of the marked text. */
+static int pd_dx_flush(PdDx *d, PdStyles *S, PdBuf *out)
+{
+    size_t i, k = 0;
+    int head = d->force_head, list = d->numbered;
+    PdStyle *st;
+    char *t = d->txt.p;
+
+    if (t) {                                            /* collapse blanks */
+        int sp = 1;
+
+        for (i = 0; i < d->txt.n; i++) {
+            if (t[i] == ' ' || t[i] == '\t') {
+                if (!sp)
+                    t[k++] = ' ';
+                sp = 1;
+            } else {
+                t[k++] = t[i];
+                sp = 0;
+            }
+        }
+        while (k && t[k - 1] == ' ')
+            k--;
+        t[k] = 0;
+    }
+    if (k) {
+        if (d->style[0] && !d->tbl) {
+            st = pd_style_get(S, d->style);
+            if (st) {
+                head = st->head;
+                list = list || st->list;
+            }
+        }
+        if (d->outline >= 0 && d->outline <= 8)
+            head = 1;
+        if (d->tbl)
+            head = list = 0;
+        if (head) {
+            if (pd_put(out, "\x01H ", 3))
+                return -1;
+        } else if (list) {
+            if (pd_put(out, "\x01L ", 3))
+                return -1;
+        }
+        if (pd_put(out, t, k) || pd_put(out, "\n\n", 2))
+            return -1;
+    }
+    d->txt.n = 0;
+    if (d->txt.p)
+        d->txt.p[0] = 0;
+    d->style[0] = 0;
+    d->numbered = 0;
+    d->force_head = 0;
+    d->outline = -1;
+    return 0;
+}
+
+static int pd_docx_body(const char *x, size_t n, PdStyles *S, PdBuf *out)
+{
+    const char *p = x, *e = x + n;
+    PdX t;
+    PdDx d;
+    char val[96];
+    int rc = -1;
+
+    memset(&d, 0, sizeof d);
+    d.outline = -1;
+    while (pd_xml_next(&p, e, &t)) {
+        if (d.in_t && !d.fallback && t.te > t.ts && pd_xml_text(&d.txt, t.ts, t.te))
+            goto done;
+        if (!t.a)
+            break;
+        if (t.special)
+            continue;
+        if (d.fallback) {                               /* mc:Fallback copy */
+            if (t.closing && !strcmp(t.name, "Fallback"))
+                d.fallback = 0;
+            continue;
+        }
+        if (!strcmp(t.name, "Fallback") && !t.closing && !t.selfclose) {
+            d.fallback = 1;
+        } else if (!strcmp(t.name, "t")) {
+            d.in_t = !t.closing && !t.selfclose;
+        } else if (t.closing) {
+            if (!strcmp(t.name, "p")) {
+                if (d.tbl) {
+                    if (pd_putc(&d.txt, ' '))
+                        goto done;
+                } else if (pd_dx_flush(&d, S, out)) {
+                    goto done;
+                }
+            } else if (!strcmp(t.name, "pPr")) {
+                d.in_ppr = 0;
+            } else if (!strcmp(t.name, "tc")) {
+                if (pd_putc(&d.txt, ' '))
+                    goto done;
+            } else if (!strcmp(t.name, "tr")) {
+                if (pd_dx_flush(&d, S, out))
+                    goto done;
+            } else if (!strcmp(t.name, "tbl")) {
+                if (d.tbl > 0)
+                    d.tbl--;
+                if (d.tbl == 0 && pd_dx_flush(&d, S, out))
+                    goto done;
+            }
+        } else if (!strcmp(t.name, "p")) {
+            if (!d.tbl && pd_dx_flush(&d, S, out))      /* nested paragraph */
+                goto done;
+        } else if (!strcmp(t.name, "pPr")) {
+            d.in_ppr = !t.selfclose;
+        } else if (!strcmp(t.name, "pStyle") && d.in_ppr) {
+            if (pd_xml_attr(&t, "val", val, sizeof val)) {
+                strncpy(d.style, val, sizeof d.style - 1);
+                d.style[sizeof d.style - 1] = 0;
+            }
+        } else if (!strcmp(t.name, "numPr") && d.in_ppr) {
+            d.numbered = 1;
+        } else if (!strcmp(t.name, "outlineLvl") && d.in_ppr) {
+            if (pd_xml_attr(&t, "val", val, sizeof val) && val[0] >= '0' && val[0] <= '9')
+                d.outline = val[0] - '0';
+        } else if (!strcmp(t.name, "tbl")) {
+            if (!d.tbl && pd_dx_flush(&d, S, out))
+                goto done;
+            d.tbl++;
+        } else if (!strcmp(t.name, "tab") || !strcmp(t.name, "cr")) {
+            if (!d.in_ppr && pd_putc(&d.txt, ' '))
+                goto done;
+        } else if (!strcmp(t.name, "br")) {
+            if (pd_xml_attr(&t, "type", val, sizeof val) && !strcmp(val, "page") && !d.tbl) {
+                if (pd_dx_flush(&d, S, out))
+                    goto done;
+            } else if (pd_putc(&d.txt, ' ')) {
+                goto done;
+            }
+        } else if (!strcmp(t.name, "noBreakHyphen")) {
+            if (pd_putc(&d.txt, '-'))
+                goto done;
+        }
+    }
+    if (pd_dx_flush(&d, S, out))
+        goto done;
+    rc = 0;
+done:
+    free(d.txt.p);
+    return rc;
+}
+
+/* Marked text of the .docx in data[0..len) (as pd_pdf_to_text()). 0 or -1. */
+static int pd_docx_to_text(const char *data, size_t len, PdBuf *out)
+{
+    PdBuf doc = { NULL, 0, 0 }, sty = { NULL, 0, 0 };
+    PdStyles S;
+    int rc = -1;
+
+    memset(&S, 0, sizeof S);
+    if (pd_zip_read((const unsigned char *)data, len, "word/document.xml", &doc) != 0 || !doc.n)
+        goto done;
+    if (pd_zip_read((const unsigned char *)data, len, "word/styles.xml", &sty) == 0 && sty.n)
+        if (pd_styles_parse(sty.p, sty.n, &S))
+            goto done;
+    rc = pd_docx_body(doc.p, doc.n, &S, out);
+done:
+    free(doc.p);
+    free(sty.p);
+    pd_styles_free(&S);
+    return rc;
+}
+
+/* Plain / markdown-like text of a .docx: headings as "# title", list items as
+ * "- item", paragraphs separated by blank lines. */
+char *phrase_docx_text(const void *data, size_t len, size_t *out_len)
+{
+    PdBuf b = { NULL, 0, 0 }, r = { NULL, 0, 0 };
+    size_t i;
+
+    if (out_len)
+        *out_len = 0;
+    if (!data || pd_docx_to_text((const char *)data, len, &b)) {
+        free(b.p);
+        return NULL;
+    }
+    for (i = 0; i < b.n; i++) {
+        if (b.p[i] == 1 && i + 2 < b.n && (b.p[i + 1] == 'H' || b.p[i + 1] == 'L')) {
+            if (pd_put(&r, b.p[i + 1] == 'H' ? "# " : "- ", 2)) {
+                free(b.p);
+                free(r.p);
+                return NULL;
+            }
+            i += 2;
+        } else if (pd_putc(&r, b.p[i])) {
+            free(b.p);
+            free(r.p);
+            return NULL;
+        }
+    }
+    free(b.p);
+    if (!r.p) {
+        r.p = (char *)malloc(1);
+        if (!r.p)
+            return NULL;
+        r.p[0] = 0;
+    }
+    if (out_len)
+        *out_len = r.n;
+    return r.p;
+}
+
+/* ====================================================================== */
+/*  ODT (OpenDocument text) extraction                                    */
+/* ====================================================================== */
+/*
+ * An .odt is a ZIP archive whose text is in content.xml: text:h headings,
+ * text:p paragraphs, text:list-item list items, table rows as units,
+ * text:s / text:tab / text:line-break as blanks. Skipped with their content:
+ * tracked changes, footnotes and endnotes, comments, generated indexes
+ * (table of contents ...), drawing titles / descriptions and style tables.
+ * The result is the marked text of pd_docx_to_text().
+ */
+
+static int pd_odt_skip(const char *n)
+{
+    static const char *const skip[] = {
+        "tracked-changes", "note", "annotation", "title", "desc", "sequence-decls",
+        "variable-decls", "user-field-decls", "font-face-decls",
+        "scripts", "table-of-content", "alphabetical-index", "illustration-index",
+        "table-index", "object-index", "user-index", "bibliography", NULL
+    };
+    size_t i;
+
+    for (i = 0; skip[i]; i++)
+        if (strcmp(n, skip[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/* Paragraph style names that mean a heading: "Heading_20_1", "Title" ... */
+static int pd_odt_headname(const char *n)
+{
+    char l[48];
+    size_t i;
+
+    for (i = 0; n[i] && i < sizeof l - 1; i++)
+        l[i] = (char)((n[i] >= 'A' && n[i] <= 'Z') ? n[i] + 32 : n[i]);
+    l[i] = 0;
+    return !strncmp(l, "heading", 7) || !strcmp(l, "title") || !strcmp(l, "subtitle");
+}
+
+static int pd_odt_body(const char *x, size_t n, PdBuf *out)
+{
+    const char *p = x, *e = x + n;
+    PdX t;
+    PdDx d;
+    PdStyles S;
+    char val[96], par[96], skip_name[48];
+    int skip_n = 0, list_depth = 0, rc = -1;
+
+    memset(&d, 0, sizeof d);
+    memset(&S, 0, sizeof S);
+    d.outline = -1;
+    skip_name[0] = 0;
+    while (pd_xml_next(&p, e, &t)) {
+        if (!skip_n && t.te > t.ts && pd_xml_text(&d.txt, t.ts, t.te))
+            goto done;
+        if (!t.a)
+            break;
+        if (t.special)
+            continue;
+        if (skip_n) {                                   /* inside a skipped element */
+            if (!strcmp(t.name, skip_name) && !t.selfclose)
+                skip_n += t.closing ? -1 : 1;
+            continue;
+        }
+        if (!t.closing && !t.selfclose && pd_odt_skip(t.name)) {
+            strcpy(skip_name, t.name);
+            skip_n = 1;
+            continue;
+        }
+        if (!strcmp(t.name, "style") && !t.closing &&
+            pd_xml_attr(&t, "name", val, sizeof val)) {       /* automatic style */
+            if (pd_xml_attr(&t, "parent-style-name", par, sizeof par) &&
+                pd_odt_headname(par)) {
+                PdStyle *st = pd_style_get(&S, val);
+
+                if (!st)
+                    goto done;
+                st->head = 1;
+            }
+        } else if (!strcmp(t.name, "p") || !strcmp(t.name, "h")) {
+            if (t.closing) {
+                if (d.tbl) {
+                    if (pd_putc(&d.txt, ' '))
+                        goto done;
+                } else if (pd_dx_flush(&d, &S, out)) {
+                    goto done;
+                }
+            } else {
+                if (!d.tbl && pd_dx_flush(&d, &S, out))
+                    goto done;
+                d.force_head = t.name[0] == 'h';
+                if (!d.force_head && pd_xml_attr(&t, "style-name", val, sizeof val)) {
+                    size_t k;
+
+                    if (pd_odt_headname(val))
+                        d.force_head = 1;
+                    for (k = 0; k < S.n && !d.force_head; k++)
+                        if (S.v[k].head && strcmp(S.v[k].id, val) == 0)
+                            d.force_head = 1;
+                }
+                d.numbered = list_depth > 0;
+                if (t.selfclose && pd_dx_flush(&d, &S, out))
+                    goto done;
+            }
+        } else if (!strcmp(t.name, "list-item") || !strcmp(t.name, "list-header")) {
+            if (!t.selfclose)
+                list_depth += t.closing ? -1 : 1;
+            if (list_depth < 0)
+                list_depth = 0;
+        } else if (!strcmp(t.name, "table") && !t.selfclose) {
+            if (t.closing) {
+                if (d.tbl > 0)
+                    d.tbl--;
+                if (d.tbl == 0 && pd_dx_flush(&d, &S, out))
+                    goto done;
+            } else {
+                if (!d.tbl && pd_dx_flush(&d, &S, out))
+                    goto done;
+                d.tbl++;
+            }
+        } else if (!strcmp(t.name, "table-row") && t.closing) {
+            if (pd_dx_flush(&d, &S, out))
+                goto done;
+        } else if (!strcmp(t.name, "table-cell") && t.closing) {
+            if (pd_putc(&d.txt, ' '))
+                goto done;
+        } else if (!t.closing && !strcmp(t.name, "s")) {
+            long c = 1;
+
+            if (pd_xml_attr(&t, "c", val, sizeof val))
+                c = atol(val);
+            if (c < 1 || c > 1000)
+                c = 1;
+            if (pd_putc(&d.txt, ' '))
+                goto done;
+        } else if (!t.closing && (!strcmp(t.name, "tab") || !strcmp(t.name, "line-break"))) {
+            if (pd_putc(&d.txt, ' '))
+                goto done;
+        }
+    }
+    if (pd_dx_flush(&d, &S, out))
+        goto done;
+    rc = 0;
+done:
+    free(d.txt.p);
+    pd_styles_free(&S);
+    return rc;
+}
+
+static int pd_odt_to_text(const char *data, size_t len, PdBuf *out)
+{
+    PdBuf doc = { NULL, 0, 0 };
+    int rc = -1;
+
+    if (pd_zip_read((const unsigned char *)data, len, "content.xml", &doc) == 0 && doc.n)
+        rc = pd_odt_body(doc.p, doc.n, out);
+    free(doc.p);
+    return rc;
+}
+
+/* Plain / markdown-like text of an OpenDocument text file (.odt): headings
+ * as "# title", list items as "- item", paragraphs separated by blank lines.
+ * NULL if it is not an OpenDocument file or on out of memory. */
+char *phrase_odt_text(const void *data, size_t len, size_t *out_len)
+{
+    PdBuf b = { NULL, 0, 0 }, r = { NULL, 0, 0 };
+    size_t i;
+
+    if (out_len)
+        *out_len = 0;
+    if (!data || pd_odt_to_text((const char *)data, len, &b)) {
+        free(b.p);
+        return NULL;
+    }
+    for (i = 0; i < b.n; i++) {
+        if (b.p[i] == 1 && i + 2 < b.n && (b.p[i + 1] == 'H' || b.p[i + 1] == 'L')) {
+            if (pd_put(&r, b.p[i + 1] == 'H' ? "# " : "- ", 2)) {
+                free(b.p);
+                free(r.p);
+                return NULL;
+            }
+            i += 2;
+        } else if (pd_putc(&r, b.p[i])) {
+            free(b.p);
+            free(r.p);
+            return NULL;
+        }
+    }
+    free(b.p);
+    if (!r.p) {
+        r.p = (char *)malloc(1);
+        if (!r.p)
+            return NULL;
+        r.p[0] = 0;
+    }
+    if (out_len)
+        *out_len = r.n;
+    return r.p;
+}
+
 static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
                                   size_t max_words, size_t min_words,
                                   int flags)
@@ -10509,7 +11270,7 @@ static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
     PdCtx c;
     PdOut o;
     PdBuf conv = { NULL, 0, 0 };
-    int ok, html, pdf;
+    int ok, html, pdf, docx;
 
     if (count)
         *count = 0;
@@ -10527,11 +11288,27 @@ static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
     c.keep_code = (flags & PHRASE_DOC_KEEP_CODE) != 0;
     pdf = (flags & PHRASE_DOC_PDF) ||
           (len >= 5 && memcmp(text, "%PDF-", 5) == 0);
-    html = !pdf && ((flags & PHRASE_DOC_HTML) ||
+    docx = !pdf && ((flags & PHRASE_DOC_DOCX) ||
+           (flags & PHRASE_DOC_ODT) ||
+           (len >= 4 && memcmp(text, "PK\x03\x04", 4) == 0));
+    html = !pdf && !docx && ((flags & PHRASE_DOC_HTML) ||
            (!(flags & (PHRASE_DOC_MARKDOWN | PHRASE_DOC_PLAIN)) &&
             pd_looks_html(text, len)));
-    if (pdf) {
-        if (pd_pdf_to_text(text, len, &conv)) {
+    if (pdf || docx) {
+        int bad;
+
+        if (pdf) {
+            bad = pd_pdf_to_text(text, len, &conv);
+        } else {
+            bad = (flags & PHRASE_DOC_ODT) ? -1 : pd_docx_to_text(text, len, &conv);
+            if (bad && !(flags & PHRASE_DOC_DOCX)) {     /* not Word: OpenDocument? */
+                free(conv.p);
+                conv.p = NULL;
+                conv.n = conv.cap = 0;
+                bad = pd_odt_to_text(text, len, &conv);
+            }
+        }
+        if (bad) {
             free(conv.p);
             return NULL;
         }
@@ -10555,7 +11332,7 @@ static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
     else
         c.md = pd_looks_markdown(text, len);
 
-    ok = (html || pdf) ? pd_scan(&c, conv.p ? conv.p : "", conv.n)
+    ok = (html || pdf || docx) ? pd_scan(&c, conv.p ? conv.p : "", conv.n)
                        : pd_scan(&c, text, len);
     free(conv.p);
     if (ok || pd_pack(&c, &o, max_words, min_words, flags)) {

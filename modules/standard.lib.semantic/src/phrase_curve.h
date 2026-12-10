@@ -644,6 +644,11 @@ typedef struct {
 #define PHRASE_DOC_PDF             0x80  /* force PDF (also detected by its  */
                                          /* "%PDF-" header; binary input:    */
                                          /* use _buffer or _file)            */
+#define PHRASE_DOC_ODT             0x200 /* force ODT (OpenDocument text);   */
+                                         /* a ZIP is tried as DOCX, then ODT */
+#define PHRASE_DOC_DOCX            0x100 /* force DOCX (also detected by the */
+                                         /* "PK\3\4" ZIP header; binary     */
+                                         /* input: use _buffer or _file)     */
 
 #define PHRASE_DOC_DEFAULT_MAX_WORDS 48  /* used when max_words == 0         */
 #define PHRASE_DOC_DEFAULT_MIN_WORDS 8   /* used when min_words == 0         */
@@ -695,6 +700,20 @@ typedef struct {
  *     by their vertical gaps, and lines set in a noticeably larger size than
  *     the body text (>= 1.15 x the most common size) become headings. NULL
  *     for an encrypted or damaged file.
+ *   - DOCX (Word, via phrase_document_split_buffer() / _file()): the ZIP is
+ *     opened and word/document.xml read. Heading styles (Heading N, Title,
+ *     Subtitle, outline levels) become headings, numbered / bulleted
+ *     paragraphs separate units like markdown list items, a table row is
+ *     one unit, tracked deletions and field codes are skipped, headers,
+ *     footers, footnotes and comments are not read. `offset`, `length` and
+ *     `line` refer to the text phrase_docx_text() returns (headings and list
+ *     marks removed), not to the binary file. NULL for a ZIP that is not a
+ *     .docx (an .xlsx, an .odt ...) or a damaged one.
+ *   - ODT (OpenDocument text, same entry points as DOCX; a ZIP is tried as a
+ *     Word file first, then as OpenDocument): content.xml is read; text:h
+ *     headings, list items, one unit per table row; tracked changes,
+ *     footnotes, comments and generated indexes are skipped. Offsets refer
+ *     to the text phrase_odt_text() returns. NULL for another kind of ZIP.
  *   - sentences end at . ! ? … ؟ 。 followed by a blank, except after an
  *     initial, a common abbreviation (Dr, Mr, Prof, vs, nr, ...) or before a
  *     lowercase letter.
@@ -722,7 +741,17 @@ PhraseChunk *phrase_document_split_buffer(const void *data, size_t len,
  * mapping. */
 char *phrase_pdf_text(const void *data, size_t len, size_t *out_len);
 
-/* Reads the whole file `path` (a .txt, .md, .html or .pdf file) and calls
+/* Text of an OpenDocument text file (.odt) held in data[0..len): as
+ * phrase_docx_text(). NULL if it is not an OpenDocument file or on out of
+ * memory. Free with free(). */
+char *phrase_odt_text(const void *data, size_t len, size_t *out_len);
+
+/* Text of a Word .docx held in data[0..len), malloc'd, NUL terminated:
+ * paragraphs separated by blank lines, headings as "# title", list items as
+ * "- item". NULL if it is not a .docx or on out of memory. Free with free(). */
+char *phrase_docx_text(const void *data, size_t len, size_t *out_len);
+
+/* Reads the whole file `path` (a .txt, .md, .html, .pdf or .docx file) and calls
  * phrase_document_split_buffer() on it.
  * NULL if the file cannot be read or on out of memory. */
 PhraseChunk *phrase_document_split_file(const char *path, size_t *count,

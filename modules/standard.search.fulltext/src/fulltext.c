@@ -10,9 +10,12 @@
  *
  *   segment = [postings][keys][key index][dictionary][sparse dictionary index]
  *     postings   per term: repeated  doc_delta, tf, pos_delta*tf   (key terms: doc_delta only)
+ *                lists with more than SKIP_INT entries end with a skip table + u64 table length:
+ *                for every SKIP_INT entries: varint(delta of last doc id before the block),
+ *                varint(delta of the block's byte offset).  Cursors use it to jump over blocks.
  *     keys       docs in blocks of 64: varint(len+1) key bytes   (0 = absent doc)
  *     key index  u64 offset of each 64-doc key block
- *     dictionary terms sorted by 64-bit hash, blocks of 128: hash(delta), df, len<<1|docs_only
+ *     dictionary terms sorted by 64-bit hash, blocks of 128: hash(delta), df, len<<2|has_skip<<1|docs_only
  *     sparse     per dictionary block: u64 first hash, u64 block offset, u64 postings offset
  *
  * A commit appends new segments + a new directory, fsyncs, then rewrites the 256 byte header
@@ -264,6 +267,10 @@ static int os_tmpfd(void) {
 #define MAX_TOK       96
 #define MAX_PHRASE    64
 #define MERGE_FACTOR  8
+#define SKIP_INT      128
+#ifndef FT_DISABLE_SKIP
+#define FT_DISABLE_SKIP 0   /* debug: ignore skip tables when reading */
+#endif
 #define SEED_WORD     0x1d8e4e27c47d124fULL
 #define SEED_KEY      0x9e3779b97f4a7c15ULL
 static const uint8_t MAGIC[8] = {'F', 'T', 'X', 'I', 'D', 'X', '1', 0};
@@ -405,250 +412,70 @@ static int rd_read(Rd *r, void *dst, size_t len) {
 }
 
 /* ======================================================================== */
-/* Stemmers                                                                 */
+/* Languages: official Snowball stemmers + tokenizer                        */
 /* ======================================================================== */
 
-typedef struct { const char *s, *r; } Rule;
+#include "stemmers/api.h"
+#include "stemmers/stem_english.h"
+#include "stemmers/stem_romanian.h"
+#include "stemmers/stem_german.h"
+#include "stemmers/stem_french.h"
+#include "stemmers/stem_spanish.h"
+#include "stemmers/stem_portuguese.h"
+#include "stemmers/stem_hungarian.h"
+#include "stemmers/stem_turkish.h"
+#include "stemmers/stem_arabic.h"
+#include "stemmers/stem_swedish.h"
+#include "stemmers/stem_norwegian.h"
+#include "stemmers/stem_finnish.h"
+#include "stemmers/stem_russian.h"
+#include "stemmers/stem_polish.h"
 
-static int ends(const char *w, size_t n, const char *s) {
-    size_t l = strlen(s); return l <= n && !memcmp(w + n - l, s, l);
-}
-static int longest(const char *w, size_t n, const Rule *t, size_t cnt) {
-    int b = -1; size_t bl = 0;
-    for (size_t i = 0; i < cnt; i++) {
-        size_t l = strlen(t[i].s);
-        if (l > bl && l <= n && !memcmp(w + n - l, t[i].s, l)) { b = (int)i; bl = l; }
-    }
-    return b;
-}
-static size_t repl(char *w, size_t n, size_t sl, const char *r) {
-    size_t rl = strlen(r); memcpy(w + n - sl, r, rl); return n - sl + rl;
-}
+typedef struct { struct SN_env *(*create)(void); void (*close)(struct SN_env *); int (*stem)(struct SN_env *); } SbOps;
+#define SB_OPS(L) static const SbOps ops_##L = {L##_create_env, L##_close_env, L##_stem}
+SB_OPS(english); SB_OPS(romanian); SB_OPS(german); SB_OPS(french); SB_OPS(spanish); SB_OPS(portuguese);
+SB_OPS(hungarian); SB_OPS(turkish); SB_OPS(arabic); SB_OPS(swedish);
+SB_OPS(norwegian); SB_OPS(finnish); SB_OPS(russian); SB_OPS(polish);
 
-/* ---- English: Porter2 (Snowball English) ---- */
-static int en_v(char c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'; }
-static size_t en_region(const char *w, size_t n, size_t start) {
-    for (size_t i = start + 1; i < n; i++) if (!en_v(w[i]) && en_v(w[i - 1])) return i + 1;
-    return n;
-}
-static int en_short_syl(const char *w, size_t n) {
-    if (n == 2) return en_v(w[0]) && !en_v(w[1]);
-    if (n >= 3) return !en_v(w[n - 3]) && en_v(w[n - 2]) && !en_v(w[n - 1]) &&
-                       w[n - 1] != 'w' && w[n - 1] != 'x' && w[n - 1] != 'Y';
-    return 0;
-}
+/* what the tokenizer hands to the stemmer */
+enum { M_ASCII = 0,    /* diacritics folded to ASCII before stemming                    */
+       M_LATIN1 = 1,  /* lower-cased ISO-8859-1 bytes: the stemmer sees the accents     */
+       M_UTF8 = 2 };  /* lower-cased UTF-8 (Latin letters, or Arabic script if .arabic) */
 
-static size_t stem_en(char *w, size_t n) {
-    static const char *ex[][2] = {
-        {"skis","ski"},{"skies","sky"},{"dying","die"},{"lying","lie"},{"tying","tie"},{"idly","idl"},
-        {"gently","gentl"},{"ugly","ugli"},{"early","earli"},{"only","onli"},{"singly","singl"},
-        {"sky","sky"},{"news","news"},{"howe","howe"},{"atlas","atlas"},{"cosmos","cosmos"},
-        {"bias","bias"},{"andes","andes"}};
-    static const char *inv[] = {"inning","outing","canning","herring","earring","proceed","exceed","succeed"};
-    static const Rule s2[] = {
-        {"tional","tion"},{"enci","ence"},{"anci","ance"},{"abli","able"},{"entli","ent"},{"izer","ize"},
-        {"ization","ize"},{"ational","ate"},{"ation","ate"},{"ator","ate"},{"alism","al"},{"aliti","al"},
-        {"alli","al"},{"fulness","ful"},{"ousli","ous"},{"ousness","ous"},{"iveness","ive"},{"iviti","ive"},
-        {"biliti","ble"},{"bli","ble"},{"ogi","og"},{"fulli","ful"},{"lessli","less"},{"li",""}};
-    static const Rule s3[] = {
-        {"tional","tion"},{"ational","ate"},{"alize","al"},{"icate","ic"},{"iciti","ic"},{"ical","ic"},
-        {"ful",""},{"ness",""},{"ative",""}};
-    static const Rule s4[] = {
-        {"al",""},{"ance",""},{"ence",""},{"er",""},{"ic",""},{"able",""},{"ible",""},{"ant",""},
-        {"ement",""},{"ment",""},{"ent",""},{"ism",""},{"ate",""},{"iti",""},{"ous",""},{"ive",""},
-        {"ize",""},{"ion",""}};
-    static const Rule s1b[] = {{"eedly",0},{"ingly",0},{"edly",0},{"eed",0},{"ing",0},{"ed",0}};
-    size_t i, r1, r2;
-    int k;
-
-    for (i = 0; i < n; i++) if (!((w[i] >= 'a' && w[i] <= 'z') || w[i] == '\'')) return n;
-    if (n <= 2) return n;
-    for (i = 0; i < sizeof ex / sizeof ex[0]; i++)
-        if (strlen(ex[i][0]) == n && !memcmp(w, ex[i][0], n)) { size_t l = strlen(ex[i][1]); memcpy(w, ex[i][1], l); return l; }
-    if (w[0] == '\'') { memmove(w, w + 1, n - 1); n--; }
-    if (n <= 2) return n;
-    if (w[0] == 'y') w[0] = 'Y';
-    for (i = 1; i < n; i++) if (w[i] == 'y' && en_v(w[i - 1])) w[i] = 'Y';
-
-    if (n >= 5 && !memcmp(w, "gener", 5)) r1 = 5;
-    else if (n >= 6 && !memcmp(w, "commun", 6)) r1 = 6;
-    else if (n >= 5 && !memcmp(w, "arsen", 5)) r1 = 5;
-    else r1 = en_region(w, n, 0);
-    r2 = r1 < n ? en_region(w, n, r1) : n;
-
-    /* step 0 */
-    if (ends(w, n, "'s'")) n -= 3; else if (ends(w, n, "'s")) n -= 2; else if (ends(w, n, "'")) n -= 1;
-    /* step 1a */
-    if (ends(w, n, "sses")) n -= 2;
-    else if (ends(w, n, "ied") || ends(w, n, "ies")) n -= (n > 4) ? 2 : 1;
-    else if (ends(w, n, "us") || ends(w, n, "ss")) { }
-    else if (n >= 1 && w[n - 1] == 's') { for (i = 0; i + 2 < n; i++) if (en_v(w[i])) { n--; break; } }
-    for (i = 0; i < sizeof inv / sizeof inv[0]; i++)
-        if (strlen(inv[i]) == n && !memcmp(w, inv[i], n)) goto done;
-    /* step 1b */
-    k = longest(w, n, s1b, 6);
-    if (k >= 0) {
-        size_t sl = strlen(s1b[k].s);
-        if (k == 0 || k == 3) { if (n - sl >= r1) n -= (k == 0) ? 3 : 1; }
-        else {
-            size_t m = n - sl; int hv = 0;
-            for (i = 0; i < m; i++) if (en_v(w[i])) { hv = 1; break; }
-            if (hv) {
-                n = m;
-                if (ends(w, n, "at") || ends(w, n, "bl") || ends(w, n, "iz")) w[n++] = 'e';
-                else if (n >= 2 && w[n - 1] == w[n - 2] && strchr("bdfgmnprt", w[n - 1])) n--;
-                else if (r1 >= n && en_short_syl(w, n)) w[n++] = 'e';
-            }
-        }
-    }
-    /* step 1c */
-    if (n > 2 && (w[n - 1] == 'y' || w[n - 1] == 'Y') && !en_v(w[n - 2])) w[n - 1] = 'i';
-    /* step 2 */
-    k = longest(w, n, s2, sizeof s2 / sizeof s2[0]);
-    if (k >= 0) {
-        size_t sl = strlen(s2[k].s);
-        if (n - sl >= r1) {
-            if (!strcmp(s2[k].s, "ogi")) { if (n - sl >= 1 && w[n - sl - 1] == 'l') n = repl(w, n, sl, "og"); }
-            else if (!strcmp(s2[k].s, "li")) { if (n >= 3 && strchr("cdeghkmnrt", w[n - 3])) n -= 2; }
-            else n = repl(w, n, sl, s2[k].r);
-        }
-    }
-    /* step 3 */
-    k = longest(w, n, s3, sizeof s3 / sizeof s3[0]);
-    if (k >= 0) {
-        size_t sl = strlen(s3[k].s);
-        if (n - sl >= r1) {
-            if (!strcmp(s3[k].s, "ative")) { if (n - sl >= r2) n -= sl; }
-            else n = repl(w, n, sl, s3[k].r);
-        }
-    }
-    /* step 4 */
-    k = longest(w, n, s4, sizeof s4 / sizeof s4[0]);
-    if (k >= 0) {
-        size_t sl = strlen(s4[k].s);
-        if (n - sl >= r2) {
-            if (!strcmp(s4[k].s, "ion")) { if (n - sl >= 1 && (w[n - sl - 1] == 's' || w[n - sl - 1] == 't')) n -= 3; }
-            else n -= sl;
-        }
-    }
-    /* step 5 */
-    if (n >= 1 && w[n - 1] == 'e') {
-        if (n - 1 >= r2) n--;
-        else if (n - 1 >= r1 && !en_short_syl(w, n - 1)) n--;
-    } else if (n >= 2 && w[n - 1] == 'l' && n - 1 >= r2 && w[n - 2] == 'l') n--;
-done:
-    for (i = 0; i < n; i++) if (w[i] == 'Y') w[i] = 'y';
-    return n;
-}
-
-/* ---- Romanian: Snowball-style, working on the diacritic-folded alphabet (a e i o u) ---- */
-static int ro_v(char c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'; }
-static size_t ro_region(const char *w, size_t n, size_t start) {
-    for (size_t i = start + 1; i < n; i++) if (!ro_v(w[i]) && ro_v(w[i - 1])) return i + 1;
-    return n;
-}
-
-static size_t stem_ro(char *w, size_t n) {
-    static const Rule s0[] = {
-        {"ului",""},{"ul",""},{"aua","a"},{"ea","e"},{"ele","e"},{"elor","e"},{"ii","i"},{"iua","i"},
-        {"iei","i"},{"iile","i"},{"iilor","i"},{"ilor","i"},{"ile","i"},{"atei","at"},{"atie","at"},{"atia","at"}};
-    static const Rule combo[] = {
-        {"abilitate","abil"},{"abilitati","abil"},{"abilitai","abil"},{"ibilitate","ibil"},
-        {"ivitate","iv"},{"ivitati","iv"},{"ivitai","iv"},
-        {"icitate","ic"},{"icitati","ic"},{"icitai","ic"},{"icator","ic"},{"icatori","ic"},{"iciv","ic"},
-        {"iciva","ic"},{"icive","ic"},{"icivi","ic"},{"ical","ic"},{"icala","ic"},{"icale","ic"},{"icali","ic"},
-        {"ativ","at"},{"ativa","at"},{"ative","at"},{"ativi","at"},{"atiune","at"},{"atoare","at"},
-        {"ator","at"},{"atori","at"},
-        {"itiv","it"},{"itiva","it"},{"itive","it"},{"itivi","it"},{"itiune","it"},{"itoare","it"},
-        {"itor","it"},{"itori","it"}};
-    static const Rule st[] = {
-        {"at",""},{"ata",""},{"ate",""},{"ati",""},{"ut",""},{"uta",""},{"ute",""},{"uti",""},
-        {"it",""},{"ita",""},{"ite",""},{"iti",""},{"ic",""},{"ica",""},{"ice",""},{"ici",""},
-        {"abil",""},{"abila",""},{"abile",""},{"abili",""},{"ibil",""},{"ibila",""},{"ibile",""},{"ibili",""},
-        {"oasa",""},{"oase",""},{"os",""},{"osi",""},{"ant",""},{"anta",""},{"ante",""},{"anti",""},
-        {"ator",""},{"atori",""},{"itate",""},{"itati",""},{"itai",""},{"iv",""},{"iva",""},{"ive",""},{"ivi",""},
-        {"iune",""},{"iuni",""},
-        {"ism","ist"},{"isme","ist"},{"ist","ist"},{"ista","ist"},{"iste","ist"},{"isti","ist"}};
-    /* "" = delete, "?" = delete only when preceded by a consonant or 'u' */
-    static const Rule vb[] = {
-        {"are",""},{"ere",""},{"ire",""},{"ind",""},{"indu",""},{"eze",""},{"easca",""},{"ez",""},
-        {"ezi",""},{"eaza",""},{"esc",""},{"esti",""},{"este",""},
-        {"am","?"},{"ati","?"},{"em","?"},{"eti","?"},{"im","?"},{"iti","?"},
-        {"asem","?"},{"asei","?"},{"aseti","?"},{"usem","?"},{"usei","?"},{"useti","?"},
-        {"isem","?"},{"isei","?"},{"iseti","?"}};
-    static const Rule vw[] = {{"ie",""},{"a",""},{"e",""},{"i",""}};
-    size_t i, pv, p1, p2;
-    int k, removed = 0;
-
-    for (i = 0; i < n; i++) if (!(w[i] >= 'a' && w[i] <= 'z')) return n;
-    if (n < 3) return n;
-    for (i = 1; i + 1 < n; i++)
-        if (ro_v(w[i - 1]) && (w[i] == 'u' || w[i] == 'i') && ro_v(w[i + 1])) w[i] -= 32;
-    pv = n;
-    if (!ro_v(w[1])) { for (i = 2; i < n; i++) if (ro_v(w[i])) { pv = i + 1; break; } }
-    else if (ro_v(w[0])) { for (i = 2; i < n; i++) if (!ro_v(w[i])) { pv = i + 1; break; } }
-    else pv = 3;
-    p1 = ro_region(w, n, 0);
-    p2 = p1 < n ? ro_region(w, n, p1) : n;
-
-    /* step 0 */
-    k = longest(w, n, s0, sizeof s0 / sizeof s0[0]);
-    if (k >= 0) {
-        size_t sl = strlen(s0[k].s);
-        if (n - sl >= p1) {
-            if (!strcmp(s0[k].s, "ile") && n >= 5 && w[n - 5] == 'a' && w[n - 4] == 'b') { }
-            else n = repl(w, n, sl, s0[k].r);
-        }
-    }
-    /* combo suffixes, repeated */
-    for (;;) {
-        k = longest(w, n, combo, sizeof combo / sizeof combo[0]);
-        if (k < 0) break;
-        size_t sl = strlen(combo[k].s);
-        if (n - sl < p1) break;
-        n = repl(w, n, sl, combo[k].r); removed = 1;
-    }
-    /* standard suffixes */
-    k = longest(w, n, st, sizeof st / sizeof st[0]);
-    if (k >= 0) {
-        size_t sl = strlen(st[k].s);
-        if (n - sl >= p2) {
-            if (!strcmp(st[k].s, "iune") || !strcmp(st[k].s, "iuni")) {
-                if (n - sl >= 1 && w[n - sl - 1] == 't') { n -= sl; removed = 1; }
-            } else { n = repl(w, n, sl, st[k].r); removed = 1; }
-        }
-    }
-    /* verb suffixes */
-    if (!removed) {
-        k = longest(w, n, vb, sizeof vb / sizeof vb[0]);
-        if (k >= 0) {
-            size_t sl = strlen(vb[k].s);
-            if (n - sl >= pv) {
-                if (vb[k].r[0] == '?') {
-                    if (n - sl >= 1 && (!ro_v(w[n - sl - 1]) || w[n - sl - 1] == 'u')) n -= sl;
-                } else n -= sl;
-            }
-        }
-    }
-    /* final vowel */
-    k = longest(w, n, vw, 4);
-    if (k >= 0) { size_t sl = strlen(vw[k].s); if (n - sl >= pv && n > sl) n -= sl; }
-    for (i = 0; i < n; i++) { if (w[i] == 'U') w[i] = 'u'; else if (w[i] == 'I') w[i] = 'i'; }
-    return n;
-}
-
-typedef size_t (*stem_fn)(char *, size_t);
-typedef struct { const char *name, *alias; stem_fn stem; int apos; } Lang;
+typedef struct { const char *name, *alias; const SbOps *ops; int mode, apos, turkic, arabic, cyrillic; } Lang;
+/* the index in this table is stored in the file header: only ever append */
 static const Lang LANGS[] = {
-    {"none", "", NULL, 0},
-    {"english", "en", stem_en, 1},
-    {"romanian", "ro", stem_ro, 0},
+    {"none",       "",   NULL,            M_ASCII,  0, 0, 0, 0},
+    {"english",    "en", &ops_english,    M_LATIN1, 1, 0, 0, 0},
+    {"romanian",   "ro", &ops_romanian,   M_ASCII,  0, 0, 0, 0},   /* Romanian text often lacks diacritics: fold first */
+    {"german",     "de", &ops_german,     M_LATIN1, 0, 0, 0, 0},
+    {"french",     "fr", &ops_french,     M_LATIN1, 0, 0, 0, 0},
+    {"spanish",    "es", &ops_spanish,    M_LATIN1, 0, 0, 0, 0},
+    {"portuguese", "pt", &ops_portuguese, M_LATIN1, 0, 0, 0, 0},
+    {"hungarian",  "hu", &ops_hungarian,  M_UTF8,   0, 0, 0, 0},
+    {"turkish",    "tr", &ops_turkish,    M_UTF8,   0, 1, 0, 0},   /* I -> dotless i, as in Turkish */
+    {"arabic",     "ar", &ops_arabic,     M_UTF8,   0, 0, 1, 0},
+    {"swedish",    "sv", &ops_swedish,    M_LATIN1, 0, 0, 0, 0},
+    {"norwegian",  "no", &ops_norwegian,  M_LATIN1, 0, 0, 0, 0},
+    {"finnish",    "fi", &ops_finnish,    M_LATIN1, 0, 0, 0, 0},
+    {"russian",    "ru", &ops_russian,    M_UTF8,   0, 0, 0, 1},
+    {"polish",     "pl", &ops_polish,     M_UTF8,   0, 0, 0, 0},
 };
 #define NLANG (sizeof LANGS / sizeof LANGS[0])
 
-/* ======================================================================== */
-/* Tokenizer: UTF-8 -> lower case, diacritics folded -> stem -> 64-bit hash  */
-/* ======================================================================== */
+/* runs a Snowball stemmer on w[0..n) in place; *st caches the stemmer environment */
+static size_t sb_run(void **st, const SbOps *ops, char *w, size_t n, size_t cap) {
+    struct SN_env *z = *st;
+    if (!z) { z = ops->create(); if (!z) return n; *st = z; }
+    if (SN_set_current(z, (int)n, (const symbol *)w) < 0) return n;
+    ops->stem(z);
+    size_t l = (size_t)z->l;
+    if (l > cap) l = cap;
+    memcpy(w, z->p, l);
+    return l;
+}
+
+/* ---- tokenizer ---- */
 
 typedef void (*tok_cb)(void *ctx, uint64_t hash, uint32_t pos);
 
@@ -657,7 +484,37 @@ static const char LXA[] = "aaaaaa" "cccccccc" "dddd" "eeeeeeeeee" "gggggggg" "hh
     "llllllllll" "nnnnnnnnn" "oooooo" "55" "rrrrrr" "ssssssss" "tttttt" "uuuuuuuuuuuu" "ww" "yyy" "zzzzzz" "s";
 _Static_assert(sizeof(LXA) == 129, "Latin Extended-A table");
 
-/* writes the folded UTF-8 form of cp, returns its length, or 0 if cp is not a word character */
+/* Arabic script: letters, tatweel, diacritics (tashkeel) and the Persian/Urdu letters */
+static int is_arabic_letter(uint32_t cp) {
+    return (cp >= 0x620 && cp <= 0x652) || (cp >= 0x671 && cp <= 0x6D3) || cp == 0x6D5 || (cp >= 0x6FA && cp <= 0x6FF);
+}
+static int is_cyrillic(uint32_t cp) { return cp >= 0x400 && cp <= 0x4FF; }
+static int is_arabic_digit(uint32_t cp) { return (cp >= 0x660 && cp <= 0x669) || (cp >= 0x6F0 && cp <= 0x6F9); }
+static int is_latin_letter(uint32_t cp) {
+    return (cp >= 0xC0 && cp <= 0xFF && cp != 0xD7 && cp != 0xF7) || (cp >= 0x100 && cp <= 0x17F) || (cp >= 0x218 && cp <= 0x21B);
+}
+/* lower case of a Latin letter (Latin-1 supplement, Latin Extended-A, Romanian comma letters) */
+static uint32_t lower_latin(uint32_t cp) {
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) return cp + 0x20;
+    if (cp == 0x130) return 'i';
+    if (cp == 0x131 || cp == 0x138 || cp == 0x149 || cp == 0x17F) return cp;
+    if (cp >= 0x100 && cp <= 0x137) return (cp & 1) ? cp : cp + 1;
+    if (cp >= 0x139 && cp <= 0x148) return (cp & 1) ? cp + 1 : cp;
+    if (cp >= 0x14A && cp <= 0x177) return (cp & 1) ? cp : cp + 1;
+    if (cp == 0x178) return 0xFF;
+    if (cp >= 0x179 && cp <= 0x17E) return (cp & 1) ? cp + 1 : cp;
+    if (cp == 0x218 || cp == 0x21A) return cp + 1;
+    return cp;
+}
+static size_t put_utf8(uint32_t cp, char *o) {
+    if (cp < 0x80) { o[0] = (char)cp; return 1; }
+    if (cp < 0x800) { o[0] = (char)(0xC0 | (cp >> 6)); o[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    o[0] = (char)(0xE0 | (cp >> 12)); o[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); o[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+/* writes the ASCII-folded / lower-cased form of letter cp (UTF-8 for other scripts),
+ * returns its length, or 0 if cp is not a word character */
 static size_t fold_cp(uint32_t cp, char *out) {
     const char *s = NULL; char t[2] = {0, 0};
     if (cp >= 0xC0 && cp <= 0xFF) {
@@ -673,7 +530,7 @@ static size_t fold_cp(uint32_t cp, char *out) {
     if (cp >= 0x391 && cp <= 0x3A9) cp += 0x20;
     else if (cp >= 0x410 && cp <= 0x42F) cp += 0x20;
     else if (cp >= 0x400 && cp <= 0x40F) cp += 0x50;
-    else if (!((cp >= 0x370 && cp <= 0x3FF) || (cp >= 0x430 && cp <= 0x4FF) || (cp >= 0x1E00 && cp <= 0x1EFF))) return 0;
+    else if (!((cp >= 0x370 && cp <= 0x3FF) || (cp >= 0x430 && cp <= 0x4FF) || (cp >= 0x1E00 && cp <= 0x1EFF) || is_arabic_letter(cp))) return 0;
     if (cp < 0x800) { out[0] = (char)(0xC0 | (cp >> 6)); out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
     out[0] = (char)(0xE0 | (cp >> 12)); out[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[2] = (char)(0x80 | (cp & 0x3F));
     return 3;
@@ -684,31 +541,64 @@ static int is_cjk(uint32_t cp) {
 }
 static int is_alpha_a(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 
-static void emit_tok(const Lang *L, char *tok, size_t tl, int nostem, tok_cb cb, void *ctx, uint32_t *pos) {
-    if (!nostem && L->stem) tl = L->stem(tok, tl);
-    cb(ctx, hash_bytes(tok, tl, SEED_WORD), (*pos)++);
+/* decodes one UTF-8 sequence, returns its length or 0 when invalid */
+static size_t utf8_dec(const char *s, size_t n, uint32_t *cp) {
+    const uint8_t *p = (const uint8_t *)s;
+    if (p[0] < 0x80) { *cp = p[0]; return 1; }
+    if ((p[0] & 0xE0) == 0xC0 && n >= 2 && (p[1] & 0xC0) == 0x80) { *cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); return 2; }
+    if ((p[0] & 0xF0) == 0xE0 && n >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F); return 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && n >= 4 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F); return 4;
+    }
+    return 0;
 }
 
-static void ft_tokenize(const Lang *L, const char *s, size_t n, tok_cb cb, void *ctx) {
-    char tok[MAX_TOK + 8]; size_t tl = 0, i = 0; uint32_t pos = 0;
-#define FLUSH() do { if (tl) { emit_tok(L, tok, tl, 0, cb, ctx, &pos); tl = 0; } } while (0)
+/* stemmer output (ISO-8859-1 or UTF-8) -> ASCII folded form that is hashed (Arabic stays Arabic) */
+static size_t fold_out(int mode, const char *in, size_t n, char *out) {
+    size_t o = 0, i = 0;
+    while (i < n) {
+        uint32_t cp; size_t k;
+        if ((uint8_t)in[i] < 0x80) { out[o++] = in[i++]; continue; }
+        if (mode == M_LATIN1) { cp = (uint8_t)in[i]; k = 1; }
+        else { k = utf8_dec(in + i, n - i, &cp); if (!k) { i++; continue; } }
+        i += k;
+        o += fold_cp(cp, out + o);
+    }
+    return o;
+}
+
+static void emit_tok(const Lang *L, void **st, char *tok, size_t tl, int nostem, tok_cb cb, void *ctx, uint32_t *pos) {
+    char fb[2 * MAX_TOK + 64], ob[4 * MAX_TOK + 128];
+    const char *res = tok;
+    if (!nostem && L->ops) {
+        memcpy(fb, tok, tl);
+        tl = sb_run(st, L->ops, fb, tl, sizeof fb);
+        if (L->mode == M_ASCII) res = fb;
+        else { tl = fold_out(L->mode, fb, tl, ob); res = ob; }
+    }
+#ifdef FT_DEBUG_STEM
+    FT_DEBUG_STEM(res, tl);
+#endif
+    cb(ctx, hash_bytes(res, tl, SEED_WORD), (*pos)++);
+}
+
+/* tokens are lower-cased; stemming is skipped for tokens with digits or non-Latin scripts */
+static void ft_tokenize(const Lang *L, void **st, const char *s, size_t n, tok_cb cb, void *ctx) {
+    char tok[MAX_TOK + 8]; size_t tl = 0, i = 0; uint32_t pos = 0; int raw = 0;
+#define FLUSH() do { if (tl) { emit_tok(L, st, tok, tl, raw, cb, ctx, &pos); tl = 0; } raw = 0; } while (0)
 #define ADD(ch) do { if (tl < MAX_TOK) tok[tl++] = (char)(ch); } while (0)
     while (i < n) {
-        uint8_t c = (uint8_t)s[i]; uint32_t cp; size_t k;
-        if (c < 0x80) { cp = c; k = 1; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F); k = 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 && ((uint8_t)s[i + 2] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 6) | ((uint8_t)s[i + 2] & 0x3F); k = 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
-                   ((uint8_t)s[i + 2] & 0xC0) == 0x80 && ((uint8_t)s[i + 3] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 12) |
-                 ((uint32_t)((uint8_t)s[i + 2] & 0x3F) << 6) | ((uint8_t)s[i + 3] & 0x3F); k = 4;
-        } else { FLUSH(); i++; continue; }
+        uint32_t cp;
+        size_t k = utf8_dec(s + i, n - i, &cp);
+        if (!k) { FLUSH(); i++; continue; }
         const char *start = s + i;
         i += k;
         if (cp < 0x80) {
-            if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) ADD(cp);
+            if (cp >= '0' && cp <= '9') { ADD(cp); raw = 1; }
+            else if (cp >= 'a' && cp <= 'z') ADD(cp);
+            else if (cp == 'I' && L->turkic && L->mode == M_UTF8) { ADD(0xC4); ADD(0xB1); }   /* I -> dotless i */
             else if (cp >= 'A' && cp <= 'Z') ADD(cp + 32);
             else if (L->apos && cp == '\'' && tl > 0 && i < n && is_alpha_a((uint8_t)s[i])) ADD('\'');
             else FLUSH();
@@ -716,10 +606,27 @@ static void ft_tokenize(const Lang *L, const char *s, size_t n, tok_cb cb, void 
         else if (is_cjk(cp)) {
             FLUSH();
             char t[8]; memcpy(t, start, k);
-            emit_tok(L, t, k, 1, cb, ctx, &pos);
+            emit_tok(L, st, t, k, 1, cb, ctx, &pos);
+        } else if (L->mode == M_LATIN1 && cp >= 0xC0 && cp <= 0xFF && cp != 0xD7 && cp != 0xF7) {
+            ADD(cp <= 0xDE ? cp + 0x20 : cp);           /* ß (0xDF) and the lower case letters stay */
+        } else if (L->mode == M_UTF8 && L->arabic && is_arabic_letter(cp)) {
+            char u[4]; size_t ul = put_utf8(cp, u);
+            for (size_t j = 0; j < ul; j++) ADD(u[j]);
+        } else if (L->mode == M_UTF8 && L->cyrillic && is_cyrillic(cp)) {
+            uint32_t lc = cp <= 0x40F ? cp + 0x50 : (cp >= 0x410 && cp <= 0x42F) ? cp + 0x20 : cp;   /* lower case */
+            char u[4]; size_t ul = put_utf8(lc, u);
+            for (size_t j = 0; j < ul; j++) ADD(u[j]);
+        } else if (L->mode == M_UTF8 && !L->arabic && is_latin_letter(cp)) {
+            char u[4]; size_t ul = put_utf8(lower_latin(cp), u);
+            for (size_t j = 0; j < ul; j++) ADD(u[j]);
+        } else if (is_arabic_digit(cp)) {
+            char u[4]; size_t ul = put_utf8(cp, u);
+            for (size_t j = 0; j < ul; j++) ADD(u[j]);
+            raw = 1;
         } else {
             char f[4]; size_t fl = fold_cp(cp, f);
-            if (fl) { for (size_t j = 0; j < fl; j++) ADD(f[j]); } else FLUSH();
+            if (fl) { for (size_t j = 0; j < fl; j++) { ADD(f[j]); if ((uint8_t)f[j] >= 0x80) raw = 1; } }
+            else FLUSH();
         }
     }
     FLUSH();
@@ -759,6 +666,7 @@ struct fulltext {
     uint64_t *del; size_t ndel;     /* committed deleted ids, sorted */
     uint64_t *pdel; size_t npdel;   /* removals not yet committed, sorted */
     MemSeg *mem;
+    void *stem_state;   /* Snowball environment (tokenizing happens under mu) */
 };
 typedef struct fulltext FT;
 
@@ -852,7 +760,7 @@ static int cmp_tk(const void *a, const void *b) {
 static int mem_add(FT *ft, const char *text, const char *key) {
     MemSeg *m = ft->mem;
     TkVec v = {0};
-    ft_tokenize(ft->L, text, strlen(text), tk_cb, &v);
+    ft_tokenize(ft->L, &ft->stem_state, text, strlen(text), tk_cb, &v);
     if (v.err) { free(v.a); errno = ENOMEM; return -1; }
     qsort(v.a, v.n, sizeof *v.a, cmp_tk);
     uint64_t lid = m->ndocs;
@@ -926,7 +834,7 @@ static void sw_abort(SegW *w) {
 static void sw_term_begin(SegW *w, uint64_t h, int docs_only) {
     w->term_hash = h; w->term_docs_only = docs_only; w->term_start = w->post.pos;
 }
-static void sw_term_end(SegW *w, uint64_t df) {
+static void sw_term_end(SegW *w, uint64_t df, int has_skip) {
     uint64_t len = w->post.pos - w->term_start;
     if (w->nterms % DICT_BLK == 0) {
         uint8_t t[24];
@@ -936,7 +844,7 @@ static void sw_term_end(SegW *w, uint64_t df) {
     } else out_vi(&w->dict, w->term_hash - w->prev_hash);
     w->prev_hash = w->term_hash;
     out_vi(&w->dict, df);
-    out_vi(&w->dict, (len << 1) | (w->term_docs_only ? 1 : 0));
+    out_vi(&w->dict, (len << 2) | (has_skip ? 2 : 0) | (w->term_docs_only ? 1 : 0));
     w->nterms++;
 }
 static void sw_key(SegW *w, const char *k, size_t kl, int absent) {
@@ -981,13 +889,13 @@ static int sw_finish(SegW *w, Seg *s) {
 /* Segment reading: dictionary lookup, cursors, keys                        */
 /* ======================================================================== */
 
-typedef struct { uint64_t off, len, df; int docs_only; const uint8_t *mem; } TermRef;
+typedef struct { uint64_t off, len, df; int docs_only, has_skip; const uint8_t *mem; } TermRef;
 
 static int seg_lookup(FT *ft, const Seg *s, uint64_t h, TermRef *out) {
     if (s->mem) {
         MemTerm *t = mem_find(s->mem, h);
         if (!t || !t->b.n) return 0;
-        out->mem = t->b.p; out->off = 0; out->len = t->b.n; out->df = t->df; out->docs_only = t->docs_only;
+        out->mem = t->b.p; out->off = 0; out->len = t->b.n; out->df = t->df; out->docs_only = t->docs_only; out->has_skip = 0;
         return 1;
     }
     if (!s->nterms) return 0;
@@ -1015,11 +923,12 @@ static int seg_lookup(FT *ft, const Seg *s, uint64_t h, TermRef *out) {
         if (r.err) break;
         hash = j == 0 ? v : hash + v;
         if (hash == h) {
-            out->off = s->post_off + off; out->len = lf >> 1; out->df = df; out->docs_only = (int)(lf & 1);
+            out->off = s->post_off + off; out->len = lf >> 2; out->df = df; out->docs_only = (int)(lf & 1);
+            out->has_skip = (int)((lf >> 1) & 1);
             out->mem = NULL; found = 1; break;
         }
         if (hash > h) break;
-        off += lf >> 1;
+        off += lf >> 2;
     }
     rd_close(&r);
     return found;
@@ -1059,18 +968,33 @@ static char *seg_key(FT *ft, const Seg *s, uint64_t id) {
 }
 
 typedef struct {
-    Rd rd; uint64_t base, left, lid, nread, doc; int docs_only, want_pos, begun;
+    Rd rd, sk; uint64_t base, left, df, lid, nread, doc;
+    int fd, docs_only, want_pos, begun, has_skip, sk_have;
+    uint64_t skleft, sk_prev, sk_off, sk_idx, ent_start, ent_end;
     uint32_t tf; uint32_t *pos; size_t pcap;
 } Cur;
 
 static int cur_open(Cur *c, FT *ft, const Seg *s, const TermRef *t, int want_pos) {
     memset(c, 0, sizeof *c);
-    c->base = s->first_id; c->left = t->df; c->docs_only = t->docs_only; c->want_pos = want_pos;
-    if (s->mem) rd_mem(&c->rd, t->mem, (size_t)t->len);
-    else rd_file(&c->rd, ft->fd, t->off, t->off + t->len, 8192);
-    return c->rd.err ? -1 : 0;
+    c->base = s->first_id; c->left = c->df = t->df; c->docs_only = t->docs_only; c->want_pos = want_pos; c->fd = ft->fd;
+    if (s->mem) { rd_mem(&c->rd, t->mem, (size_t)t->len); return c->rd.err ? -1 : 0; }
+    uint64_t end = t->off + t->len;
+    if (t->has_skip) {
+        uint8_t f[8];
+        if (t->len < 8 || pread_all(ft->fd, f, 8, end - 8) < 0) { errno = EINVAL; return -1; }
+        uint64_t sl = rd64le(f);
+        if (sl + 8 > t->len) { errno = EINVAL; return -1; }
+        end -= 8 + sl;
+        if (!FT_DISABLE_SKIP) {
+            c->has_skip = 1; c->skleft = (t->df - 1) / SKIP_INT;
+            rd_file(&c->sk, ft->fd, end, end + sl, 4096);
+        }
+    }
+    c->ent_start = t->off; c->ent_end = end;
+    rd_file(&c->rd, ft->fd, t->off, end, 8192);
+    return (c->rd.err || c->sk.err) ? -1 : 0;
 }
-static void cur_close(Cur *c) { rd_close(&c->rd); free(c->pos); c->pos = NULL; }
+static void cur_close(Cur *c) { rd_close(&c->rd); rd_close(&c->sk); free(c->pos); c->pos = NULL; }
 static uint64_t cur_next(Cur *c) {
     if (!c->left || c->rd.err) { c->doc = NO_DOC; return NO_DOC; }
     c->left--;
@@ -1097,8 +1021,32 @@ static uint64_t cur_next(Cur *c) {
     c->doc = c->base + c->lid;
     return c->doc;
 }
+/* use the skip table to jump to the last block whose preceding entry is still < target */
+static void cur_skip(Cur *c, uint64_t target) {
+    uint64_t tl = target - c->base, j_idx = 0, j_prev = 0, j_off = 0;
+    int jump = 0;
+    for (;;) {
+        if (!c->sk_have) {
+            if (!c->skleft) break;
+            c->sk_prev += rd_vi(&c->sk); c->sk_off += rd_vi(&c->sk); c->sk_idx += SKIP_INT; c->skleft--;
+            if (c->sk.err) { c->skleft = 0; break; }
+            c->sk_have = 1;
+        }
+        if (tl <= c->sk_prev) break;               /* keep this point for later seeks */
+        if (c->sk_idx >= c->nread) { jump = 1; j_idx = c->sk_idx; j_prev = c->sk_prev; j_off = c->sk_off; }
+        c->sk_have = 0;
+    }
+    if (!jump) return;
+    if (j_off > c->ent_end - c->ent_start || j_idx >= c->df) { c->rd.err = 1; return; }
+    rd_close(&c->rd);
+    rd_file(&c->rd, c->fd, c->ent_start + j_off, c->ent_end, 8192);
+    c->lid = j_prev; c->nread = j_idx; c->left = c->df - j_idx;
+    cur_next(c);
+}
 static uint64_t cur_seek(Cur *c, uint64_t target) {
     if (!c->begun) { c->begun = 1; cur_next(c); }
+    if (c->doc >= target) return c->doc;
+    if (c->has_skip) cur_skip(c, target);
     while (c->doc < target) cur_next(c);
     return c->doc;
 }
@@ -1130,7 +1078,7 @@ static int write_commit(FT *ft, int fd, uint64_t at, uint64_t garbage) {
     if (pwrite_all(fd, b.p, b.n, at) < 0 || (sync && os_fsync(fd) < 0)) { int e = errno; free(b.p); errno = e; return -1; }
     uint8_t h[HDR_SIZE]; memset(h, 0, sizeof h);
     memcpy(h, MAGIC, 8);
-    wr64le(h + 8, 1); wr64le(h + 16, (uint64_t)ft->lang_code); wr64le(h + 24, ft->generation + 1);
+    wr64le(h + 8, 3); wr64le(h + 16, (uint64_t)ft->lang_code); wr64le(h + 24, ft->generation + 1);
     wr64le(h + 32, ft->next_doc_id); wr64le(h + 40, at); wr64le(h + 48, b.n); wr64le(h + 56, garbage);
     wr64le(h + 64, fnv64(h, 64));
     if (pwrite_all(fd, h, HDR_SIZE, 0) < 0 || (sync && os_fsync(fd) < 0)) { int e = errno; free(b.p); errno = e; return -1; }
@@ -1176,7 +1124,7 @@ static int ft_load_dir(FT *ft, const uint8_t *h) {
 static int ft_refresh(FT *ft) {
     uint8_t h[HDR_SIZE];
     if (pread_all(ft->fd, h, HDR_SIZE, 0) < 0) return -1;
-    if (memcmp(h, MAGIC, 8) || rd64le(h + 64) != fnv64(h, 64) || rd64le(h + 8) != 1) { errno = EINVAL; return -1; }
+    if (memcmp(h, MAGIC, 8) || rd64le(h + 64) != fnv64(h, 64) || rd64le(h + 8) != 3) { errno = EINVAL; return -1; }
     uint64_t lang = rd64le(h + 16);
     if (lang >= NLANG || (ft->lang_req >= 0 && (int)lang != ft->lang_req)) { errno = EINVAL; return -1; }
     ft->lang_code = (int)lang; ft->L = &LANGS[lang];
@@ -1233,13 +1181,13 @@ static int ft_lock(FT *ft, int excl) {
 /* Merging, flushing, rewriting (exclusive lock held)                       */
 /* ======================================================================== */
 
-typedef struct { Rd rd; uint64_t idx, hash, df, len, off, run; int alive, docs_only; } DIt;
+typedef struct { Rd rd; uint64_t idx, hash, df, len, off, run; int alive, docs_only, has_skip; } DIt;
 static void dit_next(DIt *it, const Seg *s) {
     if (it->idx >= s->nterms) { it->alive = 0; return; }
     uint64_t v = rd_vi(&it->rd), df = rd_vi(&it->rd), lf = rd_vi(&it->rd);
     if (it->rd.err) { it->alive = 0; return; }
     it->hash = (it->idx % DICT_BLK == 0) ? v : it->hash + v;
-    it->df = df; it->len = lf >> 1; it->docs_only = (int)(lf & 1);
+    it->df = df; it->len = lf >> 2; it->docs_only = (int)(lf & 1); it->has_skip = (int)((lf >> 1) & 1);
     it->off = it->run; it->run += it->len; it->idx++; it->alive = 1;
 }
 
@@ -1264,15 +1212,21 @@ static int ft_merge(FT *ft, size_t i, size_t j) {
         uint64_t h = 0; int any = 0;
         for (size_t k = 0; k < K; k++) if (it[k].alive && (!any || it[k].hash < h)) { h = it[k].hash; any = 1; }
         if (!any) break;
-        int docs_only = 0, got = 0; uint64_t df = 0, last = 0;
+        int docs_only = 0, got = 0; uint64_t df = 0, last = 0, sprev = 0, soff = 0;
+        Buf tb = {0};
         for (size_t k = 0; k < K; k++) {
             if (!it[k].alive || it[k].hash != h) continue;
             if (!got) { docs_only = it[k].docs_only; sw_term_begin(&w, h, docs_only); got = 1; }
-            TermRef ref = {S[k].post_off + it[k].off, it[k].len, it[k].df, it[k].docs_only, NULL};
-            Cur c; cur_open(&c, ft, &S[k], &ref, !docs_only);
+            TermRef ref = {S[k].post_off + it[k].off, it[k].len, it[k].df, it[k].docs_only, it[k].has_skip, NULL};
+            Cur c;
+            if (cur_open(&c, ft, &S[k], &ref, !docs_only) < 0) { cur_close(&c); free(tb.p); goto fail; }
             for (uint64_t d = cur_next(&c); d != NO_DOC; d = cur_next(&c)) {
                 if (is_deleted(ft, d)) continue;
                 uint64_t lid = d - first;
+                if (df && df % SKIP_INT == 0) {
+                    uint64_t off = w.post.pos - w.term_start;
+                    buf_vi(&tb, last - sprev); buf_vi(&tb, off - soff); sprev = last; soff = off;
+                }
                 out_vi(&w.post, lid - last); last = lid;
                 if (!docs_only) {
                     out_vi(&w.post, c.tf);
@@ -1281,11 +1235,16 @@ static int ft_merge(FT *ft, size_t i, size_t j) {
                 }
                 df++;
             }
-            if (c.rd.err) { cur_close(&c); goto fail; }
+            if (c.rd.err) { cur_close(&c); free(tb.p); goto fail; }
             cur_close(&c);
             dit_next(&it[k], &S[k]);
         }
-        if (df) sw_term_end(&w, df);
+        if (df) {
+            int hs = tb.n > 0 && !tb.err;
+            if (hs) { uint8_t f[8]; out_put(&w.post, tb.p, tb.n); wr64le(f, tb.n); out_put(&w.post, f, 8); }
+            sw_term_end(&w, df, hs);
+        }
+        free(tb.p);
         if (w.post.err) goto fail;
     }
     for (size_t k = 0; k < K; k++) {
@@ -1335,6 +1294,17 @@ static int cmp_memterm(const void *a, const void *b) {
     return x->hash < y->hash ? -1 : x->hash > y->hash;
 }
 
+/* skip table for an in-RAM posting buffer */
+static void build_skip(const MemTerm *t, Buf *tb) {
+    Rd r; rd_mem(&r, t->b.p, t->b.n);
+    uint64_t lid = 0, sprev = 0, soff = 0;
+    for (uint64_t e = 0; e < t->df && !r.err; e++) {
+        if (e && e % SKIP_INT == 0) { buf_vi(tb, lid - sprev); buf_vi(tb, r.bp - soff); sprev = lid; soff = r.bp; }
+        uint64_t d = rd_vi(&r); lid = (e ? lid : 0) + d;
+        if (!t->docs_only) { uint64_t tf = rd_vi(&r); while (tf-- && !r.err) rd_vi(&r); }
+    }
+}
+
 static int ft_write_mem_segment(FT *ft) {
     MemSeg *m = ft->mem;
     SegW w;
@@ -1347,7 +1317,11 @@ static int ft_write_mem_segment(FT *ft) {
     for (size_t i = 0; i < n; i++) {
         sw_term_begin(&w, terms[i]->hash, terms[i]->docs_only);
         out_put(&w.post, terms[i]->b.p, terms[i]->b.n);
-        sw_term_end(&w, terms[i]->df);
+        Buf tb = {0}; int hs = 0;
+        if (terms[i]->df > SKIP_INT) build_skip(terms[i], &tb);
+        if (tb.n && !tb.err) { uint8_t f[8]; out_put(&w.post, tb.p, tb.n); wr64le(f, tb.n); out_put(&w.post, f, 8); hs = 1; }
+        free(tb.p);
+        sw_term_end(&w, terms[i]->df, hs);
     }
     free(terms);
     for (uint64_t d = 0; d < m->ndocs; d++) sw_key(&w, m->keys[d], strlen(m->keys[d]), 0);
@@ -1601,6 +1575,7 @@ void fulltext_free(fulltext *ft) {
     if (!ft) return;
     fulltext_flush(ft);
     if (ft->fd >= 0) os_close(ft->fd);
+    if (ft->stem_state && ft->L && ft->L->ops) ft->L->ops->close(ft->stem_state);
     free(ft->path); mem_free(ft->mem); ft_free_dir(ft); free(ft->pdel);
     ft_mutex_destroy(&ft->mu);
     free(ft);
@@ -1631,7 +1606,7 @@ static int parse_query(FT *ft, const char *q, Query *Q) {
         if (q[i] == '"') { i++; s = i; while (i < n && q[i] != '"') i++; e = i; if (i < n) i++; }
         else { s = i; while (i < n && !is_sp(q[i]) && q[i] != '"') i++; e = i; }
         HVec v = {0};
-        ft_tokenize(ft->L, q + s, e - s, hv_cb, &v);
+        ft_tokenize(ft->L, &ft->stem_state, q + s, e - s, hv_cb, &v);
         if (!v.n) { free(v.h); continue; }
         if (v.n > MAX_PHRASE) v.n = MAX_PHRASE;
         if (Q->n == Q->cap) {
@@ -1831,7 +1806,7 @@ fulltext_results *fulltext_search(fulltext *ft, const char *query, uint64_t star
     for (size_t si = 0; si <= nseg; si++) {
         if (eval_seg(ft, &Q, si < nseg ? &ft->segs[si] : &ms, (uint32_t)si, &hp) < 0 || hp.err) { if (!errno) errno = EIO; goto out; }
     }
-    qsort(hp.a, hp.n, sizeof *hp.a, cmp_hit);
+    if (hp.n) qsort(hp.a, hp.n, sizeof *hp.a, cmp_hit);
     res = calloc(1, sizeof *res);
     if (!res) goto out;
     res->total = hp.total;

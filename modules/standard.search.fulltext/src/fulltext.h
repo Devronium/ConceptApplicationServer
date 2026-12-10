@@ -6,7 +6,9 @@
  * - 64-bit document ids, delta/varint compressed postings, immutable segments
  *   merged in the background (log-structured), so the index is not limited by RAM.
  * - whole-file locking (flock on POSIX, LockFileEx on Windows): shared lock for searches, exclusive lock for commits.
- * - Stemmers: english (Porter2), romanian (Snowball-style, diacritic-insensitive).
+ * - Stemmers: the official Snowball stemmers for english, romanian, german, french, spanish,
+ *   portuguese, hungarian, turkish, arabic, swedish, norwegian, finnish and russian (see stemmers/).  Matching is case- and
+ *   accent-insensitive (Arabic: also ignores diacritics and tatweel).
  *
  * Query syntax:   word  +mustword  -notword  "exact phrase"  +"must phrase"  -"not phrase"
  *   - if the query has at least one + clause, every + clause must match;
@@ -46,7 +48,10 @@ typedef struct {
 } fulltext_results;
 
 /* Open (or create) the store.
- * language: "english", "romanian" (also "en", "ro") or "none". NULL = use the language the file
+ * language: "english", "romanian", "german", "french", "spanish", "portuguese", "hungarian",
+ * "turkish", "arabic", "swedish", "norwegian", "finnish", "russian" (or "en", "ro", "de", "fr", "es",
+ * "pt", "hu", "tr", "ar", "sv", "no", "fi", "ru") or "none" (no stemming).
+ * NULL = use the language the file
  * was created with (english for a new file). A different language than the file's fails (EINVAL).
  * Returns NULL and sets errno on failure. */
 fulltext *fulltext_new(const char *store_file_name, const char *language, unsigned flags);
