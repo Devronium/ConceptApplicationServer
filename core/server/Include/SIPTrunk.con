@@ -351,6 +351,7 @@ class RTPWorker {
 class SRTPContext {
 	var srtp_in;
 	var srtp_out;
+	var generated_key_data;
 
 	private Init(var rtp, key_data, tag_size = 32) {
 		if (rtp)
@@ -371,7 +372,9 @@ class SRTPContext {
 	}
 
 	RandomInit(tag_size = 32) {
-		var key_data = MasterSecret(CryptoRandom(30));
+		if (!generated_key_data)
+			generated_key_data = MasterSecret(CryptoRandom(30));
+		var key_data = generated_key_data;
 		LocalInit(key_data, tag_size);
 		return key_data;
 	}
@@ -548,7 +551,9 @@ class SIPSession {
 		for (var attempt = 0; attempt < 64; attempt ++) {
 			rtp = new UDPSocket();
 			try {
-				rtp.Bind(rtp_port);
+				var bind_res = rtp.Bind(rtp_port);
+				if (bind_res < 0)
+					throw "bind failed";
 				bound = true;
 				break;
 			} catch (var exc) {
@@ -1669,7 +1674,7 @@ class SIPSession {
 	}
 
 	_iterateStarted(var ops) {
-		if ((packet_time >= microseconds()) && (rtp)) {
+		if ((packet_time <= microseconds()) && (rtp)) {
 			if ((remote_host) && (remote_port > 0)) {
 				// buf = SubStr(this.s.emptyData, 0, chunk_size / 1000 * 8);
 				StrSlice(buf, this.s.emptyData, 0, chunk_size / 1000 * 8, true);
@@ -1806,7 +1811,7 @@ class SIPMessage {
 		msg.Protocol = this.Protocol;
 		msg.ServerCode = code;
 		if (stack) {
-			var exp = stack.SIPCodeText(this.ServerCode);
+			var exp = stack.SIPCodeText(msg.ServerCode);
 			if (exp)
 				msg.ServerCodeText = exp;
 		}
