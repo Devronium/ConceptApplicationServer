@@ -1228,6 +1228,7 @@ pragma used
 						obj.c = "";
 					if ((!obj.d) || (typeof obj.d != "string") || (Pos(obj.d, "/") > 0) || (Pos(obj.d, "\\") > 0) || (obj.d == "..") || (obj.d == ".")) {
 						r = new R();
+						r.q = obj.q;
 						r.e = ERR_DB;
 						r.et = ERR_DB_S;
 						if ((!obj.io) || (obj.io != current_worker))
@@ -1237,6 +1238,7 @@ pragma used
 					} else
 					if ((obj.c) && ((Pos(obj.c, "/") > 0) || (Pos(obj.c, "\\") > 0))) {
 						r = new R();
+						r.q = obj.q;
 						r.e = ERR_DB;
 						r.et = ERR_DB_S;
 						if ((!obj.io) || (obj.io != current_worker))
@@ -2894,7 +2896,7 @@ pragma used
 										if (trigger) {
 											if (trigger.OnJSInsert) {
 												obj.p['$'] = id;
-												trigger_error = JSTrigger(db, o, trigger.OnJSInsert);
+												trigger_error = JSTrigger(db, obj.p, trigger.OnJSInsert);
 												if (trigger_error) {
 													r.e = ERR_TRIGGER;
 													r.et = "OnInsert(JS): " + trigger_error;
