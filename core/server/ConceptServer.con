@@ -375,7 +375,7 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 	sessionfilename(session_id) {
 		if ((Pos(session_id, ".") > 0) || (Pos(session_id, "/") > 0) || (Pos(session_id, "\\") > 0))
 			session_id = "dummy";
-		return sessionpath + "/" + sessionid + ".ess";
+		return sessionpath + "/" + session_id + ".ess";
 	}
 
 	writesession(sessiondata, session_id) {
@@ -1640,7 +1640,6 @@ pragma used
 				"SERVER_PROTOCOL": "HTTP/1.1",
 				"SERVER_SOFTWARE":  SERVER_SOFTWARE,
 				"REDIRECT_STATUS": 200,
-				"REDIRECT_STATUS": "CGI",
 				"CONTENT_LENGTH": headers["content-length"] ?? "",
 				"CONTENT_TYPE": headers["content-type"] ?? "",
 				"HTTP_ACCEPT_LANGUAGE": headers["accept-language"] ?? "",
@@ -1710,7 +1709,6 @@ pragma used
 				"SERVER_PROTOCOL=HTTP/1.1",
 				"SERVER_SOFTWARE=" + SERVER_SOFTWARE,
 				"REDIRECT_STATUS=200",
-				"REDIRECT_STATUS=CGI",
 				"CONTENT_LENGTH=" + (headers["content-length"] ?? ""),
 				"CONTENT_TYPE=" + (headers["content-type"] ?? ""),
 				"HTTP_ACCEPT_LANGUAGE=" + (headers["accept-language"] ?? ""),
@@ -2693,7 +2691,6 @@ pragma used
 				"SERVER_PROTOCOL": "HTTP/2.0",
 				"SERVER_SOFTWARE":  SERVER_SOFTWARE,
 				"REDIRECT_STATUS": 200,
-				"REDIRECT_STATUS": "CGI",
 				"CONTENT_LENGTH": this.GetHeader("content-length", headers),
 				"CONTENT_TYPE": this.GetHeader("content-type", headers),
 				"HTTP_ACCEPT_LANGUAGE": this.GetHeader("accept-language", headers),
@@ -2771,7 +2768,6 @@ pragma used
 				"SERVER_PROTOCOL=HTTP/2.0",
 				"SERVER_SOFTWARE=" + SERVER_SOFTWARE,
 				"REDIRECT_STATUS=200",
-				"REDIRECT_STATUS=CGI",
 				"CONTENT_LENGTH=" + this.GetHeader("content-length", headers),
 				"CONTENT_TYPE=" + this.GetHeader("content-type", headers),
 				"HTTP_ACCEPT_LANGUAGE=" + this.GetHeader("accept-language", headers),
@@ -3061,7 +3057,7 @@ class ConceptServer extends IniCache {
 					if ((this.cgiother) && (IsSet(this.cgiother, content_type))) {
 						query = httpserver.getQuery(headers);
 						if (http_version == 2) {
-							cgi_child = h2worker.CreateCGI(socket, stream, this.Owner.cgiother[content_type], headers[":root"] ?? "", headers[":path"], filename, query, headers["host"] ?? "", this.port, 1, httpserver.defaultHeaders(http_version));
+							cgi_child = h2worker.CreateCGI(socket, stream, this.cgiother[content_type], headers[":root"] ?? "", headers[":path"], filename, query, (headers["host"] ?? headers[":authority"]) ?? "", this.port, 0, httpserver.defaultHeaders(http_version));
 							if (cgi_child) {
 								httpserver.addEvent(cgi_child.IterateEventLoop);
 								return REQUEST_HANDLED;
@@ -3069,7 +3065,7 @@ class ConceptServer extends IniCache {
 								return REQUEST_CGI_ERROR;
 						} else {
 							worker = this.ChooseWorker();
-							worker.AddObject(new WDataContainer(socket.Socket, filename, headers, query, "", headers[":method"], headers[":host"] ?? "", headers[":path"], this.getPort(tls), this.Owner.cgiother[content_type], headers[":root"], false));
+							worker.AddObject(new WDataContainer(socket.Socket, filename, headers, query, "", headers[":method"], headers[":host"] ?? "", headers[":path"], this.getPort(tls), this.cgiother[content_type], headers[":root"], false));
 							return REQUEST_DETACH;
 						}
 					}
