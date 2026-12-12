@@ -6599,6 +6599,7 @@ static int pd_putc(PdBuf *b, char c)
     return 0;
 }
 
+#ifndef PHRASE_NO_RICH_TEXT   /* only the rich-text extractors use it */
 static int pd_put(PdBuf *b, const char *s, size_t n)
 {
     if (pd_reserve(b, n))
@@ -6608,6 +6609,7 @@ static int pd_put(PdBuf *b, const char *s, size_t n)
     b->p[b->n] = 0;
     return 0;
 }
+#endif
 
 static char *pd_dup(const char *s, size_t n)
 {
@@ -6874,6 +6876,7 @@ static int pd_has_closing(const char *p, const char *end)
     return 0;
 }
 
+#ifndef PHRASE_NO_RICH_TEXT   /* ---- rich text: HTML ---- */
 /* ---------- HTML -> text ---------- */
 /*
  * pd_html_to_text() turns a web page into a text with the structure the
@@ -7330,6 +7333,8 @@ static int pd_looks_html(const char *t, size_t len)
             return 1;
     return 0;
 }
+
+#endif /* !PHRASE_NO_RICH_TEXT (HTML) */
 
 /* Source position of a position of the converted text. */
 static size_t pd_map(const PdCtx *c, size_t pos)
@@ -8025,6 +8030,7 @@ static int pd_pack(PdCtx *c, PdOut *o, size_t maxw, size_t minw, int flags)
     return 0;
 }
 
+#ifndef PHRASE_NO_RICH_TEXT   /* ---- rich text: PDF, DOCX, ODT (ZIP + XML) ---- */
 /* ====================================================================== */
 /*  PDF text extraction                                                   */
 /* ====================================================================== */
@@ -11263,6 +11269,34 @@ char *phrase_odt_text(const void *data, size_t len, size_t *out_len)
     return r.p;
 }
 
+#else /* PHRASE_NO_RICH_TEXT: the public extractors exist but support nothing */
+
+char *phrase_pdf_text(const void *data, size_t len, size_t *out_len)
+{
+    (void)data; (void)len;
+    if (out_len)
+        *out_len = 0;
+    return NULL;
+}
+
+char *phrase_docx_text(const void *data, size_t len, size_t *out_len)
+{
+    (void)data; (void)len;
+    if (out_len)
+        *out_len = 0;
+    return NULL;
+}
+
+char *phrase_odt_text(const void *data, size_t len, size_t *out_len)
+{
+    (void)data; (void)len;
+    if (out_len)
+        *out_len = 0;
+    return NULL;
+}
+
+#endif /* !PHRASE_NO_RICH_TEXT (PDF, DOCX, ODT) */
+
 static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
                                   size_t max_words, size_t min_words,
                                   int flags)
@@ -11270,7 +11304,10 @@ static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
     PdCtx c;
     PdOut o;
     PdBuf conv = { NULL, 0, 0 };
-    int ok, html, pdf, docx;
+    int ok;
+#ifndef PHRASE_NO_RICH_TEXT
+    int html, pdf, docx;
+#endif
 
     if (count)
         *count = 0;
@@ -11286,6 +11323,7 @@ static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
     memset(&c, 0, sizeof c);
     memset(&o, 0, sizeof o);
     c.keep_code = (flags & PHRASE_DOC_KEEP_CODE) != 0;
+#ifndef PHRASE_NO_RICH_TEXT
     pdf = (flags & PHRASE_DOC_PDF) ||
           (len >= 5 && memcmp(text, "%PDF-", 5) == 0);
     docx = !pdf && ((flags & PHRASE_DOC_DOCX) ||
@@ -11325,15 +11363,29 @@ static PhraseChunk *pd_split_impl(const char *text, size_t len, size_t *count,
         c.src = text;
         c.src_len = len;
         c.md = 0;
-    } else if (flags & PHRASE_DOC_MARKDOWN)
+    } else
+#else
+    /* rich text is compiled out: a format that was asked for (or that is recognised by its
+     * header: PDF, Word / OpenDocument ZIP) cannot be read -> NULL. HTML is not auto-detected
+     * (the page is split as plain text) and PHRASE_DOC_HTML_ALL is ignored. */
+    if ((flags & (PHRASE_DOC_PDF | PHRASE_DOC_DOCX | PHRASE_DOC_ODT | PHRASE_DOC_HTML)) ||
+        (len >= 5 && memcmp(text, "%PDF-", 5) == 0) ||
+        (len >= 4 && memcmp(text, "PK\x03\x04", 4) == 0))
+        return NULL;
+#endif
+    if (flags & PHRASE_DOC_MARKDOWN)
         c.md = 1;
     else if (flags & PHRASE_DOC_PLAIN)
         c.md = 0;
     else
         c.md = pd_looks_markdown(text, len);
 
+#ifndef PHRASE_NO_RICH_TEXT
     ok = (html || pdf || docx) ? pd_scan(&c, conv.p ? conv.p : "", conv.n)
                        : pd_scan(&c, text, len);
+#else
+    ok = pd_scan(&c, text, len);
+#endif
     free(conv.p);
     if (ok || pd_pack(&c, &o, max_words, min_words, flags)) {
         size_t i;

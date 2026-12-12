@@ -614,6 +614,29 @@ int polyline_similarity_bestmatch_ex(const Curve *a, const Curve *list,
  *   phrase_document_curves_free(cv, cn);
  *   phrase_document_free(docs);
  */
+/*
+ * Rich text support: HTML, PDF, DOCX and ODT (OpenDocument text) input, with
+ * the ZIP / XML / inflate / font-decoding code it needs, is built in by
+ * default. Compile phrase_curve.c with -DPHRASE_NO_RICH_TEXT to leave all of it
+ * out (a much smaller library when you only index plain text and markdown).
+ * Then:
+ *   - txt and md are handled exactly as before;
+ *   - phrase_document_split*() return NULL for a PDF ("%PDF-" header or
+ *     PHRASE_DOC_PDF), for a Word / OpenDocument file ("PK\3\4" header or
+ *     PHRASE_DOC_DOCX / PHRASE_DOC_ODT) and when PHRASE_DOC_HTML is requested;
+ *   - HTML is not detected: a web page is split as plain text (tags and
+ *     entities are not interpreted), and PHRASE_DOC_HTML_ALL has no effect;
+ *   - phrase_pdf_text(), phrase_docx_text() and phrase_odt_text() still exist
+ *     (so the program links) but always return NULL, with *out_len = 0.
+ * The PHRASE_DOC_* flag values and PhraseChunk do not change. PHRASE_RICH_TEXT
+ * is defined by this header when rich text support is built in; check it with
+ * #ifdef if your code has to know. Define PHRASE_NO_RICH_TEXT for the library
+ * and for every file that includes this header (the macro is the only switch).
+ */
+#ifndef PHRASE_NO_RICH_TEXT
+#define PHRASE_RICH_TEXT 1
+#endif
+
 typedef struct {
     char  *text;      /* the passage, malloc'd, one line (single blanks, no  */
                       /* markdown marks / URLs); NULL only in the terminator */
