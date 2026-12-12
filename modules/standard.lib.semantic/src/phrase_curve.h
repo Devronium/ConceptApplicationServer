@@ -848,4 +848,78 @@ double phrase_words_exists(const char *phrase, const char *language);
  * curve_list_size > 0. With curve_list_size == 0 only the plane is drawn.
  */
 char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
+
+/* ------------------------------------------------------------------ */
+/* Structured extraction: fill a JSON template from free text         */
+/* ------------------------------------------------------------------ */
+
+/* Tunables of phrase_structurize(). */
+#define PHRASE_STRUCT_THRESHOLD     0.50 /* similarity for a value / flag  */
+#define PHRASE_STRUCT_CUE_THRESHOLD 0.35 /* similarity for "what is asked" */
+#define PHRASE_STRUCT_FLAG_THRESHOLD 0.60 /* similarity for a flag (1/0)   */
+#define PHRASE_STRUCT_SPELLING      0.80 /* spelling ratio for literals    */
+#define PHRASE_STRUCT_NEAR          8    /* words between a cue and its value */
+
+/*
+ * Reads `text` (what somebody said or wrote, e.g. a speech recognition
+ * result) and returns the `json` template populated with what it says, as a
+ * malloc'd, NUL-terminated JSON string (free() it); NULL on a template that
+ * cannot be read or out of memory. `lang` is as everywhere ("ro", "en", ...;
+ * NULL or "auto" detects it from the text).
+ *
+ * The template is one JSON object; the value of each key says what to look
+ * for, the key may carry hints in ( ):
+ *
+ *   "name": ""                    any string: the words that follow the key
+ *                                 (or its hint) in the text, capitalised or
+ *                                 unknown words first ("Vasile Ion"). A key
+ *                                 without a hint that is not found in the text
+ *                                 gets the one capitalised word (run) of the
+ *                                 text that no other key used, if there is
+ *                                 exactly one ("I am Anna")
+ *   "place(where we meet)": "home|park|other"
+ *                                 one of the listed values. Each value may
+ *                                 have its own expressions:
+ *                                 "high(income over 4500)|low". The first
+ *                                 value is not special; "other" (altul,
+ *                                 autre, ...) is chosen when the key was
+ *                                 asked but none of the values matched
+ *   "amount due": 0               a number (any number except 1): digits
+ *                                 (100000, 100 000, 100.000, 2,5, 10k, 10 mii)
+ *                                 or words (zece mii, twenty one thousand)
+ *   "can come": 1                 flag (the value 1, or 1/0): 1 when the key's
+ *                                 expression matches the text, 0 when it
+ *                                 matches but is negated ("nu pot veni",
+ *                                 "I can't come")
+ *   "hobbies": ["hiking(do you like walking/hiking)", "walking"]
+ *                                 an array: every listed value that matches,
+ *                                 with the same ( ) notation as above
+ *
+ * ( ) holds the expressions to look for, separated by | (the key's own name
+ * is used when there is none). They are matched by meaning, with the same
+ * polyline similarity as the rest of the library (so "doresc sa fiu
+ * contactat" matches "doreste sa fie contactat", in any supported language,
+ * the expression and the text may even be in different ones), and, for
+ * values, by spelling too, so a misheard "bucur esti" still gives
+ * "Bucuresti". The text is first corrected against the expected values with
+ * phrase_correct(). A word of the text is used by one key only: the number in
+ * "venituri peste 4500" is not the "amount due".
+ *
+ * The result keeps the keys in the template's order, without the ( ) part.
+ * A value that is not in the text is "" (for every type) and its key is
+ * listed in "$missing", which is added only when something is missing.
+ * Comments and other junk around the entries of the template (and trailing
+ * commas) are ignored.
+ *
+ * Example:
+ *   char *r = phrase_structurize(
+ *       "{\"nume(cum te numesti)\": \"\", \"judetul\": \"Constanta|Cluj\","
+ *       " \"suma\": 0, \"contact(doreste sa fie contactat)\": 1}",
+ *       "Ma numesc Vasile Ion, sunt din Constanta, doresc 100000 de lei. "
+ *       "Doresc sa fiu contactat", "ro");
+ *   -> {"nume": "Vasile Ion", "judetul": "Constanta", "suma": 100000,
+ *       "contact": 1}
+ */
+char *phrase_structurize(const char *json, const char *text, const char *lang);
+
 #endif

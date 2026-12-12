@@ -19,6 +19,8 @@ extern "C" {
     CONCEPT_FUNCTION(phrase_correct);
     CONCEPT_FUNCTION(phrase_document_split);
 
+    CONCEPT_FUNCTION(phrase_structurize);
+
     CONCEPT_FUNCTION(phrase_svg);
 }
 #endif // __LIBRARY_H

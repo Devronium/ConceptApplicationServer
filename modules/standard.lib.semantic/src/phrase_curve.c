@@ -11551,3 +11551,1675 @@ void phrase_document_curves_free(Curve *list, size_t count)
         curve_free(&list[i]);
     free(list);
 }
+
+/* ====================================================================== */
+/*  phrase_structurize(): fill a JSON template from free text             */
+/* ====================================================================== */
+
+#define ST_MAXW 10                    /* longest window, in tokens          */
+
+typedef struct { size_t off, len; } StTok;
+
+typedef struct {
+    const char    *text;
+    size_t         tlen;
+    Lang           L;
+    char           lang[8];
+    StTok         *t;
+    size_t         n;
+    Curve         *cv;               /* window cache, [n * ST_MAXW]        */
+    unsigned char *have;
+    unsigned char *claim;            /* token already used by another key  */
+} StDoc;
+
+typedef struct { char **v; size_t n, cap; } StList;
+
+typedef struct {
+    char   *val;                     /* what is returned                   */
+    StList  ex;                      /* expressions that select it         */
+} StOpt;
+
+enum { ST_STRING, ST_ENUM, ST_NUMBER, ST_BOOL, ST_ARRAY };
+
+typedef struct {
+    char          *label;
+    StList         cue;              /* the ( ) part of the key            */
+    int            type;
+    StOpt         *opt;
+    size_t         nopt;
+    int            found;            /* 0 = missing                        */
+    int            rtype;            /* 0 string, 1 number, 2 bool, 3 array */
+    char          *rstr;
+    double         rnum;
+    int            rbool;
+    unsigned char *rsel;             /* array: which options matched       */
+} StKey;
+
+typedef struct { double score; size_t start, len; int ok; } StHit;
+typedef struct { double v; size_t t0, t1; } StNum;
+typedef struct { StNum *a; size_t n, cap; } StNums;
+
+typedef struct {
+    StDoc *raw;                      /* the text as given                  */
+    StDoc *cor;                      /* the text after phrase_correct()    */
+    SBuf   words;                    /* " word word ": words already used  */
+} StCtx;
+
+/* ---------- small helpers ---------- */
+
+static char *st_dup(const char *s, size_t n)
+{
+    char *r = (char *)malloc(n + 1);
+
+    if (!r)
+        return NULL;
+    memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+static void st_trim(const char **s, size_t *n)
+{
+    while (*n && (**s == ' ' || **s == '\t' || **s == '\r' || **s == '\n')) {
+        (*s)++;
+        (*n)--;
+    }
+    while (*n && ((*s)[*n - 1] == ' ' || (*s)[*n - 1] == '\t' ||
+                  (*s)[*n - 1] == '\r' || (*s)[*n - 1] == '\n'))
+        (*n)--;
+}
+
+static int st_list_push(StList *l, char *s)
+{
+    if (!s)
+        return -1;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 4;
+        char **nv = (char **)realloc(l->v, nc * sizeof *nv);
+
+        if (!nv) {
+            free(s);
+            return -1;
+        }
+        l->v = nv;
+        l->cap = nc;
+    }
+    l->v[l->n++] = s;
+    return 0;
+}
+
+static void st_list_free(StList *l)
+{
+    size_t i;
+
+    for (i = 0; i < l->n; i++)
+        free(l->v[i]);
+    free(l->v);
+    memset(l, 0, sizeof *l);
+}
+
+static int st_alnum_byte(unsigned char c);
+
+/* Adds an expression; "walking/hiking" inside it means either word, so
+ * "do you like walking/hiking" becomes two expressions. */
+static int st_push_expr(StList *l, const char *e, int depth)
+{
+    size_t n = strlen(e), i;
+
+    for (i = 1; i + 1 < n && depth < 4; i++) {
+        if (e[i] == '/' && st_alnum_byte((unsigned char)e[i - 1]) &&
+            st_alnum_byte((unsigned char)e[i + 1])) {
+            size_t a = i, b = i + 1;
+            char *x;
+            int rc;
+
+            while (a > 0 && st_alnum_byte((unsigned char)e[a - 1]))
+                a--;
+            while (b < n && st_alnum_byte((unsigned char)e[b]))
+                b++;
+            x = (char *)malloc(n + 1);
+            if (!x)
+                return -1;
+            memcpy(x, e, a);                               /* prefix + 1st word */
+            memcpy(x + a, e + a, i - a);
+            memcpy(x + i, e + b, n - b + 1);
+            rc = st_push_expr(l, x, depth + 1);
+            if (!rc) {                                     /* prefix + 2nd word */
+                memcpy(x, e, a);
+                memcpy(x + a, e + i + 1, b - (i + 1));
+                memcpy(x + a + (b - (i + 1)), e + b, n - b + 1);
+                rc = st_push_expr(l, x, depth + 1);
+            }
+            free(x);
+            return rc;
+        }
+    }
+    return st_list_push(l, st_dup(e, n));
+}
+
+/* Splits at '|' outside of parentheses; blanks trimmed, empty parts dropped. */
+static int st_split_top(const char *s, StList *out)
+{
+    size_t i, start = 0, n = strlen(s);
+    int depth = 0;
+
+    for (i = 0; i <= n; i++) {
+        char c = i < n ? s[i] : '|';
+
+        if (i < n && c == '(')
+            depth++;
+        else if (i < n && c == ')' && depth > 0)
+            depth--;
+        if (i == n || (c == '|' && depth == 0)) {
+            const char *p = s + start;
+            size_t l = i - start;
+
+            st_trim(&p, &l);
+            if (l && st_list_push(out, st_dup(p, l)))
+                return -1;
+            start = i + 1;
+        }
+    }
+    return 0;
+}
+
+/* "value(expr1|expr2)" -> value + expressions. With dflt, a value without
+ * ( ) gets itself as its only expression. */
+static int st_parse_item(const char *s, char **val, StList *ex, int dflt)
+{
+    size_t n = strlen(s), i, op = n;
+    const char *v = s;
+    size_t vl;
+
+    for (i = 0; i < n; i++)
+        if (s[i] == '(') {
+            op = i;
+            break;
+        }
+    vl = op;
+    st_trim(&v, &vl);
+    *val = st_dup(v, vl);
+    if (!*val)
+        return -1;
+    if (op < n) {
+        size_t cl = n;
+        int depth = 0;
+        char *in;
+        int rc;
+
+        for (i = op; i < n; i++) {
+            if (s[i] == '(')
+                depth++;
+            else if (s[i] == ')' && --depth == 0) {
+                cl = i;
+                break;
+            }
+        }
+        in = st_dup(s + op + 1, cl - (op + 1));
+        if (!in)
+            return -1;
+        {
+            StList parts;
+            size_t pi;
+
+            memset(&parts, 0, sizeof parts);
+            rc = st_split_top(in, &parts);
+            for (pi = 0; pi < parts.n && !rc; pi++)
+                rc = st_push_expr(ex, parts.v[pi], 0);
+            st_list_free(&parts);
+        }
+        free(in);
+        if (rc)
+            return -1;
+    }
+    if (dflt && !ex->n && (*val)[0] && st_list_push(ex, st_dup(*val, strlen(*val))))
+        return -1;
+    return 0;
+}
+
+static char *st_unescape(const char *s, size_t n)
+{
+    char *r = (char *)malloc(n + 1), *o = r;
+    size_t i;
+
+    if (!r)
+        return NULL;
+    for (i = 0; i < n; i++) {
+        if (s[i] == '\\' && i + 1 < n) {
+            i++;
+            switch (s[i]) {
+            case 'n': *o++ = '\n'; break;
+            case 't': *o++ = '\t'; break;
+            case 'r': *o++ = '\r'; break;
+            case 'u':
+                if (i + 4 < n) {
+                    unsigned cp = 0;
+                    int k, ok = 1;
+
+                    for (k = 1; k <= 4; k++) {
+                        char c = s[i + k];
+
+                        cp <<= 4;
+                        if (c >= '0' && c <= '9')
+                            cp |= (unsigned)(c - '0');
+                        else if (c >= 'a' && c <= 'f')
+                            cp |= (unsigned)(c - 'a' + 10);
+                        else if (c >= 'A' && c <= 'F')
+                            cp |= (unsigned)(c - 'A' + 10);
+                        else
+                            ok = 0;
+                    }
+                    if (ok) {
+                        o += utf8_encode(cp, o);
+                        i += 4;
+                        break;
+                    }
+                }
+                *o++ = 'u';
+                break;
+            default: *o++ = s[i]; break;
+            }
+        } else {
+            *o++ = s[i];
+        }
+    }
+    *o = 0;
+    return r;
+}
+
+/* p at an opening quote; returns the position after the closing quote. */
+static const char *st_scan_str(const char *p, const char *end,
+                               const char **s, size_t *n)
+{
+    p++;
+    *s = p;
+    while (p < end && *p != '"') {
+        if (*p == '\\' && p + 1 < end)
+            p++;
+        p++;
+    }
+    *n = (size_t)(p - *s);
+    return p < end ? p + 1 : p;
+}
+
+/* ---------- template ---------- */
+
+static void st_key_free(StKey *k)
+{
+    size_t i;
+
+    free(k->label);
+    st_list_free(&k->cue);
+    for (i = 0; i < k->nopt; i++) {
+        free(k->opt[i].val);
+        st_list_free(&k->opt[i].ex);
+    }
+    free(k->opt);
+    free(k->rstr);
+    free(k->rsel);
+}
+
+static void st_keys_free(StKey *k, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        st_key_free(&k[i]);
+    free(k);
+}
+
+static int st_add_options(StKey *k, const char *str)
+{
+    StList parts;
+    size_t i;
+    int rc = 0;
+
+    memset(&parts, 0, sizeof parts);
+    if (st_split_top(str, &parts))
+        return -1;
+    for (i = 0; i < parts.n && !rc; i++) {
+        StOpt *no = (StOpt *)realloc(k->opt, (k->nopt + 1) * sizeof *no);
+
+        if (!no) {
+            rc = -1;
+            break;
+        }
+        k->opt = no;
+        memset(&no[k->nopt], 0, sizeof *no);
+        k->nopt++;
+        rc = st_parse_item(parts.v[i], &no[k->nopt - 1].val,
+                           &no[k->nopt - 1].ex, 1);
+    }
+    st_list_free(&parts);
+    return rc;
+}
+
+/* Tolerant reader: comments, trailing commas, missing commas, "1/0" values
+ * and junk between the entries are accepted. */
+static int st_parse_template(const char *json, StKey **keys, size_t *nkeys)
+{
+    const char *p = json, *end = json + strlen(json);
+    StKey *ks = NULL;
+    size_t n = 0;
+
+    *keys = NULL;
+    *nkeys = 0;
+    while (p < end && *p != '{')
+        p++;
+    if (p >= end)
+        return -1;
+    p++;
+    while (p < end) {
+        const char *s, *q;
+        size_t sl;
+        char *ktxt;
+        StKey *k, key;
+
+        if (*p == '}')
+            break;
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        q = st_scan_str(p, end, &s, &sl);
+        {
+            const char *r = q;
+
+            while (r < end && (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n'))
+                r++;
+            if (r >= end || *r != ':') {       /* a quoted string inside junk */
+                p = q;
+                continue;
+            }
+            p = r + 1;
+        }
+        ktxt = st_unescape(s, sl);
+        if (!ktxt)
+            goto fail;
+        memset(&key, 0, sizeof key);
+        if (st_parse_item(ktxt, &key.label, &key.cue, 0)) {
+            free(ktxt);
+            st_key_free(&key);
+            goto fail;
+        }
+        free(ktxt);
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            p++;
+        key.type = ST_STRING;
+        if (p < end && *p == '"') {
+            char *v;
+
+            p = st_scan_str(p, end, &s, &sl);
+            v = st_unescape(s, sl);
+            if (!v) {
+                st_key_free(&key);
+                goto fail;
+            }
+            if (v[0]) {
+                key.type = ST_ENUM;
+                if (st_add_options(&key, v)) {
+                    free(v);
+                    st_key_free(&key);
+                    goto fail;
+                }
+                if (!key.nopt)
+                    key.type = ST_STRING;
+            }
+            free(v);
+        } else if (p < end && *p == '[') {
+            p++;
+            key.type = ST_ARRAY;
+            while (p < end && *p != ']') {
+                if (*p == '"') {
+                    char *v;
+                    int rc;
+
+                    p = st_scan_str(p, end, &s, &sl);
+                    v = st_unescape(s, sl);
+                    if (!v) {
+                        st_key_free(&key);
+                        goto fail;
+                    }
+                    rc = st_add_options(&key, v);
+                    free(v);
+                    if (rc) {
+                        st_key_free(&key);
+                        goto fail;
+                    }
+                } else {
+                    p++;
+                }
+            }
+            if (p < end)
+                p++;
+        } else {
+            const char *b = p;
+
+            while (p < end && *p != ' ' && *p != '\t' && *p != '\r' &&
+                   *p != '\n' && *p != ',' && *p != '}' && *p != '<' && *p != '(')
+                p++;
+            sl = (size_t)(p - b);
+            if ((sl == 1 && b[0] == '1') || memchr(b, '/', sl) ||
+                (sl >= 4 && (word_equals(b, sl, "true") || word_equals(b, sl, "false"))))
+                key.type = ST_BOOL;
+            else
+                key.type = ST_NUMBER;
+        }
+        k = (StKey *)realloc(ks, (n + 1) * sizeof *ks);
+        if (!k) {
+            st_key_free(&key);
+            goto fail;
+        }
+        ks = k;
+        ks[n++] = key;
+    }
+    *keys = ks;
+    *nkeys = n;
+    return 0;
+fail:
+    st_keys_free(ks, n);
+    return -1;
+}
+
+/* ---------- document: tokens, window curves ---------- */
+
+static void st_doc_free(StDoc *d)
+{
+    size_t i;
+
+    if (!d)
+        return;
+    if (d->cv && d->have)
+        for (i = 0; i < d->n * ST_MAXW; i++)
+            if (d->have[i])
+                curve_free(&d->cv[i]);
+    free(d->cv);
+    free(d->have);
+    free(d->claim);
+    free(d->t);
+    free(d);
+}
+
+static StDoc *st_doc_new(const char *text, const char *lang)
+{
+    StDoc *d = (StDoc *)calloc(1, sizeof *d);
+    const char *p, *end, *tok;
+    size_t tl, n = 0;
+
+    if (!d)
+        return NULL;
+    d->text = text;
+    d->tlen = strlen(text);
+    strncpy(d->lang, lang, sizeof d->lang - 1);
+    d->L = lang_from_code(d->lang);
+    end = text + d->tlen;
+    for (p = text; next_token(&p, end, 0, &tok, &tl);)
+        n++;
+    d->t = (StTok *)calloc(n + 1, sizeof *d->t);
+    d->cv = (Curve *)calloc(n * ST_MAXW + 1, sizeof *d->cv);
+    d->have = (unsigned char *)calloc(n * ST_MAXW + 1, 1);
+    d->claim = (unsigned char *)calloc(n + 1, 1);
+    if (!d->t || !d->cv || !d->have || !d->claim) {
+        st_doc_free(d);
+        return NULL;
+    }
+    for (p = text; next_token(&p, end, 0, &tok, &tl);) {
+        d->t[d->n].off = (size_t)(tok - text);
+        d->t[d->n].len = tl;
+        d->n++;
+    }
+    return d;
+}
+
+/* Curve of the window of `len` tokens starting at token i, or NULL if empty. */
+static Curve *st_win(StDoc *d, size_t i, size_t len)
+{
+    size_t k = i * ST_MAXW + (len - 1);
+
+    if (!d->have[k]) {
+        size_t a = d->t[i].off, b = d->t[i + len - 1].off + d->t[i + len - 1].len;
+        char *tmp = st_dup(d->text + a, b - a);
+
+        d->have[k] = 1;
+        memset(&d->cv[k], 0, sizeof d->cv[k]);
+        if (tmp) {
+            phrase_to_polyline(tmp, &d->cv[k], d->lang, POLY_SKIP_STOPWORDS);
+            free(tmp);
+        }
+    }
+    return d->cv[k].n_ctrl ? &d->cv[k] : NULL;
+}
+
+/* Folded token with everything but letters / digits removed. */
+static size_t st_fold_alnum(const char *s, size_t n, char *out, size_t cap)
+{
+    char tmp[128];
+    size_t r, i, o = 0;
+
+    if (!cap)
+        return 0;
+    r = n < sizeof tmp ? lang_normalize(s, n, tmp, sizeof tmp, 1) : 0;
+    if (!r) {
+        for (i = 0; i < n && i < sizeof tmp - 1; i++)
+            tmp[i] = lower(s[i]);
+        r = i;
+    }
+    for (i = 0; i < r && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)tmp[i];
+
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c >= 0x80)
+            out[o++] = (char)c;
+        else if (c >= 'A' && c <= 'Z')
+            out[o++] = (char)(c - 'A' + 'a');
+    }
+    out[o] = 0;
+    return o;
+}
+
+static size_t st_tokfold(const StDoc *d, size_t i, char *out, size_t cap)
+{
+    return st_fold_alnum(d->text + d->t[i].off, d->t[i].len, out, cap);
+}
+
+static int st_gap_has(const StDoc *d, size_t a, const char *set)
+{
+    const char *p = d->text + d->t[a].off + d->t[a].len;
+    const char *e = d->text + d->t[a + 1].off;
+
+    for (; p < e; p++)
+        if (*p && strchr(set, *p))
+            return 1;
+    return 0;
+}
+
+/* no clause boundary (. , ; : ! ? newline) between tokens a and a + 1 */
+static int st_gap_clear(const StDoc *d, size_t a)
+{
+    return !st_gap_has(d, a, ".,;:!?\n\r");
+}
+
+/* no sentence end (. ! ? newline) between tokens a and a + 1 */
+static int st_gap_sentence(const StDoc *d, size_t a)
+{
+    return !st_gap_has(d, a, ".!?\n\r");
+}
+
+/* only blanks, hyphens and apostrophes between tokens a and a + 1 */
+static int st_gap_plain(const StDoc *d, size_t a)
+{
+    const char *p = d->text + d->t[a].off + d->t[a].len;
+    const char *e = d->text + d->t[a + 1].off;
+
+    for (; p < e; p++)
+        if (!(*p == ' ' || *p == '\t' || *p == '-' || *p == '\'' ||
+              (unsigned char)*p >= 0x80))
+            return 0;
+    return 1;
+}
+
+static int st_has_digit(const StDoc *d, size_t i)
+{
+    size_t k;
+
+    for (k = 0; k < d->t[i].len; k++)
+        if (d->text[d->t[i].off + k] >= '0' && d->text[d->t[i].off + k] <= '9')
+            return 1;
+    return 0;
+}
+
+static int st_upper_cp(unsigned cp)
+{
+    if (cp >= 'A' && cp <= 'Z')
+        return 1;
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7)
+        return 1;
+    if ((cp >= 0x100 && cp <= 0x17F && !(cp & 1)) || cp == 0x218 || cp == 0x21A)
+        return 1;
+    return 0;
+}
+
+static int st_cap(const StDoc *d, size_t i)
+{
+    int l;
+    unsigned cp = utf8_decode(d->text + d->t[i].off, d->t[i].len, &l);
+
+    return st_upper_cp(cp);
+}
+
+static const BasicWord *st_bw(const StDoc *d, size_t i)
+{
+    if (st_has_digit(d, i))
+        return NULL;
+    return find_word_lang(d->L, d->text + d->t[i].off, d->t[i].len, NULL);
+}
+
+static int st_known(const StDoc *d, size_t i)
+{
+    if (st_has_digit(d, i))
+        return 1;
+    return st_bw(d, i) != NULL ||
+           compound_number(d->L, d->text + d->t[i].off, d->t[i].len) > 0;
+}
+
+/* ---------- negation ---------- */
+
+static int st_is_neg(const StDoc *d, size_t i)
+{
+    static const char *const NEG[L_COUNT][24] = {
+        /* en */ { "no", "not", "never", "none", "nobody", "nothing", "cannot", "cant",
+                   "wont", "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
+                   "wouldnt", "couldnt", "shouldnt", "havent", "hasnt", NULL },
+        /* ro */ { "nu", "nici", "nicio", "niciun", "niciodata", "n", "nam", "nai",
+                   "nau", "nar", NULL },
+        /* fr */ { "ne", "n", "pas", "jamais", "non", "aucun", "aucune", "ni", NULL },
+        /* de */ { "nicht", "kein", "keine", "keinen", "nie", "niemals", "nein", NULL },
+        /* es */ { "no", "nunca", "ni", "ninguno", "ninguna", "nada", NULL },
+        /* hu */ { "nem", "nincs", "ne", "soha", "sosem", NULL },
+        /* sv */ { "inte", "aldrig", "ingen", "inget", "nej", NULL },
+        /* tr */ { "degil", "yok", "hayir", "asla", NULL },
+        /* nl */ { "niet", "geen", "nooit", "nee", NULL },
+        /* pt */ { "nao", "nunca", "nem", "nenhum", "nenhuma", NULL },
+        /* ar */ { "\xD9\x84\xD8\xA7", "\xD9\x84\xD9\x8A\xD8\xB3", "\xD9\x84\xD9\x85",
+                   "\xD9\x84\xD9\x86", NULL }
+    };
+    char f[64];
+    size_t k;
+
+    if (d->L == L_EN && d->t[i].len == 1 && lower(d->text[d->t[i].off]) == 't' &&
+        d->t[i].off > 0 &&
+        (d->text[d->t[i].off - 1] == '\'' ||
+         (d->t[i].off >= 3 && memcmp(d->text + d->t[i].off - 3, "\xE2\x80\x99", 3) == 0)))
+        return 1;                                    /* can't, don't, isn't */
+    if (!st_tokfold(d, i, f, sizeof f))
+        return 0;
+    for (k = 0; NEG[d->L][k]; k++)
+        if (strcmp(f, NEG[d->L][k]) == 0)
+            return 1;
+    return 0;
+}
+
+/* Is the window [start, start + len) negated ("nu pot veni", "I can't come",
+ * "I do not like")? Looks at the window and at up to 3 tokens before it, not
+ * crossing a comma or other clause boundary. */
+static int st_negated(const StDoc *d, size_t start, size_t len)
+{
+    size_t j = start, k;
+
+    for (k = 0; k < 3 && j > 0; k++) {
+        if (!st_gap_clear(d, j - 1))
+            break;
+        j--;
+        if (st_is_neg(d, j))
+            return 1;
+    }
+    for (j = start; j < start + len && j < d->n; j++)
+        if (st_is_neg(d, j))
+            return 1;
+    return 0;
+}
+
+static int st_expr_has_neg(const StDoc *d, const char *expr)
+{
+    StDoc *e = st_doc_new(expr, d->lang);
+    size_t i;
+    int r = 0;
+
+    if (!e)
+        return 0;
+    for (i = 0; i < e->n && !r; i++)
+        r = st_is_neg(e, i);
+    st_doc_free(e);
+    return r;
+}
+
+/* ---------- matching an expression against the text ---------- */
+
+static const char *st_expr_lang(const StDoc *d, const char *e)
+{
+    const char *dl;
+
+    if (phrase_words_exists(e, d->lang) >= 0.5)
+        return d->lang;
+    dl = phrase_detect_language(e);
+    if (phrase_words_exists(e, dl) >= 0.5)
+        return dl;
+    return d->lang;
+}
+
+static size_t st_count_tokens(const char *s)
+{
+    const char *p = s, *end = s + strlen(s), *tok;
+    size_t tl, n = 0;
+
+    while (next_token(&p, end, 0, &tok, &tl))
+        n++;
+    return n;
+}
+
+/* Best window of the text for the expression: the highest similarity, and
+ * among (nearly) equal ones the shortest. */
+static StHit st_find(StDoc *d, const char *expr)
+{
+    StHit best;
+    Curve pat;
+    size_t et, lo, hi, i, len;
+
+    memset(&best, 0, sizeof best);
+    memset(&pat, 0, sizeof pat);
+    et = st_count_tokens(expr);
+    if (!et || !d->n)
+        return best;
+    if (phrase_to_polyline(expr, &pat, st_expr_lang(d, expr), POLY_SKIP_STOPWORDS) <= 0) {
+        curve_free(&pat);
+        return best;
+    }
+    lo = et > 1 ? et - 1 : 1;
+    hi = et + 2;
+    if (hi > ST_MAXW)
+        hi = ST_MAXW;
+    if (lo > hi)
+        lo = hi;
+    for (i = 0; i < d->n; i++) {
+        for (len = lo; len <= hi && i + len <= d->n; len++) {
+            Curve *w = st_win(d, i, len);
+            double sc;
+
+            if (!w)
+                continue;
+            sc = polyline_similarity(&pat, w);
+            if (!best.ok || sc > best.score + 0.01 ||
+                (sc >= best.score - 0.01 && len < best.len)) {
+                best.ok = 1;
+                best.score = sc > best.score ? sc : best.score;
+                best.start = i;
+                best.len = len;
+            }
+        }
+    }
+    curve_free(&pat);
+    return best;
+}
+
+/* Spelling similarity of the literal value to 1..3 consecutive tokens joined
+ * ("bucur esti" ~ "Bucuresti"): speech recognition errors. */
+static double st_lev_ratio(const char *a, size_t la, const char *b, size_t lb)
+{
+    unsigned short row[130];
+    size_t i, j;
+
+    if (!la || !lb || la > 64 || lb > 64)
+        return 0.0;
+    for (j = 0; j <= lb; j++)
+        row[j] = (unsigned short)j;
+    for (i = 1; i <= la; i++) {
+        unsigned short diag = row[0];
+
+        row[0] = (unsigned short)i;
+        for (j = 1; j <= lb; j++) {
+            unsigned short up = row[j];
+            unsigned short c = (unsigned short)(diag + (a[i - 1] != b[j - 1]));
+
+            if ((unsigned short)(row[j] + 1) < c)
+                c = (unsigned short)(row[j] + 1);
+            if ((unsigned short)(row[j - 1] + 1) < c)
+                c = (unsigned short)(row[j - 1] + 1);
+            diag = up;
+            row[j] = c;
+        }
+    }
+    return 1.0 - (double)row[lb] / (double)(la > lb ? la : lb);
+}
+
+static StHit st_find_lit(StDoc *d, const char *val)
+{
+    StHit best;
+    char fv[64], cat[128];
+    size_t lv = st_fold_alnum(val, strlen(val), fv, sizeof fv), i, k;
+
+    memset(&best, 0, sizeof best);
+    if (lv < 4)
+        return best;
+    for (i = 0; i < d->n; i++) {
+        size_t cl = 0;
+
+        for (k = 1; k <= 3 && i + k <= d->n; k++) {
+            char f[64];
+            size_t fl = st_tokfold(d, i + k - 1, f, sizeof f);
+            double r;
+
+            if (cl + fl >= sizeof cat)
+                break;
+            memcpy(cat + cl, f, fl);
+            cl += fl;
+            r = st_lev_ratio(cat, cl, fv, lv);
+            if (r > best.score + 1e-9 || (!best.ok && r > 0)) {
+                best.ok = 1;
+                best.score = r;
+                best.start = i;
+                best.len = k;
+            }
+        }
+    }
+    return best;
+}
+
+/* Best hit among the expressions of an option (and its literal spelling). */
+static StHit st_find_opt(StDoc *d, const StOpt *o)
+{
+    StHit best, h;
+    size_t i;
+
+    memset(&best, 0, sizeof best);
+    for (i = 0; i < o->ex.n; i++) {
+        h = st_find(d, o->ex.v[i]);
+        if (h.ok && (!best.ok || h.score > best.score))
+            best = h;
+    }
+    h = st_find_lit(d, o->val);
+    if (h.ok && h.score >= PHRASE_STRUCT_SPELLING &&
+        (!best.ok || h.score > best.score))
+        best = h;
+    if (best.ok && best.score < PHRASE_STRUCT_THRESHOLD)
+        best.ok = 0;
+    return best;
+}
+
+/* Where the key is "asked": best window over the expressions of the key's
+ * ( ) part and its name. */
+static StHit st_find_cue(StDoc *d, const StKey *k, int with_label)
+{
+    StHit best, h;
+    size_t i;
+
+    memset(&best, 0, sizeof best);
+    for (i = 0; i < k->cue.n; i++) {
+        h = st_find(d, k->cue.v[i]);
+        if (h.ok && (!best.ok || h.score > best.score))
+            best = h;
+    }
+    if (with_label && k->label[0]) {
+        h = st_find(d, k->label);
+        if (h.ok && (!best.ok || h.score > best.score))
+            best = h;
+    }
+    if (best.ok && best.score < PHRASE_STRUCT_CUE_THRESHOLD)
+        best.ok = 0;
+    return best;
+}
+
+/* ---------- words already used by another key ---------- */
+
+static void st_claim(StCtx *c, StDoc *d, size_t start, size_t len)
+{
+    size_t i;
+    char f[80];
+
+    for (i = start; i < start + len && i < d->n; i++) {
+        d->claim[i] = 1;
+        if (st_tokfold(d, i, f, sizeof f)) {
+            sb_add(&c->words, f);
+            sb_add(&c->words, " ");
+        }
+    }
+}
+
+static int st_tok_claimed(const StCtx *c, const StDoc *d, size_t i)
+{
+    char f[80], k[84];
+
+    if (d->claim[i])
+        return 1;
+    if (!c->words.p || !st_tokfold(d, i, f, sizeof f))
+        return 0;
+    snprintf(k, sizeof k, " %s ", f);
+    return strstr(c->words.p, k) != NULL;
+}
+
+/* ---------- numbers ---------- */
+
+enum { NW_NONE, NW_UNIT, NW_HUNDRED, NW_BIG, NW_ONE, NW_CONN };
+
+static int st_numword(const StDoc *d, size_t i, double *val)
+{
+    static const struct { const char *w; int k; double v; } T[] = {
+        {"suta", NW_HUNDRED, 100}, {"sute", NW_HUNDRED, 100},
+        {"hundred", NW_HUNDRED, 100}, {"hundreds", NW_HUNDRED, 100},
+        {"hundert", NW_HUNDRED, 100}, {"cien", NW_HUNDRED, 100},
+        {"ciento", NW_HUNDRED, 100}, {"cem", NW_HUNDRED, 100},
+        {"cento", NW_HUNDRED, 100},
+        {"mie", NW_BIG, 1e3}, {"mii", NW_BIG, 1e3}, {"mil", NW_BIG, 1e3},
+        {"mille", NW_BIG, 1e3}, {"tausend", NW_BIG, 1e3},
+        {"thousand", NW_BIG, 1e3}, {"thousands", NW_BIG, 1e3},
+        {"milion", NW_BIG, 1e6}, {"milioane", NW_BIG, 1e6},
+        {"million", NW_BIG, 1e6}, {"millions", NW_BIG, 1e6},
+        {"millon", NW_BIG, 1e6}, {"millones", NW_BIG, 1e6},
+        {"milhao", NW_BIG, 1e6}, {"milhoes", NW_BIG, 1e6},
+        {"millionen", NW_BIG, 1e6},
+        {"miliard", NW_BIG, 1e9}, {"miliarde", NW_BIG, 1e9},
+        {"billion", NW_BIG, 1e9}, {"billions", NW_BIG, 1e9},
+        {"milliard", NW_BIG, 1e9}, {"milliarde", NW_BIG, 1e9},
+        {"o", NW_ONE, 1}, {"un", NW_ONE, 1}, {"una", NW_ONE, 1}, {"a", NW_ONE, 1},
+        {"an", NW_ONE, 1}, {"une", NW_ONE, 1}, {"ein", NW_ONE, 1},
+        {"eine", NW_ONE, 1}, {"um", NW_ONE, 1}, {"uma", NW_ONE, 1},
+        {"si", NW_CONN, 0}, {"and", NW_CONN, 0}, {"et", NW_CONN, 0},
+        {"y", NW_CONN, 0}, {"e", NW_CONN, 0}, {"und", NW_CONN, 0},
+        {"de", NW_CONN, 0}
+    };
+    char f[64];
+    const BasicWord *bw;
+    size_t k;
+    int v;
+
+    if (st_has_digit(d, i) || !st_tokfold(d, i, f, sizeof f))
+        return NW_NONE;
+    for (k = 0; k < sizeof T / sizeof *T; k++)
+        if (strcmp(f, T[k].w) == 0) {
+            *val = T[k].v;
+            return T[k].k;
+        }
+    bw = st_bw(d, i);
+    v = numeral_value(bw);
+    if (v >= 0) {
+        *val = v;
+        return v == 100 ? NW_HUNDRED : NW_UNIT;
+    }
+    if (bw && (strcmp(bw->word, "thousand") == 0 || strcmp(bw->word, "million") == 0 ||
+               strcmp(bw->word, "billion") == 0)) {
+        *val = strcmp(bw->word, "thousand") == 0 ? 1e3 :
+               strcmp(bw->word, "million") == 0 ? 1e6 : 1e9;
+        return NW_BIG;
+    }
+    v = compound_number(d->L, d->text + d->t[i].off, d->t[i].len);
+    if (v > 0) {
+        *val = v;
+        return NW_UNIT;
+    }
+    return NW_NONE;
+}
+
+static int st_nums_push(StNums *l, double v, size_t t0, size_t t1)
+{
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 8;
+        StNum *na = (StNum *)realloc(l->a, nc * sizeof *na);
+
+        if (!na)
+            return -1;
+        l->a = na;
+        l->cap = nc;
+    }
+    l->a[l->n].v = v;
+    l->a[l->n].t0 = t0;
+    l->a[l->n].t1 = t1;
+    l->n++;
+    return 0;
+}
+
+static int st_is_ad(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int st_alnum_byte(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') || c >= 0x80;
+}
+
+/* index of the first token that ends after the byte offset */
+static size_t st_tok_at(const StDoc *d, size_t off)
+{
+    size_t i;
+
+    for (i = 0; i < d->n; i++)
+        if (d->t[i].off + d->t[i].len > off)
+            return i;
+    return d->n;
+}
+
+/* 12345, 12 345, 12.345, 1,234.5, 2,5, 10k, 10 mii, 5 milioane */
+static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used)
+{
+    const char *s = d->text;
+    size_t n = d->tlen, i = 0;
+
+    while (i < n) {
+        size_t j, first;
+        double val = 0;
+        int groups = 0, last_extra = 0;
+        size_t t0, t1;
+
+        if (!st_is_ad(s[i]) || (i && st_alnum_byte((unsigned char)s[i - 1]))) {
+            i++;
+            continue;
+        }
+        j = i;
+        while (j < n && st_is_ad(s[j])) {
+            val = val * 10 + (s[j] - '0');
+            j++;
+        }
+        first = j - i;
+        if (first <= 3 && !(first == 1 && s[i] == '0')) {
+            for (;;) {
+                size_t sl = 0;
+
+                if (j < n && (s[j] == '.' || s[j] == ',' || s[j] == ' '))
+                    sl = 1;
+                else if (j + 1 < n && (unsigned char)s[j] == 0xC2 &&
+                         (unsigned char)s[j + 1] == 0xA0)
+                    sl = 2;
+                if (!sl || j + sl + 3 > n || !st_is_ad(s[j + sl]) ||
+                    !st_is_ad(s[j + sl + 1]) || !st_is_ad(s[j + sl + 2]) ||
+                    (j + sl + 3 < n && st_is_ad(s[j + sl + 3])))
+                    break;
+                val = val * 1000 + (s[j + sl] - '0') * 100 +
+                      (s[j + sl + 1] - '0') * 10 + (s[j + sl + 2] - '0');
+                j += sl + 3;
+                groups++;
+            }
+        }
+        if (j + 1 < n && (s[j] == '.' || s[j] == ',') && st_is_ad(s[j + 1])) {
+            double f = 0, sc = 0.1;
+
+            j++;
+            while (j < n && st_is_ad(s[j])) {
+                f += (s[j] - '0') * sc;
+                sc /= 10;
+                j++;
+            }
+            val += f;
+        }
+        if (j < n && (s[j] == 'k' || s[j] == 'K') &&
+            (j + 1 == n || !st_alnum_byte((unsigned char)s[j + 1]))) {
+            val *= 1000;
+            j++;
+        } else if (j < n && st_alnum_byte((unsigned char)s[j])) {
+            i = j;                                   /* 3pm, 21st, 5m ... */
+            continue;
+        }
+        t0 = st_tok_at(d, i);
+        t1 = st_tok_at(d, j - 1);
+        if (t0 >= d->n) {
+            i = j;
+            continue;
+        }
+        if (t1 >= d->n)
+            t1 = d->n - 1;
+        {   /* "10 mii", "5 milioane", "2 million" */
+            size_t m = t1 + 1;
+            double mv = 0;
+
+            if (m < d->n && d->t[m].off >= j && d->t[m].off - j <= 2 &&
+                st_numword(d, m, &mv) == NW_BIG) {
+                val *= mv;
+                t1 = m;
+                last_extra = 1;
+            }
+        }
+        (void)groups;
+        (void)last_extra;
+        st_nums_push(out, val, t0, t1);
+        {
+            size_t t;
+
+            for (t = t0; t <= t1; t++)
+                used[t] = 1;
+        }
+        i = j;
+    }
+}
+
+/* A run of written-out numeral words starting at token i. Returns the number
+ * of tokens it covers, 0 if there is no number. */
+static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *used)
+{
+    double total = 0, cur = 0, v, v2;
+    size_t j, last = i;
+    int have = 0, k, k2;
+
+    for (j = i; j < d->n; j++) {
+        if (j > i && !st_gap_clear(d, j - 1))
+            break;
+        if (used[j])
+            break;
+        k = st_numword(d, j, &v);
+        if (k == NW_UNIT) {
+            double low = fmod(cur, 100.0);
+
+            if (!(cur == 0 || low == 0 || (low >= 20 && fmod(low, 10.0) == 0 && v < 10)))
+                break;
+            cur += v;
+            have = 1;
+            last = j;
+        } else if (k == NW_HUNDRED) {
+            if (cur <= 0 || cur >= 100)
+                break;
+            cur *= 100;
+            have = 1;
+            last = j;
+        } else if (k == NW_BIG) {
+            if (cur <= 0)
+                break;
+            total += cur * v;
+            cur = 0;
+            have = 1;
+            last = j;
+        } else if (k == NW_ONE) {
+            if (cur != 0 || j + 1 >= d->n || !st_gap_clear(d, j))
+                break;
+            k2 = st_numword(d, j + 1, &v2);
+            if (k2 != NW_HUNDRED && k2 != NW_BIG)
+                break;
+            cur = 1;
+        } else if (k == NW_CONN) {
+            if (j + 1 >= d->n || !st_gap_clear(d, j))
+                break;
+            k2 = st_numword(d, j + 1, &v2);
+            if (k2 != NW_UNIT && k2 != NW_HUNDRED && k2 != NW_BIG && k2 != NW_ONE)
+                break;
+        } else {
+            break;
+        }
+    }
+    if (!have)
+        return 0;
+    st_nums_push(out, total + cur, i, last);
+    for (j = i; j <= last; j++)
+        used[j] = 1;
+    return last - i + 1;
+}
+
+static int st_find_numbers(const StDoc *d, StNums *out)
+{
+    unsigned char *used = (unsigned char *)calloc(d->n + 1, 1);
+    size_t i, a, b;
+
+    if (!used)
+        return -1;
+    memset(out, 0, sizeof *out);
+    st_scan_digits(d, out, used);
+    for (i = 0; i < d->n;) {
+        size_t c = used[i] ? 0 : st_numrun(d, i, out, used);
+
+        i += c ? c : 1;
+    }
+    for (a = 1; a < out->n; a++) {                 /* order of appearance */
+        StNum x = out->a[a];
+
+        for (b = a; b > 0 && out->a[b - 1].t0 > x.t0; b--)
+            out->a[b] = out->a[b - 1];
+        out->a[b] = x;
+    }
+    free(used);
+    return 0;
+}
+
+/* The number that answers the key: the nearest one after the cue (then before
+ * it); without a usable cue, the only number that no other key used. */
+static const StNum *st_pick_number(const StCtx *c, const StDoc *d,
+                                   const StNums *nums, const StHit *cue)
+{
+    const StNum *best = NULL, *only = NULL;
+    size_t i, cand = 0, bd = (size_t)-1;
+
+    for (i = 0; i < nums->n; i++) {
+        const StNum *x = &nums->a[i];
+
+        if (st_tok_claimed(c, d, x->t0))
+            continue;
+        cand++;
+        only = x;
+        if (cue->ok) {
+            size_t ce = cue->start + cue->len, dist;
+
+            if (x->t0 >= cue->start) {
+                dist = x->t0 >= ce ? x->t0 - ce : 0;
+                if (dist <= PHRASE_STRUCT_NEAR && dist < bd) {
+                    bd = dist;
+                    best = x;
+                }
+            }
+        }
+    }
+    if (!best && cue->ok) {                        /* the number before the cue */
+        bd = (size_t)-1;
+        for (i = 0; i < nums->n; i++) {
+            const StNum *x = &nums->a[i];
+
+            if (st_tok_claimed(c, d, x->t0) || x->t1 >= cue->start)
+                continue;
+            if (cue->start - x->t1 - 1 <= PHRASE_STRUCT_NEAR && cue->start - x->t1 < bd) {
+                bd = cue->start - x->t1;
+                best = x;
+            }
+        }
+    }
+    if (best)
+        return best;
+    return cand == 1 ? only : NULL;
+}
+
+/* ---------- free strings (names, ...) ---------- */
+
+/* The value that follows the cue: capitalised or unknown words ("Vasile Ion"),
+ * after a few filler words ("is", "este", ...). */
+static int st_pick_string(const StCtx *c, const StDoc *d, const StHit *cue,
+                          size_t *vs, size_t *vl)
+{
+    size_t j = cue->start + cue->len, n = d->n;
+    int pass;
+
+    if (!cue->ok)
+        return 0;
+    for (pass = 0; pass < 2; pass++) {
+        size_t s = j, skipped = 0, e, cnt = 0;
+
+        while (s < n && skipped < 3) {
+            const BasicWord *bw;
+
+            if (s > 0 && !st_gap_sentence(d, s - 1)) {
+                s = n;
+                break;
+            }
+            if (st_tok_claimed(c, d, s)) {
+                s = n;
+                break;
+            }
+            if (pass == 0) {
+                if (st_cap(d, s) || !st_known(d, s))
+                    break;
+            } else {
+                bw = st_bw(d, s);
+                if (!bw || (bw->part_of_speach & BASIC_WORD_NOUN) || st_cap(d, s))
+                    break;
+            }
+            s++;
+            skipped++;
+        }
+        if (s >= n)
+            continue;
+        for (e = s; e < n && cnt < 5; e++) {
+            if (e > s && !st_gap_plain(d, e - 1))
+                break;
+            if (st_tok_claimed(c, d, e) || st_has_digit(d, e))
+                break;
+            if ((e > s || pass == 0) && !(st_cap(d, e) || !st_known(d, e)))
+                break;
+            cnt++;
+        }
+        if (cnt) {
+            *vs = s;
+            *vl = cnt;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* No cue found: the only run of capitalised words (not at the start of a
+ * sentence, not used by another key) is taken as the value ("I am Anna"). */
+static int st_pick_proper(const StCtx *c, const StDoc *d, size_t *vs, size_t *vl)
+{
+    size_t i = 0, runs = 0, rs = 0, rl = 0;
+
+    while (i < d->n) {
+        int start_ok = i > 0 && st_gap_sentence(d, i - 1) && d->t[i].len >= 2 &&
+                       st_cap(d, i) && !st_has_digit(d, i) && !st_tok_claimed(c, d, i);
+        size_t e = i + 1;
+
+        if (!start_ok) {
+            i++;
+            continue;
+        }
+        while (e < d->n && e - i < 5 && st_gap_plain(d, e - 1) && st_cap(d, e) &&
+               !st_has_digit(d, e) && !st_tok_claimed(c, d, e))
+            e++;
+        runs++;
+        rs = i;
+        rl = e - i;
+        i = e;
+    }
+    if (runs != 1)
+        return 0;
+    *vs = rs;
+    *vl = rl;
+    return 1;
+}
+
+/* ---------- output ---------- */
+
+static void st_sb_put(SBuf *sb, const char *s, size_t n)
+{
+    char *t;
+
+    if (sb->err)
+        return;
+    t = st_dup(s, n);
+    if (!t) {
+        sb->err = 1;
+        return;
+    }
+    sb_add(sb, t);
+    free(t);
+}
+
+static void st_out_str(SBuf *sb, const char *s)
+{
+    const char *p;
+
+    sb_add(sb, "\"");
+    for (p = s; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+
+        if (ch == '"')
+            sb_add(sb, "\\\"");
+        else if (ch == '\\')
+            sb_add(sb, "\\\\");
+        else if (ch == '\n')
+            sb_add(sb, "\\n");
+        else if (ch == '\r')
+            sb_add(sb, "\\r");
+        else if (ch == '\t')
+            sb_add(sb, "\\t");
+        else if (ch < 0x20) {
+            char b[8];
+
+            snprintf(b, sizeof b, "\\u%04x", ch);
+            sb_add(sb, b);
+        } else {
+            st_sb_put(sb, p, 1);
+        }
+    }
+    sb_add(sb, "\"");
+}
+
+static void st_out_num(SBuf *sb, double v)
+{
+    char b[48], *q;
+
+    if (v == floor(v) && fabs(v) < 1e15)
+        snprintf(b, sizeof b, "%.0f", v);
+    else
+        snprintf(b, sizeof b, "%.10g", v);
+    for (q = b; *q; q++)                           /* '.' whatever the locale */
+        if (*q == ',')
+            *q = '.';
+    sb_add(sb, b);
+}
+
+/* ---------- the function ---------- */
+
+static int st_is_other(const char *val)
+{
+    static const char *const O[] = {
+        "other", "others", "altul", "alta", "altele", "altceva", "alte", "autre",
+        "andere", "anderes", "otro", "otra", "outro", "outra", "annat", "diger",
+        "egyeb", "overig", "anders", NULL };
+    char f[64];
+    size_t i;
+
+    if (!st_fold_alnum(val, strlen(val), f, sizeof f))
+        return 0;
+    for (i = 0; O[i]; i++)
+        if (strcmp(f, O[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/* distance in tokens between two windows (0 = overlapping / touching) */
+static size_t st_dist(const StHit *a, const StHit *b)
+{
+    size_t ae = a->start + a->len, be = b->start + b->len;
+
+    if (a->start >= be)
+        return a->start - be;
+    if (b->start >= ae)
+        return b->start - ae;
+    return 0;
+}
+
+char *phrase_structurize(const char *json, const char *text, const char *lang)
+{
+    StKey *keys = NULL;
+    size_t nk = 0, k, i, nctx = 0;
+    char lc[8];
+    StCtx c;
+    StDoc *raw = NULL, *cor = NULL;
+    char *fixed = NULL, *out = NULL;
+    const char **ctx = NULL;
+    StNums nums;
+    int nums_ok = 0, any_missing = 0;
+    SBuf sb;
+
+    memset(&c, 0, sizeof c);
+    memset(&nums, 0, sizeof nums);
+    memset(&sb, 0, sizeof sb);
+    pc_init();
+    if (!json)
+        return NULL;
+    if (!text)
+        text = "";
+    if (st_parse_template(json, &keys, &nk))
+        return NULL;
+
+    if (!lang || !lang[0] || (lower(lang[0]) == 'a' && word_equals(lang, strlen(lang), "auto")))
+        lang = phrase_detect_language(text);
+    strncpy(lc, lang, sizeof lc - 1);
+    lc[sizeof lc - 1] = 0;
+    {
+        static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu",
+                                                   "sv", "tr", "nl", "pt", "ar" };
+        strncpy(lc, CODE[lang_from_code(lc)], sizeof lc - 1);
+    }
+
+    raw = st_doc_new(text, lc);
+    if (!raw)
+        goto done;
+    sb_add(&c.words, " ");
+
+    /* what the speech recogniser may have misheard is corrected against the
+     * values that can be expected */
+    for (k = 0; k < nk; k++) {
+        nctx += keys[k].cue.n + 1;
+        for (i = 0; i < keys[k].nopt; i++)
+            nctx += keys[k].opt[i].ex.n + 1;
+    }
+    ctx = (const char **)calloc(nctx + 1, sizeof *ctx);
+    if (ctx) {
+        size_t m = 0, o;
+
+        for (k = 0; k < nk; k++) {
+            for (o = 0; o < keys[k].cue.n; o++)
+                ctx[m++] = keys[k].cue.v[o];
+            for (i = 0; i < keys[k].nopt; i++) {
+                ctx[m++] = keys[k].opt[i].val;
+                for (o = 0; o < keys[k].opt[i].ex.n; o++)
+                    ctx[m++] = keys[k].opt[i].ex.v[o];
+            }
+        }
+        ctx[m] = NULL;
+        fixed = phrase_correct(text, lc, ctx, 0);
+    }
+    if (fixed && strcmp(fixed, text) != 0) {
+        cor = st_doc_new(fixed, lc);
+        if (!cor)
+            goto done;
+    }
+    c.raw = raw;
+    c.cor = cor ? cor : raw;
+
+    /* pass 1: values chosen by their meaning (enumerations, lists, flags) */
+    for (k = 0; k < nk; k++) {
+        StKey *key = &keys[k];
+        StDoc *d = c.cor;
+
+        if (key->type == ST_ENUM) {
+            StHit cue = st_find_cue(d, key, 1), bh;
+            double bs = 0;
+            int bi = -1;
+
+            memset(&bh, 0, sizeof bh);
+            for (i = 0; i < key->nopt; i++) {
+                StHit h = st_find_opt(d, &key->opt[i]);
+                double sc;
+
+                if (!h.ok)
+                    continue;
+                sc = h.score;
+                if (cue.ok && st_dist(&cue, &h) <= PHRASE_STRUCT_NEAR)
+                    sc += 0.10;
+                if (bi < 0 || sc > bs) {
+                    bi = (int)i;
+                    bs = sc;
+                    bh = h;
+                }
+            }
+            if (bi < 0 && cue.ok && cue.score >= PHRASE_STRUCT_THRESHOLD) {
+                for (i = 0; i < key->nopt; i++)        /* "other" */
+                    if (st_is_other(key->opt[i].val)) {
+                        bi = (int)i;
+                        break;
+                    }
+            }
+            if (bi >= 0) {
+                key->found = 1;
+                key->rtype = 0;
+                key->rstr = st_dup(key->opt[bi].val, strlen(key->opt[bi].val));
+                if (bh.ok)
+                    st_claim(&c, d, bh.start, bh.len);
+            }
+        } else if (key->type == ST_ARRAY) {
+            key->rsel = (unsigned char *)calloc(key->nopt + 1, 1);
+            for (i = 0; i < key->nopt && key->rsel; i++) {
+                StHit h = st_find_opt(d, &key->opt[i]);
+
+                if (h.ok && !st_negated(d, h.start, h.len)) {
+                    key->rsel[i] = 1;
+                    key->found = 1;
+                    key->rtype = 3;
+                    st_claim(&c, d, h.start, h.len);
+                }
+            }
+        } else if (key->type == ST_BOOL) {
+            StHit best;
+            const char *bexpr = NULL;
+            size_t ne = key->cue.n ? key->cue.n : 1;
+
+            memset(&best, 0, sizeof best);
+            for (i = 0; i < ne; i++) {
+                const char *e = key->cue.n ? key->cue.v[i] : key->label;
+                StHit h = st_find(d, e);
+
+                if (h.ok && (!best.ok || h.score > best.score)) {
+                    best = h;
+                    bexpr = e;
+                }
+            }
+            if (best.ok && best.score >= PHRASE_STRUCT_FLAG_THRESHOLD) {
+                key->found = 1;
+                key->rtype = 2;
+                key->rbool = (st_expr_has_neg(d, bexpr) || !st_negated(d, best.start, best.len)) ? 1 : 0;
+                st_claim(&c, d, best.start, best.len);
+            }
+        }
+    }
+
+    /* pass 2: values read from the words around the key (numbers, names) */
+    for (k = 0; k < nk; k++) {
+        StKey *key = &keys[k];
+
+        if (key->type == ST_NUMBER) {
+            StHit cue;
+            const StNum *nm;
+
+            if (!nums_ok) {
+                if (st_find_numbers(c.raw, &nums))
+                    goto done;
+                nums_ok = 1;
+            }
+            cue = st_find_cue(c.raw, key, 1);
+            nm = st_pick_number(&c, c.raw, &nums, &cue);
+            if (nm) {
+                key->found = 1;
+                key->rtype = 1;
+                key->rnum = nm->v;
+                st_claim(&c, c.raw, nm->t0, nm->t1 - nm->t0 + 1);
+            }
+        } else if (key->type == ST_STRING) {
+            StHit cue = st_find_cue(c.raw, key, 1);
+            size_t vs, vl;
+
+            if (st_pick_string(&c, c.raw, &cue, &vs, &vl) ||
+                (!cue.ok && !key->cue.n && st_pick_proper(&c, c.raw, &vs, &vl))) {
+                size_t a = c.raw->t[vs].off,
+                       b = c.raw->t[vs + vl - 1].off + c.raw->t[vs + vl - 1].len;
+
+                key->rstr = st_dup(text + a, b - a);
+                if (key->rstr) {
+                    key->found = 1;
+                    key->rtype = 0;
+                    st_claim(&c, c.raw, vs, vl);
+                }
+            }
+        }
+    }
+
+    /* the result */
+    sb_add(&sb, "{");
+    for (k = 0; k < nk; k++) {
+        StKey *key = &keys[k];
+
+        sb_add(&sb, k ? ",\n\t" : "\n\t");
+        st_out_str(&sb, key->label);
+        sb_add(&sb, ": ");
+        if (!key->found) {
+            sb_add(&sb, "\"\"");
+            any_missing = 1;
+        } else if (key->rtype == 1) {
+            st_out_num(&sb, key->rnum);
+        } else if (key->rtype == 2) {
+            sb_add(&sb, key->rbool ? "1" : "0");
+        } else if (key->rtype == 3) {
+            int first = 1;
+
+            sb_add(&sb, "[");
+            for (i = 0; i < key->nopt; i++)
+                if (key->rsel && key->rsel[i]) {
+                    sb_add(&sb, first ? "" : ", ");
+                    st_out_str(&sb, key->opt[i].val);
+                    first = 0;
+                }
+            sb_add(&sb, "]");
+        } else {
+            st_out_str(&sb, key->rstr ? key->rstr : "");
+        }
+    }
+    if (any_missing) {
+        int first = 1;
+
+        sb_add(&sb, nk ? ",\n\t\"$missing\": [" : "\n\t\"$missing\": [");
+        for (k = 0; k < nk; k++)
+            if (!keys[k].found) {
+                sb_add(&sb, first ? "" : ", ");
+                st_out_str(&sb, keys[k].label);
+                first = 0;
+            }
+        sb_add(&sb, "]");
+    }
+    sb_add(&sb, "\n}");
+    if (!sb.err)
+        out = sb.p;
+    else
+        free(sb.p);
+    sb.p = NULL;
+done:
+    free(nums.a);
+    free(ctx);
+    free(fixed);
+    free(c.words.p);
+    if (cor)
+        st_doc_free(cor);
+    st_doc_free(raw);
+    st_keys_free(keys, nk);
+    return out;
+}

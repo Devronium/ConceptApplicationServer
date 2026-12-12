@@ -131,7 +131,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_curve_similarity_bestmatch, 2, 6)
     const char *lang = NULL;
     if (PARAMETERS_COUNT > 4) {
         T_STRING(phrase_curve_similarity_bestmatch, 4)
-        const char *lang = PARAM(4);
+        lang = PARAM(4);
         if ((lang) && (!lang[0]))
             lang = NULL;
     }
@@ -371,6 +371,27 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_document_split, 1, 5);
             }
         }
         phrase_document_free(chunks);
+    }
+END_IMPL
+//---------------------------------------------------------------------------
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_structurize, 2, 3)
+    T_STRING(phrase_structurize, 0)
+    T_STRING(phrase_structurize, 1)
+    const char *lang = NULL;
+    if (PARAMETERS_COUNT > 2) {
+        T_STRING(phrase_structurize, 2)
+        lang = PARAM(2);
+        if ((lang) && (!lang[0]))
+            lang = NULL;
+    }
+
+    char *json = phrase_structurize(PARAM(0), PARAM(1), lang);
+
+    if (json) {
+        RETURN_STRING(json);
+        free(json);
+    } else {
+        RETURN_STRING("");
     }
 END_IMPL
 //---------------------------------------------------------------------------
