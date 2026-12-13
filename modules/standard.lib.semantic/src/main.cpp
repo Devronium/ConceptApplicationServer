@@ -24,6 +24,11 @@ CONCEPT_DLL_API ON_CREATE_CONTEXT MANAGEMENT_PARAMETERS {
     DEFINE_SCONSTANT("PHRASE_DOC_ODT", "512");
     DEFINE_SCONSTANT("PHRASE_DOC_DOCX", "256");
 
+    DEFINE_SCONSTANT("PHRASE_STRUCT_NUM_TRANSLATE", "1");
+    DEFINE_SCONSTANT("PHRASE_STRUCT_NUM_CONCAT", "2");
+    DEFINE_SCONSTANT("PHRASE_STRUCT_NUM_ARRAY", "4");
+    DEFINE_SCONSTANT("PHRASE_STRUCT_SPECULATE", "8");
+
     return 0;
 }
 //---------------------------------------------------------------------------
@@ -374,7 +379,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_document_split, 1, 5);
     }
 END_IMPL
 //---------------------------------------------------------------------------
-CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_structurize, 2, 3)
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_structurize, 2, 4)
     T_STRING(phrase_structurize, 0)
     T_STRING(phrase_structurize, 1)
     const char *lang = NULL;
@@ -385,7 +390,13 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(phrase_structurize, 2, 3)
             lang = NULL;
     }
 
-    char *json = phrase_structurize(PARAM(0), PARAM(1), lang);
+    int flags = 0;
+    if (PARAMETERS_COUNT > 3) {
+        T_NUMBER(phrase_structurize, 3)
+        flags = (int)PARAM_INT(3);
+    }
+
+    char *json = phrase_structurize_ex(PARAM(0), PARAM(1), lang, flags);
 
     if (json) {
         RETURN_STRING(json);

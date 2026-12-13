@@ -11560,6 +11560,8 @@ void phrase_document_curves_free(Curve *list, size_t count)
 
 typedef struct { size_t off, len; } StTok;
 
+typedef struct { char w[48]; int k; double v; } StFz;
+
 typedef struct {
     const char    *text;
     size_t         tlen;
@@ -11570,6 +11572,9 @@ typedef struct {
     Curve         *cv;               /* window cache, [n * ST_MAXW]        */
     unsigned char *have;
     unsigned char *claim;            /* token already used by another key  */
+    int            fuzzy;            /* numeral words may be misspelled    */
+    StFz          *fz;               /* numeral spellings to compare with  */
+    size_t         nfz;
 } StDoc;
 
 typedef struct { char **v; size_t n, cap; } StList;
@@ -11593,10 +11598,11 @@ typedef struct {
     double         rnum;
     int            rbool;
     unsigned char *rsel;             /* array: which options matched       */
+    StList         list;             /* rtype 5: strings                   */
 } StKey;
 
 typedef struct { double score; size_t start, len; int ok; } StHit;
-typedef struct { double v; size_t t0, t1; } StNum;
+typedef struct { double v; size_t t0, t1; int text; } StNum;
 typedef struct { StNum *a; size_t n, cap; } StNums;
 
 typedef struct {
@@ -11857,6 +11863,7 @@ static void st_key_free(StKey *k)
     free(k->opt);
     free(k->rstr);
     free(k->rsel);
+    st_list_free(&k->list);
 }
 
 static void st_keys_free(StKey *k, size_t n)
@@ -12036,6 +12043,7 @@ static void st_doc_free(StDoc *d)
     free(d->cv);
     free(d->have);
     free(d->claim);
+    free(d->fz);
     free(d->t);
     free(d);
 }
@@ -12479,32 +12487,81 @@ static int st_tok_claimed(const StCtx *c, const StDoc *d, size_t i)
 
 enum { NW_NONE, NW_UNIT, NW_HUNDRED, NW_BIG, NW_ONE, NW_CONN };
 
+static const struct { const char *w; int k; double v; } ST_NW[] = {
+    {"suta", NW_HUNDRED, 100}, {"sute", NW_HUNDRED, 100},
+    {"hundred", NW_HUNDRED, 100}, {"hundreds", NW_HUNDRED, 100},
+    {"hundert", NW_HUNDRED, 100}, {"cien", NW_HUNDRED, 100},
+    {"ciento", NW_HUNDRED, 100}, {"cem", NW_HUNDRED, 100},
+    {"cento", NW_HUNDRED, 100},
+    {"mie", NW_BIG, 1e3}, {"mii", NW_BIG, 1e3}, {"mil", NW_BIG, 1e3},
+    {"mille", NW_BIG, 1e3}, {"tausend", NW_BIG, 1e3},
+    {"thousand", NW_BIG, 1e3}, {"thousands", NW_BIG, 1e3},
+    {"milion", NW_BIG, 1e6}, {"milioane", NW_BIG, 1e6},
+    {"million", NW_BIG, 1e6}, {"millions", NW_BIG, 1e6},
+    {"millon", NW_BIG, 1e6}, {"millones", NW_BIG, 1e6},
+    {"milhao", NW_BIG, 1e6}, {"milhoes", NW_BIG, 1e6},
+    {"millionen", NW_BIG, 1e6},
+    {"miliard", NW_BIG, 1e9}, {"miliarde", NW_BIG, 1e9},
+    {"billion", NW_BIG, 1e9}, {"billions", NW_BIG, 1e9},
+    {"milliard", NW_BIG, 1e9}, {"milliarde", NW_BIG, 1e9},
+    {"o", NW_ONE, 1}, {"un", NW_ONE, 1}, {"una", NW_ONE, 1}, {"a", NW_ONE, 1},
+    {"an", NW_ONE, 1}, {"une", NW_ONE, 1}, {"ein", NW_ONE, 1},
+    {"eine", NW_ONE, 1}, {"um", NW_ONE, 1}, {"uma", NW_ONE, 1},
+    {"si", NW_CONN, 0}, {"and", NW_CONN, 0}, {"et", NW_CONN, 0},
+    {"y", NW_CONN, 0}, {"e", NW_CONN, 0}, {"und", NW_CONN, 0},
+    {"de", NW_CONN, 0}
+};
+
+static int st_fz_push(StDoc *d, size_t *cap, const char *word, int k, double v)
+{
+    StFz *z;
+    char f[48];
+
+    if (!word || !st_fold_alnum(word, strlen(word), f, sizeof f) || strlen(f) < 4)
+        return 0;
+    if (d->nfz == *cap) {
+        size_t nc = *cap ? *cap * 2 : 128;
+
+        z = (StFz *)realloc(d->fz, nc * sizeof *z);
+        if (!z)
+            return -1;
+        d->fz = z;
+        *cap = nc;
+    }
+    z = &d->fz[d->nfz++];
+    strcpy(z->w, f);
+    z->k = k;
+    z->v = v;
+    return 0;
+}
+
+/* The numeral spellings (of the text's language) that a misspelled word is
+ * compared with: units, tens, hundred, thousand, million, ... */
+static void st_fuzzy_init(StDoc *d)
+{
+    size_t cap = 0, i;
+
+    d->fuzzy = 1;
+    for (i = 0; i < sizeof ST_NW / sizeof *ST_NW; i++)
+        if (ST_NW[i].k == NW_HUNDRED || ST_NW[i].k == NW_BIG)
+            st_fz_push(d, &cap, ST_NW[i].w, ST_NW[i].k, ST_NW[i].v);
+    for (i = 0; i < ENGLISH_WORD_COUNT; i++) {
+        const BasicWord *bw = &english_words[i];
+        int v = numeral_value(bw);
+
+        if (v >= 0)
+            st_fz_push(d, &cap, lang_word(bw, d->L), v == 100 ? NW_HUNDRED : NW_UNIT, v);
+        else if (strcmp(bw->word, "thousand") == 0)
+            st_fz_push(d, &cap, lang_word(bw, d->L), NW_BIG, 1e3);
+        else if (strcmp(bw->word, "million") == 0)
+            st_fz_push(d, &cap, lang_word(bw, d->L), NW_BIG, 1e6);
+        else if (strcmp(bw->word, "billion") == 0)
+            st_fz_push(d, &cap, lang_word(bw, d->L), NW_BIG, 1e9);
+    }
+}
+
 static int st_numword(const StDoc *d, size_t i, double *val)
 {
-    static const struct { const char *w; int k; double v; } T[] = {
-        {"suta", NW_HUNDRED, 100}, {"sute", NW_HUNDRED, 100},
-        {"hundred", NW_HUNDRED, 100}, {"hundreds", NW_HUNDRED, 100},
-        {"hundert", NW_HUNDRED, 100}, {"cien", NW_HUNDRED, 100},
-        {"ciento", NW_HUNDRED, 100}, {"cem", NW_HUNDRED, 100},
-        {"cento", NW_HUNDRED, 100},
-        {"mie", NW_BIG, 1e3}, {"mii", NW_BIG, 1e3}, {"mil", NW_BIG, 1e3},
-        {"mille", NW_BIG, 1e3}, {"tausend", NW_BIG, 1e3},
-        {"thousand", NW_BIG, 1e3}, {"thousands", NW_BIG, 1e3},
-        {"milion", NW_BIG, 1e6}, {"milioane", NW_BIG, 1e6},
-        {"million", NW_BIG, 1e6}, {"millions", NW_BIG, 1e6},
-        {"millon", NW_BIG, 1e6}, {"millones", NW_BIG, 1e6},
-        {"milhao", NW_BIG, 1e6}, {"milhoes", NW_BIG, 1e6},
-        {"millionen", NW_BIG, 1e6},
-        {"miliard", NW_BIG, 1e9}, {"miliarde", NW_BIG, 1e9},
-        {"billion", NW_BIG, 1e9}, {"billions", NW_BIG, 1e9},
-        {"milliard", NW_BIG, 1e9}, {"milliarde", NW_BIG, 1e9},
-        {"o", NW_ONE, 1}, {"un", NW_ONE, 1}, {"una", NW_ONE, 1}, {"a", NW_ONE, 1},
-        {"an", NW_ONE, 1}, {"une", NW_ONE, 1}, {"ein", NW_ONE, 1},
-        {"eine", NW_ONE, 1}, {"um", NW_ONE, 1}, {"uma", NW_ONE, 1},
-        {"si", NW_CONN, 0}, {"and", NW_CONN, 0}, {"et", NW_CONN, 0},
-        {"y", NW_CONN, 0}, {"e", NW_CONN, 0}, {"und", NW_CONN, 0},
-        {"de", NW_CONN, 0}
-    };
     char f[64];
     const BasicWord *bw;
     size_t k;
@@ -12512,10 +12569,10 @@ static int st_numword(const StDoc *d, size_t i, double *val)
 
     if (st_has_digit(d, i) || !st_tokfold(d, i, f, sizeof f))
         return NW_NONE;
-    for (k = 0; k < sizeof T / sizeof *T; k++)
-        if (strcmp(f, T[k].w) == 0) {
-            *val = T[k].v;
-            return T[k].k;
+    for (k = 0; k < sizeof ST_NW / sizeof *ST_NW; k++)
+        if (strcmp(f, ST_NW[k].w) == 0) {
+            *val = ST_NW[k].v;
+            return ST_NW[k].k;
         }
     bw = st_bw(d, i);
     v = numeral_value(bw);
@@ -12534,10 +12591,28 @@ static int st_numword(const StDoc *d, size_t i, double *val)
         *val = v;
         return NW_UNIT;
     }
+    if (d->fuzzy && d->fz && strlen(f) >= 4) {      /* "zeci", "milllione" */
+        double best = 0;
+        size_t bi = 0;
+        int known = bw != NULL;
+
+        for (k = 0; k < d->nfz; k++) {
+            double r = st_lev_ratio(f, strlen(f), d->fz[k].w, strlen(d->fz[k].w));
+
+            if (r > best) {
+                best = r;
+                bi = k;
+            }
+        }
+        if (best >= (known ? 0.75 : 0.66)) {
+            *val = d->fz[bi].v;
+            return d->fz[bi].k;
+        }
+    }
     return NW_NONE;
 }
 
-static int st_nums_push(StNums *l, double v, size_t t0, size_t t1)
+static int st_nums_push(StNums *l, double v, size_t t0, size_t t1, int text)
 {
     if (l->n == l->cap) {
         size_t nc = l->cap ? l->cap * 2 : 8;
@@ -12551,6 +12626,7 @@ static int st_nums_push(StNums *l, double v, size_t t0, size_t t1)
     l->a[l->n].v = v;
     l->a[l->n].t0 = t0;
     l->a[l->n].t1 = t1;
+    l->a[l->n].text = text;
     l->n++;
     return 0;
 }
@@ -12578,7 +12654,8 @@ static size_t st_tok_at(const StDoc *d, size_t off)
 }
 
 /* 12345, 12 345, 12.345, 1,234.5, 2,5, 10k, 10 mii, 5 milioane */
-static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used)
+static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used,
+                           int listmode)
 {
     const char *s = d->text;
     size_t n = d->tlen, i = 0;
@@ -12586,7 +12663,7 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used)
     while (i < n) {
         size_t j, first;
         double val = 0;
-        int groups = 0, last_extra = 0;
+        int txt = 0;
         size_t t0, t1;
 
         if (!st_is_ad(s[i]) || (i && st_alnum_byte((unsigned char)s[i - 1]))) {
@@ -12615,10 +12692,9 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used)
                 val = val * 1000 + (s[j + sl] - '0') * 100 +
                       (s[j + sl + 1] - '0') * 10 + (s[j + sl + 2] - '0');
                 j += sl + 3;
-                groups++;
             }
         }
-        if (j + 1 < n && (s[j] == '.' || s[j] == ',') && st_is_ad(s[j + 1])) {
+        if (j + 1 < n && (s[j] == '.' || (!listmode && s[j] == ',')) && st_is_ad(s[j + 1])) {
             double f = 0, sc = 0.1;
 
             j++;
@@ -12633,6 +12709,7 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used)
             (j + 1 == n || !st_alnum_byte((unsigned char)s[j + 1]))) {
             val *= 1000;
             j++;
+            txt = 1;
         } else if (j < n && st_alnum_byte((unsigned char)s[j])) {
             i = j;                                   /* 3pm, 21st, 5m ... */
             continue;
@@ -12653,12 +12730,10 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used)
                 st_numword(d, m, &mv) == NW_BIG) {
                 val *= mv;
                 t1 = m;
-                last_extra = 1;
+                txt = 1;
             }
         }
-        (void)groups;
-        (void)last_extra;
-        st_nums_push(out, val, t0, t1);
+        st_nums_push(out, val, t0, t1, txt);
         {
             size_t t;
 
@@ -12723,13 +12798,13 @@ static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *us
     }
     if (!have)
         return 0;
-    st_nums_push(out, total + cur, i, last);
+    st_nums_push(out, total + cur, i, last, 1);
     for (j = i; j <= last; j++)
         used[j] = 1;
     return last - i + 1;
 }
 
-static int st_find_numbers(const StDoc *d, StNums *out)
+static int st_find_numbers(const StDoc *d, StNums *out, int listmode)
 {
     unsigned char *used = (unsigned char *)calloc(d->n + 1, 1);
     size_t i, a, b;
@@ -12737,7 +12812,7 @@ static int st_find_numbers(const StDoc *d, StNums *out)
     if (!used)
         return -1;
     memset(out, 0, sizeof *out);
-    st_scan_digits(d, out, used);
+    st_scan_digits(d, out, used, listmode);
     for (i = 0; i < d->n;) {
         size_t c = used[i] ? 0 : st_numrun(d, i, out, used);
 
@@ -12856,34 +12931,47 @@ static int st_pick_string(const StCtx *c, const StDoc *d, const StHit *cue,
     return 0;
 }
 
-/* No cue found: the only run of capitalised words (not at the start of a
- * sentence, not used by another key) is taken as the value ("I am Anna"). */
-static int st_pick_proper(const StCtx *c, const StDoc *d, size_t *vs, size_t *vl)
+/* Speculation (PHRASE_STRUCT_SPECULATE): the first run of words that nothing
+ * else explains -- words that are not in the dictionary, or capitalised words
+ * inside a sentence -- and that no other key used. "vasile ion si vreau un
+ * credit": a name, as "constanta" is already taken by the list of counties. */
+static int st_pick_unknown(const StCtx *c, const StDoc *d, size_t *vs, size_t *vl)
 {
-    size_t i = 0, runs = 0, rs = 0, rl = 0;
+    size_t i = 0;
 
     while (i < d->n) {
-        int start_ok = i > 0 && st_gap_sentence(d, i - 1) && d->t[i].len >= 2 &&
-                       st_cap(d, i) && !st_has_digit(d, i) && !st_tok_claimed(c, d, i);
         size_t e = i + 1;
+        int ok = d->t[i].len >= 2 && !st_has_digit(d, i) && !st_tok_claimed(c, d, i) &&
+                 (!st_known(d, i) ||
+                  (st_cap(d, i) && i > 0 && st_gap_sentence(d, i - 1)));
 
-        if (!start_ok) {
+        if (!ok) {
             i++;
             continue;
         }
-        while (e < d->n && e - i < 5 && st_gap_plain(d, e - 1) && st_cap(d, e) &&
-               !st_has_digit(d, e) && !st_tok_claimed(c, d, e))
+        while (e < d->n && e - i < 5 && st_gap_plain(d, e - 1) &&
+               d->t[e].len >= 2 && !st_has_digit(d, e) && !st_tok_claimed(c, d, e) &&
+               (!st_known(d, e) || (st_cap(d, e) && st_gap_sentence(d, e - 1))))
             e++;
-        runs++;
-        rs = i;
-        rl = e - i;
-        i = e;
+        {   /* a known noun right next to unknown words is part of the name:
+             * "vasile" (= vessels) in "vasile ion" */
+            size_t s0 = i;
+            const BasicWord *bw;
+
+            if (s0 > 0 && st_gap_plain(d, s0 - 1) && !st_tok_claimed(c, d, s0 - 1) &&
+                d->t[s0 - 1].len >= 2 && (bw = st_bw(d, s0 - 1)) != NULL &&
+                (bw->part_of_speach & BASIC_WORD_NOUN) && !st_has_digit(d, s0 - 1))
+                s0--;
+            if (e < d->n && st_gap_plain(d, e - 1) && !st_tok_claimed(c, d, e) &&
+                d->t[e].len >= 2 && (bw = st_bw(d, e)) != NULL &&
+                (bw->part_of_speach & BASIC_WORD_NOUN) && !st_has_digit(d, e))
+                e++;
+            *vs = s0;
+            *vl = e - s0;
+        }
+        return 1;
     }
-    if (runs != 1)
-        return 0;
-    *vs = rs;
-    *vl = rl;
-    return 1;
+    return 0;
 }
 
 /* ---------- output ---------- */
@@ -12978,7 +13066,8 @@ static size_t st_dist(const StHit *a, const StHit *b)
     return 0;
 }
 
-char *phrase_structurize(const char *json, const char *text, const char *lang)
+char *phrase_structurize_ex(const char *json, const char *text, const char *lang,
+                            int flags)
 {
     StKey *keys = NULL;
     size_t nk = 0, k, i, nctx = 0;
@@ -13015,6 +13104,9 @@ char *phrase_structurize(const char *json, const char *text, const char *lang)
     raw = st_doc_new(text, lc);
     if (!raw)
         goto done;
+    if (flags & (PHRASE_STRUCT_NUM_TRANSLATE | PHRASE_STRUCT_NUM_CONCAT |
+                 PHRASE_STRUCT_NUM_ARRAY))
+        st_fuzzy_init(raw);
     sb_add(&c.words, " ");
 
     /* what the speech recogniser may have misheard is corrected against the
@@ -13131,30 +13223,98 @@ char *phrase_structurize(const char *json, const char *text, const char *lang)
         if (key->type == ST_NUMBER) {
             StHit cue;
             const StNum *nm;
+            int listmode = (flags & (PHRASE_STRUCT_NUM_CONCAT | PHRASE_STRUCT_NUM_ARRAY)) != 0;
 
             if (!nums_ok) {
-                if (st_find_numbers(c.raw, &nums))
+                if (st_find_numbers(c.raw, &nums, listmode))
                     goto done;
                 nums_ok = 1;
+            }
+            if (listmode) {                       /* every number of the text */
+                SBuf cat;
+                size_t q;
+
+                memset(&cat, 0, sizeof cat);
+                for (q = 0; q < nums.n; q++) {
+                    char b[48], *z;
+
+                    if (st_tok_claimed(&c, c.raw, nums.a[q].t0))
+                        continue;
+                    if (nums.a[q].v == floor(nums.a[q].v) && fabs(nums.a[q].v) < 1e15)
+                        snprintf(b, sizeof b, "%.0f", nums.a[q].v);
+                    else
+                        snprintf(b, sizeof b, "%.10g", nums.a[q].v);
+                    for (z = b; *z; z++)
+                        if (*z == ',')
+                            *z = '.';
+                    if (flags & PHRASE_STRUCT_NUM_ARRAY)
+                        st_list_push(&key->list, st_dup(b, strlen(b)));
+                    else
+                        sb_add(&cat, b);
+                    st_claim(&c, c.raw, nums.a[q].t0, nums.a[q].t1 - nums.a[q].t0 + 1);
+                }
+                if (flags & PHRASE_STRUCT_NUM_ARRAY) {
+                    if (key->list.n) {
+                        key->found = 1;
+                        key->rtype = 5;
+                    }
+                } else if (cat.p && cat.len) {
+                    key->found = 1;
+                    key->rtype = 4;
+                    key->rstr = cat.p;
+                    cat.p = NULL;
+                }
+                free(cat.p);
+                continue;
             }
             cue = st_find_cue(c.raw, key, 1);
             nm = st_pick_number(&c, c.raw, &nums, &cue);
             if (nm) {
                 key->found = 1;
-                key->rtype = 1;
-                key->rnum = nm->v;
+                if (nm->text && !(flags & PHRASE_STRUCT_NUM_TRANSLATE)) {
+                    size_t a2 = c.raw->t[nm->t0].off,
+                           b2 = c.raw->t[nm->t1].off + c.raw->t[nm->t1].len;
+
+                    key->rtype = 0;                /* "zece mii" stays text */
+                    key->rstr = st_dup(text + a2, b2 - a2);
+                } else {
+                    key->rtype = 1;
+                    key->rnum = nm->v;
+                }
                 st_claim(&c, c.raw, nm->t0, nm->t1 - nm->t0 + 1);
             }
         } else if (key->type == ST_STRING) {
             StHit cue = st_find_cue(c.raw, key, 1);
             size_t vs, vl;
 
-            if (st_pick_string(&c, c.raw, &cue, &vs, &vl) ||
-                (!cue.ok && !key->cue.n && st_pick_proper(&c, c.raw, &vs, &vl))) {
+            if (st_pick_string(&c, c.raw, &cue, &vs, &vl)) {
                 size_t a = c.raw->t[vs].off,
                        b = c.raw->t[vs + vl - 1].off + c.raw->t[vs + vl - 1].len;
 
                 key->rstr = st_dup(text + a, b - a);
+                if (key->rstr) {
+                    key->found = 1;
+                    key->rtype = 0;
+                    st_claim(&c, c.raw, vs, vl);
+                }
+            }
+        }
+    }
+
+    /* pass 3 (optional): strings that nothing else explains */
+    if (flags & PHRASE_STRUCT_SPECULATE) {
+        for (k = 0; k < nk; k++) {
+            StKey *key = &keys[k];
+            size_t vs, vl;
+
+            if (key->type != ST_STRING || key->found ||
+                !st_pick_unknown(&c, c.raw, &vs, &vl))
+                continue;
+            {
+                size_t a2 = c.raw->t[vs].off,
+                       b2 = c.raw->t[vs + vl - 1].off + c.raw->t[vs + vl - 1].len;
+
+                key->rstr = st_dup(text + a2, b2 - a2);
                 if (key->rstr) {
                     key->found = 1;
                     key->rtype = 0;
@@ -13179,6 +13339,18 @@ char *phrase_structurize(const char *json, const char *text, const char *lang)
             st_out_num(&sb, key->rnum);
         } else if (key->rtype == 2) {
             sb_add(&sb, key->rbool ? "1" : "0");
+        } else if (key->rtype == 4) {                /* digits of all numbers */
+            if (key->rstr[0] != '0' && strlen(key->rstr) <= 15)
+                sb_add(&sb, key->rstr);
+            else
+                st_out_str(&sb, key->rstr);
+        } else if (key->rtype == 5) {
+            sb_add(&sb, "[");
+            for (i = 0; i < key->list.n; i++) {
+                sb_add(&sb, i ? ", " : "");
+                st_out_str(&sb, key->list.v[i]);
+            }
+            sb_add(&sb, "]");
         } else if (key->rtype == 3) {
             int first = 1;
 
@@ -13222,4 +13394,9 @@ done:
     st_doc_free(raw);
     st_keys_free(keys, nk);
     return out;
+}
+
+char *phrase_structurize(const char *json, const char *text, const char *lang)
+{
+    return phrase_structurize_ex(json, text, lang, 0);
 }

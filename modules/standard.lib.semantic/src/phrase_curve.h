@@ -872,11 +872,7 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
  *
  *   "name": ""                    any string: the words that follow the key
  *                                 (or its hint) in the text, capitalised or
- *                                 unknown words first ("Vasile Ion"). A key
- *                                 without a hint that is not found in the text
- *                                 gets the one capitalised word (run) of the
- *                                 text that no other key used, if there is
- *                                 exactly one ("I am Anna")
+ *                                 unknown words first ("Vasile Ion").
  *   "place(where we meet)": "home|park|other"
  *                                 one of the listed values. Each value may
  *                                 have its own expressions:
@@ -885,8 +881,10 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
  *                                 autre, ...) is chosen when the key was
  *                                 asked but none of the values matched
  *   "amount due": 0               a number (any number except 1): digits
- *                                 (100000, 100 000, 100.000, 2,5, 10k, 10 mii)
- *                                 or words (zece mii, twenty one thousand)
+ *                                 (100000, 100 000, 100.000, 2,5); written
+ *                                 forms (zece mii, 10 milioane, 10k) are
+ *                                 returned as the text found unless
+ *                                 PHRASE_STRUCT_NUM_TRANSLATE is set
  *   "can come": 1                 flag (the value 1, or 1/0): 1 when the key's
  *                                 expression matches the text, 0 when it
  *                                 matches but is negated ("nu pot veni",
@@ -921,5 +919,38 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
  *       "contact": 1}
  */
 char *phrase_structurize(const char *json, const char *text, const char *lang);
+
+/*
+ * phrase_structurize() with options (flags ORed together; all off by default):
+ *
+ *   PHRASE_STRUCT_NUM_TRANSLATE  number keys: a number written with words or
+ *       with a multiplier ("zece mii", "10 milioane", "10k") is returned as
+ *       the number (10000, 10000000), also when the words are misspelled
+ *       ("zeci milllione"). Without it such a value is returned as the text
+ *       found ("10 milioane"); plain digits ("100000", "25.000") are always
+ *       numbers.
+ *   PHRASE_STRUCT_NUM_CONCAT     number keys collect every number of the text
+ *       (that no other key used), in order, and return their digits joined:
+ *       "1,2,5 zece, 25 si cred ca si 40" -> 125102540 (a string, quoted, when
+ *       it has more than 15 digits or starts with 0). A comma separates
+ *       numbers here ("1,2" is 1 and 2); it is a thousands separator only
+ *       before exactly three digits ("1,500"). Implies NUM_TRANSLATE.
+ *   PHRASE_STRUCT_NUM_ARRAY      the same numbers as an array of strings:
+ *       ["1", "2", "5", "10", "25", "40"]. Wins over NUM_CONCAT. Implies
+ *       NUM_TRANSLATE.
+ *   PHRASE_STRUCT_SPECULATE      a string key ("name": "") that was not found
+ *       takes the first run of words that nothing else explains: words that
+ *       are not in the dictionary (or capitalised words inside a sentence)
+ *       and that no other key used. "vasile ion si vreau un credit" -> name
+ *       "vasile ion"; in "constanta si vreau un credit" "constanta" belongs to
+ *       the list "constanta|bucuresti" and is not taken as a name.
+ */
+#define PHRASE_STRUCT_NUM_TRANSLATE 0x01
+#define PHRASE_STRUCT_NUM_CONCAT    0x02
+#define PHRASE_STRUCT_NUM_ARRAY     0x04
+#define PHRASE_STRUCT_SPECULATE     0x08
+
+char *phrase_structurize_ex(const char *json, const char *text, const char *lang,
+                            int flags);
 
 #endif
