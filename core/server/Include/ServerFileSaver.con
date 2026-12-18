@@ -103,7 +103,7 @@ class ServerFileSaver extends RForm {
 	}
 
 	private function SetTypes(_types) {
-		types=types;
+		types=_types;
 		delete ext_arr;
 		
 		ext_arr=new [];

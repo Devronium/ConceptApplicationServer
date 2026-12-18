@@ -179,8 +179,13 @@ class SQLParser {
 		if (length atom >= 2) {
 			if ((atom[0] == '{') && (atom[length atom - 1] == '}'))
 				return SubStr(atom, 1, length atom - 2);
-			if ((atom[0] == atom[length atom - 1]) && ((atom[0] == "\"") || (atom[length atom - 1] == "'"))) {
-				var data = ReadFile(root_prefix + SubStr(atom, 1, length atom - 2));
+			if ((atom[0] == atom[length atom - 1]) && ((atom[0] == "\"") || (atom[0] == "'"))) {
+				var fname = SubStr(atom, 1, length atom - 2);
+				if ((Pos(fname, "..") > 0) || (fname[0] == "/") || (fname[0] == "\\")) {
+					SQLParser::error(err, offset, "Invalid file name in $atom");
+					return "";
+				}
+				var data = ReadFile(root_prefix + fname);
 				if (!data)
 					SQLParser::error(err, offset, "JS code expected in file $atom (file does not exists or is empty)");
 				return data;
@@ -206,7 +211,7 @@ class SQLParser {
 	static escapestr(var str) {
 		var val = StrReplace(str, "\\", "\\\\");
 		val = StrReplace(val, "'", "\\'");
-		val = StrReplace(val, "\"", "\\'");
+		val = StrReplace(val, "\"", "\\\"");
 		return val;
 	}
 
@@ -242,7 +247,7 @@ class SQLParser {
 			case "LTRIM":
 				return '"' + SQLParser::escapestr(ltrim("" + SQLParser::OneParameter(func, parameters, err, offset, variables))) + '"';
 			case "RTRIM":
-				return '"' + ltrim("" + SQLParser::OneParameter(func, parameters, err, offset, variables)) + '"';
+				return '"' + SQLParser::escapestr(rtrim("" + SQLParser::OneParameter(func, parameters, err, offset, variables))) + '"';
 			case "HEX":
 				var parameter = SQLParser::OneParameter(func, parameters, err, offset, variables);
 				if (typeof parameter == "string")

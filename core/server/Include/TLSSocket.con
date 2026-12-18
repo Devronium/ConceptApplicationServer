@@ -234,7 +234,7 @@ class TLSSocket extends TCPSocket {
 		if (res==0)
 			return "";
 		var err = TLSGetError(tls, res);
-		if ((err = SSL_ERROR_WANT_READ) || (err = SSL_ERROR_WANT_WRITE))
+		if ((err == SSL_ERROR_WANT_READ) || (err == SSL_ERROR_WANT_WRITE))
 			return "";
 		throw "Broken TLS socket (Read)";
 	}

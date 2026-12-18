@@ -90,7 +90,7 @@ class TinConnection {
 		if (!db)
 			throw "TinConnection: No database specified";
 		var t = new TCPSocket();
-		if (!t.Connect("localhost", port))
+		if (!t.Connect(host, port))
 			return false;
 		socket = t;
 		this.Database = db;
@@ -382,11 +382,15 @@ class TinConnection {
 							if (!lang)
 								lang = "en";
 							dataset = new TinDataSet(this, collection);
+							dataset.UserData = userdata;
 							dataset.EnsureFullText(values, lang, querycallback, q["PRIORITY"]);
+							queries++;
 						} else {
 							if (length values > 1)
 								values = [values];
+							dataset.UserData = userdata;
 							dataset.EnsureIndexes(values, querycallback, q["PRIORITY"]);
+							queries++;
 						}
 					} else
 					if (IsSet(q, "DROP INDEX")) {
@@ -395,13 +399,17 @@ class TinConnection {
 						if (length values > 1)
 							values = [values];
 						dataset = new TinDataSet(this, collection);
+						dataset.UserData = userdata;
 						dataset.DropIndexes(values, querycallback, q["PRIORITY"]);
+						queries++;
 					} else
 					if (IsSet(q, "DROP BM25")) {
 						collection = q["DROP BM25"];
 						values = q["ON"];
 						dataset = new TinDataSet(this, collection);
+						dataset.UserData = userdata;
 						dataset.DropFullText(querycallback, q["PRIORITY"]);
+						queries++;
 					} else
 					if (IsSet(q, "SEQUENCE")) {
 						collection = q["SEQUENCE"];
@@ -497,6 +505,12 @@ class TinDataSet {
 		obj = Prepare(obj);
 
 		var q = new Q(obj, Connection.Database, this.Collection, "D");
+		if (start)
+			q.x["start"] = start;
+		if (len)
+			q.x["len"] = len;
+		if (descending)
+			q.x["descending"] = descending;
 		if (!callback)
 			q.x["silent"] = true;
 		if (priority)
@@ -633,7 +647,7 @@ class TinDataSet {
 		return this.Connection._Promise(q, PromiseHandler, this.UserData);
 	}
 
-	u(params, array new_values, delegate callback, len = 0, start = 0, descending = false, priority = 0) {
+	u(params, array new_values, callback = null, len = 0, start = 0, descending = false, priority = 0) {
 		if (typeof params != "array") {
 			if (typeof params == "object")
 				params = Prepare(params);

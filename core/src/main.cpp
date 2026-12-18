@@ -1366,6 +1366,7 @@ int GetMemoryStatistics(void *PIF, void *RESULT) {
     ALLOC_LOCK
     CompiledClass *CC_ROOT      = (struct CompiledClass *)((PIFAlizator *)PIF)->RootInstance;
     signed char   reach_id_flag = CC_ROOT->reachable & 0x03;
+    signed char   root_flag_before = CC_ROOT ? (CC_ROOT->reachable & 0x03) : 0;
 
     if (reach_id_flag == 1)
         reach_id_flag = 2;
@@ -1509,6 +1510,10 @@ int GetMemoryStatistics(void *PIF, void *RESULT) {
         ARRAYPOOL = (ArrayPool *)ARRAYPOOL->NEXT;
     }
     array_elements->NUMBER_DATA = all_arrays;
+    // the marking above is only for statistics: put the root flag back, otherwise the next
+    // garbage collection picks the flag of the unmarked (garbage) objects and frees them inconsistently
+    if (CC_ROOT)
+        CC_ROOT->reachable = (CC_ROOT->reachable & ~0x03) | root_flag_before;
     ((PIFAlizator *)PIF)->in_gc = 0;
     ALLOC_UNLOCK
     return 0;

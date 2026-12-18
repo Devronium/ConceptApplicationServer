@@ -113,6 +113,10 @@ class accesstoken {
 	var[] data;
 	var setheader;
 	var default_expires;
+	var default_path;
+	var default_domain;
+	var default_secure;
+	var default_httponly;
 
 	protected var has_token;
 	protected var privatekey;
@@ -177,9 +181,9 @@ class session {
 	}
 
 	sessionfilename(session_id) {
-		if ((Pos(session_id, ".") > 0) || (Pos(session_id, "/") > 0) || (Pos(session_id, "\\") > 0))
+		if ((!session_id) || (typeof session_id != "string") || (length session_id > 128) || (Pos(session_id, ".") > 0) || (Pos(session_id, "/") > 0) || (Pos(session_id, "\\") > 0))
 			session_id = "dummy";
-		return sessionpath + "/" + sessionid + ".ess";
+		return sessionpath + "/" + session_id + ".ess";
 	}
 
 	writesession(sessiondata, session_id) {
@@ -346,12 +350,17 @@ class _webrequest {
 			if (ess)
 				this.session.sessionid = ess;
 		}
-		this.session.usesession(expires, path, domain, secure, httponly);
+		this.session.usesession(expires, path, domain, "", secure, httponly);
 		this.session.setheader = null;
 	}
 
 	usetoken(string key, expires = 2592000, path = "/", domain = "", secure = false, httponly = true) {
 		this.token = new accesstoken(key, this.cookie);
+		this.token.default_expires = expires;
+		this.token.default_path = path;
+		this.token.default_domain = domain;
+		this.token.default_secure = secure;
+		this.token.default_httponly = httponly;
 	}
 
 	header(key, val) {
@@ -485,9 +494,13 @@ class _webrequest {
 			this.session.syncsession(this.session.data);
 		if (this.token) {
 			this.token.setheader = this.header;
-			this.token.sync(this.token.default_expires ?? expires, path, domain, samesite, secure, httponly);
+			this.token.sync(this.token.default_expires ?? expires, this.token.default_path ?? path, this.token.default_domain ?? domain, samesite, this.token.default_secure ?? secure, this.token.default_httponly ?? httponly);
 			this.token.setheader = null;
 		}
+	}
+
+	block(light_block = true) {
+		this.web.block(light_block, this.env);
 	}
 
 	register() {
@@ -709,7 +722,7 @@ class web {
 	}
 
 	sql(query, params = null) {
-		if ((!this.db) && (!this.db.ifauth()))
+		if ((!this.db) || (!this.db.ifauth()))
 			throw "Not connected/authorized";
 		return this.db.sql(query, params);
 	}
@@ -733,9 +746,9 @@ class web {
 		}
 	}
 
-	block(light_block = true) {
-		if (this.env) {
-			var ip = this.env["REMOTE_ADDR"];
+	block(light_block = true, env = null) {
+		if (env) {
+			var ip = env["REMOTE_ADDR"];
 			if (ip) {
 				if (light_block) {
 					firewall_light_block(ip);

@@ -34,7 +34,6 @@ class JWT {
 		var block_len = 64;
 		if (length key > block_len)
 			key = HexToString(sha256(key));
-		else
 		if (length key < block_len)
 			key = JWT::pad(key, block_len);
 
@@ -49,9 +48,18 @@ class JWT {
 		return HexToString(sha256(okey + HexToString(sha256(ikey + str))));
 	}
 
+	static equals(a, b) {
+		if (length a != length b)
+			return false;
+		var r = 0;
+		for (var i = 0; i < length a; i++)
+			r |= tounumber(a[i], 8) ^ tounumber(b[i], 8);
+		return r == 0;
+	}
+
 	static signature(header, key, str) {
 		switch (ToUpper("" + header["alg"])) {
-			case "none":
+			case "NONE":
 				return "";
 			case "HS256":
 			default:
@@ -106,8 +114,12 @@ class JWT {
 		if (!key)
 			return payload;
 
+		// unsigned ("none") and unknown algorithms are never accepted when a key is given
+		if ((typeof header != "array") || (ToUpper("" + header["alg"]) != "HS256") || (!arr[2]))
+			return null;
+
 		var sig = JWT::signature(header, key, arr[0] + "." + arr[1]);
-		if (JWT::frombase64(arr[2]) == sig) {
+		if (JWT::equals(JWT::frombase64(arr[2]), sig)) {
 			if (verify_expiration) {
 				if (IsSet(payload, "exp")) {
 					var exp = payload["exp"];
