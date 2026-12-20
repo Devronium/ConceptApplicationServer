@@ -1,0 +1,325 @@
+//@@ consts
+define M_PI 3.14159265358979323846
+define M_E 2.71828182845904523536
+define M_LOG2E 1.44269504088896340736
+define M_LOG10E 0.434294481903251827651
+define M_LN2 0.693147180559945309417
+define M_LN10 2.30258509299404568402
+define M_PI_2 1.57079632679489661923
+define M_PI_4 0.785398163397448309616
+define M_1_PI 0.318309886183790671538
+define M_2_PI 0.636619772367581343076
+define M_2_SQRTPI 1.12837916709551257390
+define M_SQRT2 1.41421356237309504880
+define M_SQRT1_2 0.707106781186547524401
+define DBL_EPSILON 2.2204460492503131e-016
+define DBL_MIN 2.2250738585072014e-308
+define DBL_MIN_EXP (-1021)
+define DBL_MIN_10_EXP (-307)
+define DBL_MAX 1.7976931348623158e+308
+define DBL_MAX_EXP 1024
+define DBL_MAX_10_EXP 308
+define DBL_DIG 15
+define DBL_MANT_DIG 53
+define LOG_TRACE 0
+define LOG_DEBUG 1
+define LOG_INFO 2
+define LOG_WARN 3
+define LOG_ERROR 4
+define LOG_FATAL 5
+//@@ console
+class console {
+    static arraytostring(array) {
+        var str = "";
+        for (var i = 0; i < length array; i++) {
+            var e = array[i];
+            if (str)
+                str += ", ";
+            if (typeof e == "string" || typeof e == "numeric")
+                str += e;
+            else if (typeof e == "class")
+                str += classof e;
+            else
+                str += typeof e;
+        }
+        return str;
+    }
+    static tostring(what) {
+        if (typeof what == "string")
+            return what;
+        if (typeof what == "numeric")
+            return "" + what;
+        if (typeof what == "class")
+            return classof what;
+        if (typeof what == "array")
+            return "[" + console::arraytostring(what) + "]";
+        return typeof what;
+    }
+    static trace(filename, line = 0, what = "") {
+        if (!what) { what = filename; filename = "builtin"; line = 1; }
+        log_log(LOG_TRACE, filename, line, console.tostring(what));
+    }
+    static info(filename, line = 0, what = "") {
+        if (!what) { what = filename; filename = "builtin"; line = 1; }
+        log_log(LOG_INFO, filename, line, console.tostring(what));
+    }
+    static log(filename, line = 0, what = "") {
+        if (!what) { what = filename; filename = "builtin"; line = 1; }
+        log_log(LOG_DEBUG, filename, line, console.tostring(what));
+    }
+    static debug(filename, line = 0, what = "") {
+        console::log(filename, line, what);
+    }
+    static warn(filename, line = 0, what = "") {
+        if (!what) { what = filename; filename = "builtin"; line = 1; }
+        log_log(LOG_WARN, filename, line, console.tostring(what));
+    }
+    static error(filename, line = 0, what = "") {
+        if (!what) { what = filename; filename = "builtin"; line = 1; }
+        log_log(LOG_ERROR, filename, line, console.tostring(what));
+    }
+    static critical(filename, line = 0, what = "") {
+        if (!what) { what = filename; filename = "builtin"; line = 1; }
+        log_log(LOG_FATAL, filename, line, console.tostring(what));
+    }
+    static colors(enabled = 1) {
+        log_colors(enabled);
+    }
+    static level(level) {
+        log_level(level);
+    }
+    static use_file(string path) {
+        return log_file(path);
+    }
+    static quiet(quiet = 1) {
+        log_quiet(quiet);
+    }
+}
+//@@ Error
+class Error {
+    var stack;
+    var message;
+    var code;
+    var previous;
+    var filename;
+    var line;
+    Error(message = "", code = 0, filename = "", line = 0, previous = null) {
+        this.message = message;
+        this.code = code;
+        this.previous = previous;
+        this.stack = callstack();
+        this.filename = filename;
+        this.line = line;
+    }
+    protected __tostr(v, max_level = 3) {
+        if (max_level <= 0)
+            return "";
+        if (typeof v == "string")
+            return v;
+        if (typeof v == "numeric")
+            return "" + v;
+        if (typeof v == "class")
+            return classof v;
+        if (typeof v == "array") {
+            var a = "";
+            for (var i = 0; i < length v; i++)
+                a += __tostr(v[i], max_level - 1) + "\n";
+            return a;
+        }
+        return typeof v;
+    }
+    ToString() {
+        var filename_str = "";
+        if (filename)
+            filename_str = "File: " + filename + ":" + line + "\n";
+        if (code)
+            return this.__tostr(this.message) + "\nCode: " + this.__tostr(this.code) + "\n${filename_str}Call stack:\n" + this.__tostr(this.stack);
+        return this.__tostr(this.message) + "\n${filename_str}Call stack:\n" + this.__tostr(this.stack);
+    }
+}
+//@@ Date
+class Date {
+    private var year;
+    private var month;
+    private var day;
+    private var hours;
+    private var minutes;
+    private var seconds;
+    private var ms;
+    Date(year = -1, month = 0, day = 0, hours = 0, minutes = 0, seconds = 0, ms = 0) {
+        if ((typeof year == "class") && (classof year == "Date")) {
+            this.year = year.year;
+            this.month = year.month;
+            this.day = year.day;
+            this.hours = year.hours;
+            this.minutes = year.minutes;
+            this.seconds = year.seconds;
+            this.ms = year.ms;
+            return;
+        } else
+        if (typeof year == "string")
+            year = value year;
+        else
+        if (typeof year == "array") {
+            this.year = year["year"];
+            this.month = year["month"];
+            this.day = year["day"];
+            this.hours = year["hours"];
+            this.minutes = year["minutes"];
+            this.seconds = year["seconds"];
+            this.ms = year["milliseconds"];
+            return;
+        }
+        if (typeof year == "numeric") {
+            if (year < 0)
+                year = milliseconds();
+            if ((!month) && (!day) && (!hours) && (!minutes) && (!seconds) && (!ms)) {
+                var timestamp = floor(year / 1000);
+                var arr = localtime(timestamp);
+                this.year = 1900 + arr["tm_year"];
+                this.month = arr["tm_mon"];
+                this.day = arr["tm_mday"];
+                this.hours = arr["tm_hour"];
+                this.minutes = arr["tm_min"];
+                this.seconds = arr["tm_sec"];
+                this.ms = year - timestamp * 1000;
+            } else {
+                while (ms >= 1000) {
+                    seconds ++;
+                    ms -= 1000;
+                }
+                while (seconds >= 60) {
+                    minutes ++;
+                    seconds -= 60;
+                }
+                while (minutes >= 60) {
+                    hours ++;
+                    minutes -= 60;
+                }
+                while (hours >= 24) {
+                    day++;
+                    hours -= 24;
+                }
+                while (month >= 12) {
+                    year++;
+                    month -= 12;
+                }
+                this.year = year;
+                this.month = month;
+                this.day = day;
+                this.hours = hours;
+                this.minutes = minutes;
+                this.seconds = seconds;
+                this.ms = ms;
+            }
+        }
+    }
+    static now() {
+        return milliseconds();
+    }
+    static getTimezoneOffset() {
+        return timezone();
+    }
+    getTime() {
+        return __epoch(this.year, this.month, this.day, this.hours, this.minutes, this.seconds, this.ms, true);
+    }
+    getDate() { return this.day; }
+    getFullYear() { return this.year; }
+    getMonth() { return this.month; }
+    getHours() { return this.hours; }
+    getMilliseconds() { return this.ms; }
+    getMinutes() { return this.minutes; }
+    getSeconds() { return this.seconds; }
+    getDay() {
+        var arr = localtime(__epoch(this.year, this.month, this.day, this.hours, this.minutes, this.seconds, this.ms, true) / 1000);
+        return arr["tm_wday"];
+    }
+    setFullYear(number year, number month, number day) {
+        this.year = year;
+        if (month >= 0)
+            this.month = month;
+        if (day >= 0)
+            this.day = day;
+    }
+    setDate(number date) {
+        this.day = date;
+    }
+    setHours(number hours) {
+        if ((hours < 0) || (hours >= 24))
+            hours = 0;
+        this.hours = hours;
+    }
+    setMinutes(number minutes, number sec = -1, number ms = -1) {
+        if (minutes < 0)
+            minutes = 0;
+        this.minutes = minutes;
+        if (sec >= 0)
+            this.seconds = sec;
+        if (ms >= 0)
+            this.ms = ms;
+    }
+    setMonth(number month, number day = -1) {
+        if (month < 0)
+            month = 0;
+        this.month = month;
+        if (day >= 0)
+            this.day = day;
+    }
+    setSeconds(number seconds, number ms = -1) {
+        if (seconds < 0)
+            seconds = 0;
+        this.seconds = seconds;
+        if (ms >= 0)
+            this.ms = ms;
+    }
+    UTC() {
+        var utc = __epoch(this.year, this.month, this.day, this.hours, this.minutes, this.seconds, this.ms, false);
+        if (utc < 0)
+            utc = 0;
+        return utc;
+    }
+    private U(k) {
+        var timestamp = floor(this.UTC() / 1000);
+        var arr = localtime(timestamp);
+        return arr[k];
+    }
+    getUTCDate() { return this.U("tm_mday"); }
+    getUTCDay() { return this.U("tm_wday"); }
+    getUTCFullYear() { return this.U("tm_year"); }
+    getUTCHours() { return this.U("tm_hour"); }
+    getUTCMinutes() { return this.U("tm_min"); }
+    getUTCMonth() { return this.U("tm_mon"); }
+    getUTCMilliseconds() { return this.ms; }
+    getUTCSeconds() { return this.seconds; }
+    private L0(n, z = 2) {
+        n = "" + n;
+        while (length n < z)
+            n = "0" + n;
+        return n;
+    }
+    toISOString() {
+        return formatdate(this.UTC(), "%Y-%m-%dT%H:%M:%S.") + this.L0(this.ms) + "Z";
+    }
+    toUTCString() {
+        return formatdate(this.UTC(), "%a, %d %b %Y %H:%M:%S") + " GMT";
+    }
+    toDateString() {
+        return formatdate(__epoch(this.year, this.month, this.day, this.hours, this.minutes, this.seconds, this.ms, true), "%a %b %d %Y");
+    }
+    toTimeString() {
+        var tz = -timezone();
+        return formatdate(__epoch(this.year, this.month, this.day, this.hours, this.minutes, this.seconds, this.ms, true), "%H:%M:%S GMT+") + this.L0(floor(tz / 60)) + this.L0(tz % 60);
+    }
+}
+
+//@@ RegExp
+class RegExp {
+    private var h;
+    property lastIndex { get getLastIndex, set setLastIndex }
+    RegExp(str, f = 0, e = null) { this.h = RE_create(str, f); }
+    test(str) { return RE_test(this.h, str); }
+    exec(str) { return RE_exec(this.h, str); }
+    getLastIndex() { return RE_lastindex(this.h); }
+    setLastIndex(index) { RE_lastindex(this.h, index); return index; }
+    finalize() { RE_done(this.h); }
+}
