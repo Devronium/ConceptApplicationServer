@@ -9,25 +9,187 @@
 
 typedef unsigned int Rune;
 
+/* Unicode support. Strings are UTF-8; a byte sequence that is not valid UTF-8 is read as single bytes (Latin-1 values), so old
+   binary data still works. Case mapping covers Latin (including Romanian), Greek, Cyrillic, Armenian and fullwidth letters. */
+
 static int isalpharune(Rune c)
 {
-	/* TODO: Add unicode support */
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+	if (c < 128)
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+	return c == 0xAA || c == 0xB5 || c == 0xBA ||
+		(c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7) ||
+		(c >= 0x250 && c <= 0x2AF) ||
+		(c >= 0x370 && c <= 0x3FF && c != 0x375 && c != 0x37E && c != 0x384 && c != 0x385 && c != 0x387) ||
+		(c >= 0x400 && c <= 0x481) || (c >= 0x48A && c <= 0x52F) ||
+		(c >= 0x531 && c <= 0x556) || (c >= 0x561 && c <= 0x587) ||
+		(c >= 0x5D0 && c <= 0x5EA) || (c >= 0x620 && c <= 0x64A) || (c >= 0x671 && c <= 0x6D3) ||
+		(c >= 0x904 && c <= 0x939) || (c >= 0xE01 && c <= 0xE30) ||
+		(c >= 0x10A0 && c <= 0x10FF) || (c >= 0x1100 && c <= 0x11FF) ||
+		(c >= 0x1E00 && c <= 0x1FFF) || (c >= 0x2C00 && c <= 0x2DFF) ||
+		(c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA) || (c >= 0x3105 && c <= 0x312F) ||
+		(c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+		(c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF21 && c <= 0xFF3A) || (c >= 0xFF41 && c <= 0xFF5A) ||
+		(c >= 0xFF66 && c <= 0xFFDC) || (c >= 0x20000 && c <= 0x2FA1F);
+}
+
+/* The 0x300-0x36F combining marks and the digits of other scripts are parts of words too. */
+static int iswordrune(Rune c)
+{
+	if (c < 128)
+		return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+	return isalpharune(c) || (c >= 0x300 && c <= 0x36F) || (c >= 0x660 && c <= 0x669) || (c >= 0x966 && c <= 0x96F) ||
+		(c >= 0xFF10 && c <= 0xFF19) || c == 0x200C || c == 0x200D;
 }
 
 static Rune toupperrune(Rune c)
 {
-	/* TODO: Add unicode support */
-	if (c >= 'a' && c <= 'z')
-		return c - 'a' + 'A';
+	if (c < 128) {
+		if (c >= 'a' && c <= 'z')
+			return c - 'a' + 'A';
+		return c;
+	}
+	if (c < 0x100) {
+		if (c == 0xB5) return 0x39C;
+		if (c == 0xFF) return 0x178;
+		if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
+		return c;
+	}
+	if (c < 0x250) {
+		if (c == 0x131) return 'I';
+		if (c == 0x17F) return 'S';
+		if ((c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177) || (c >= 0x1DE && c <= 0x1EF) ||
+			(c >= 0x1F8 && c <= 0x21F) || (c >= 0x222 && c <= 0x233) || (c >= 0x246 && c <= 0x24F))
+			return c & 1 ? c - 1 : c;
+		if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E) || (c >= 0x1CD && c <= 0x1DC))
+			return c & 1 ? c : c - 1;
+		return c;
+	}
+	if (c >= 0x370 && c < 0x400) {
+		if (c == 0x3C2) return 0x3A3;
+		if (c >= 0x3B1 && c <= 0x3CB) return c - 32;
+		if (c == 0x3AC) return 0x386;
+		if (c >= 0x3AD && c <= 0x3AF) return c - 37;
+		if (c == 0x3CC) return 0x38C;
+		if (c == 0x3CD || c == 0x3CE) return c - 63;
+		if (c >= 0x3D8 && c <= 0x3EF) return c & 1 ? c - 1 : c;
+		return c;
+	}
+	if (c >= 0x400 && c < 0x530) {
+		if (c >= 0x430 && c <= 0x44F) return c - 32;
+		if (c >= 0x450 && c <= 0x45F) return c - 80;
+		if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) || (c >= 0x4D0 && c <= 0x52F))
+			return c & 1 ? c - 1 : c;
+		if (c >= 0x4C1 && c <= 0x4CE) return c & 1 ? c : c - 1;
+		if (c == 0x4CF) return 0x4C0;
+		return c;
+	}
+	if (c >= 0x561 && c <= 0x586) return c - 48;
+	if (c >= 0x1E00 && c <= 0x1EFF) {
+		if (c >= 0x1E96 && c <= 0x1E9F) return c;
+		return c & 1 ? c - 1 : c;
+	}
+	if (c >= 0xFF41 && c <= 0xFF5A) return c - 32;
 	return c;
 }
 
+/* the inverse of toupperrune() for the same alphabets (only used to compare case insensitively) */
+static Rune tolowerrune(Rune c)
+{
+	if (c < 128) {
+		if (c >= 'A' && c <= 'Z')
+			return c - 'A' + 'a';
+		return c;
+	}
+	if (c < 0x100) {
+		if (c >= 0xC0 && c <= 0xDE && c != 0xD7) return c + 32;
+		return c;
+	}
+	if (c < 0x250) {
+		if (c == 0x178) return 0xFF;
+		if (c == 0x130) return 'i';
+		if ((c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177) || (c >= 0x1DE && c <= 0x1EF) ||
+			(c >= 0x1F8 && c <= 0x21F) || (c >= 0x222 && c <= 0x233) || (c >= 0x246 && c <= 0x24F))
+			return c & 1 ? c : c + 1;
+		if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E) || (c >= 0x1CD && c <= 0x1DC))
+			return c & 1 ? c + 1 : c;
+		return c;
+	}
+	if (c >= 0x370 && c < 0x400) {
+		if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;
+		if (c == 0x386) return 0x3AC;
+		if (c >= 0x388 && c <= 0x38A) return c + 37;
+		if (c == 0x38C) return 0x3CC;
+		if (c == 0x38E || c == 0x38F) return c + 63;
+		if (c >= 0x3D8 && c <= 0x3EF) return c & 1 ? c : c + 1;
+		return c;
+	}
+	if (c >= 0x400 && c < 0x530) {
+		if (c >= 0x410 && c <= 0x42F) return c + 32;
+		if (c >= 0x400 && c <= 0x40F) return c + 80;
+		if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) || (c >= 0x4D0 && c <= 0x52F))
+			return c & 1 ? c : c + 1;
+		if (c >= 0x4C1 && c <= 0x4CE) return c & 1 ? c + 1 : c;
+		if (c == 0x4C0) return 0x4CF;
+		return c;
+	}
+	if (c >= 0x531 && c <= 0x556) return c + 48;
+	if (c >= 0x1E00 && c <= 0x1EFF) {
+		if (c >= 0x1E96 && c <= 0x1E9F) return c;
+		return c & 1 ? c : c + 1;
+	}
+	if (c >= 0xFF21 && c <= 0xFF3A) return c + 32;
+	return c;
+}
+
+/* Decodes the UTF-8 character at s into *r and returns its length in bytes (1 at the end of the string and for invalid input). */
 static int chartorune(Rune *r, const char *s)
 {
-	/* TODO: Add UTF-8 decoding */
-	*r = *s;
+	const unsigned char *u = (const unsigned char *)s;
+	unsigned int c = u[0];
+	if (c < 0x80) {
+		*r = c;
+		return 1;
+	}
+	if (c >= 0xC2 && c <= 0xDF && (u[1] & 0xC0) == 0x80) {
+		*r = ((c & 0x1F) << 6) | (u[1] & 0x3F);
+		return 2;
+	}
+	if (c >= 0xE0 && c <= 0xEF && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80) {
+		unsigned int v = ((c & 0x0F) << 12) | ((u[1] & 0x3F) << 6) | (u[2] & 0x3F);
+		if (v >= 0x800 && (v < 0xD800 || v > 0xDFFF)) {
+			*r = v;
+			return 3;
+		}
+	}
+	if (c >= 0xF0 && c <= 0xF4 && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80 && (u[3] & 0xC0) == 0x80) {
+		unsigned int v = ((c & 0x07) << 18) | ((u[1] & 0x3F) << 12) | ((u[2] & 0x3F) << 6) | (u[3] & 0x3F);
+		if (v >= 0x10000 && v <= 0x10FFFF) {
+			*r = v;
+			return 4;
+		}
+	}
+	*r = c;
 	return 1;
+}
+
+/* The character that ends right before sp (not before bol). */
+static Rune prevrune(const char *bol, const char *sp)
+{
+	const char *p = sp;
+	Rune r;
+	int n = 0;
+	while (p > bol && n < 4 && (((unsigned char)p[-1]) & 0xC0) == 0x80) {
+		p--;
+		n++;
+	}
+	if (p > bol && (((unsigned char)p[-1]) & 0xC0) != 0x80)
+		p--;
+	else if (n)
+		p = sp - 1; /* stray continuation bytes: one byte */
+	if (chartorune(&r, p) != sp - p) {
+		r = (unsigned char)sp[-1];
+	}
+	return r;
 }
 
 #define REPINF 255
@@ -40,6 +202,7 @@ typedef struct Reinst Reinst;
 typedef struct Rethread Rethread;
 
 struct Reclass {
+	int word;	/* 1: contains \w (all the word characters), 2: \W, 4: \s, 8: \S */
 	Rune *end;
 	Rune spans[64];
 };
@@ -131,6 +294,8 @@ static int nextrune(struct reg_thread_data *g)
 		case 't': g->yychar = '\t'; return 0;
 		case 'v': g->yychar = '\v'; return 0;
 		case 'c':
+			if (!*g->source)
+				die(g, "unterminated escape sequence");
 			g->yychar = (*g->source++) & 31;
 			return 0;
 		case 'x':
@@ -142,17 +307,41 @@ static int nextrune(struct reg_thread_data *g)
 			}
 			return 0;
 		case 'u':
-			g->yychar = hex(g, *g->source++) << 12;
-			g->yychar += hex(g, *g->source++) << 8;
-			g->yychar += hex(g, *g->source++) << 4;
-			g->yychar += hex(g, *g->source++);
+			if (*g->source == '{') { /* \u{1F600}: any code point */
+				g->source++;
+				g->yychar = hex(g, *g->source++);
+				while (*g->source != '}') {
+					g->yychar = g->yychar * 16 + hex(g, *g->source++);
+					if (g->yychar > 0x10FFFF)
+						die(g, "invalid escape sequence");
+				}
+				g->source++;
+			} else {
+				g->yychar = hex(g, *g->source++) << 12;
+				g->yychar += hex(g, *g->source++) << 8;
+				g->yychar += hex(g, *g->source++) << 4;
+				g->yychar += hex(g, *g->source++);
+				if (g->yychar >= 0xD800 && g->yychar <= 0xDBFF && g->source[0] == '\\' && g->source[1] == 'u') { /* surrogate pair */
+					const char *save = g->source;
+					Rune lo;
+					g->source += 2;
+					lo = hex(g, *g->source++) << 12;
+					lo += hex(g, *g->source++) << 8;
+					lo += hex(g, *g->source++) << 4;
+					lo += hex(g, *g->source++);
+					if (lo >= 0xDC00 && lo <= 0xDFFF)
+						g->yychar = 0x10000 + ((g->yychar - 0xD800) << 10) + (lo - 0xDC00);
+					else
+						g->source = save;
+				}
+			}
 			if (g->yychar == 0) {
 				g->yychar = '0';
 				return 1;
 			}
 			return 0;
 		}
-		if (strchr(ESCAPES, g->yychar))
+		if (g->yychar < 128 && strchr(ESCAPES, g->yychar))
 			return 1;
 		if (isalpharune(g->yychar) || g->yychar == '_') /* check identity escape */
 			die(g, "invalid escape character");
@@ -201,6 +390,7 @@ static void newcclass(struct reg_thread_data *g)
 		die(g, "too many character classes");
 	g->yycc = g->prog->cclass + g->ncclass++;
 	g->yycc->end = g->yycc->spans;
+	g->yycc->word = 0;
 }
 
 static void addrange(struct reg_thread_data *g, Rune a, Rune b)
@@ -221,45 +411,29 @@ static void addranges_d(struct reg_thread_data *g)
 static void addranges_D(struct reg_thread_data *g)
 {
 	addrange(g, 0, '0'-1);
-	addrange(g, '9'+1, 0xFFFF);
+	addrange(g, '9'+1, 0x10FFFF);
 }
 
+/* \s and \S are flags of the class too (see isspacerune); a negated range list would not fit in the class */
 static void addranges_s(struct reg_thread_data *g)
 {
-	addrange(g, 0x9, 0x9);
-	addrange(g, 0xA, 0xD);
-	addrange(g, 0x20, 0x20);
-	addrange(g, 0xA0, 0xA0);
-	addrange(g, 0x2028, 0x2029);
-	addrange(g, 0xFEFF, 0xFEFF);
+	g->yycc->word |= 4;
 }
 
 static void addranges_S(struct reg_thread_data *g)
 {
-	addrange(g, 0, 0x9-1);
-	addrange(g, 0x9+1, 0xA-1);
-	addrange(g, 0xD+1, 0x20-1);
-	addrange(g, 0x20+1, 0xA0-1);
-	addrange(g, 0xA0+1, 0x2028-1);
-	addrange(g, 0x2029+1, 0xFEFF-1);
-	addrange(g, 0xFEFF+1, 0xFFFF);
+	g->yycc->word |= 8;
 }
 
+/* \w and \W are not stored as ranges: the class just remembers them (see iswordrune) */
 static void addranges_w(struct reg_thread_data *g)
 {
-	addrange(g, '0', '9');
-	addrange(g, 'A', 'Z');
-	addrange(g, '_', '_');
-	addrange(g, 'a', 'z');
+	g->yycc->word |= 1;
 }
 
 static void addranges_W(struct reg_thread_data *g)
 {
-	addrange(g, 0, '0'-1);
-	addrange(g, '9'+1, 'A'-1);
-	addrange(g, 'Z'+1, '_'-1);
-	addrange(g, '_'+1, 'a'-1);
-	addrange(g, 'z'+1, 0xFFFF);
+	g->yycc->word |= 2;
 }
 
 static int lexclass(struct reg_thread_data *g)
@@ -295,7 +469,7 @@ static int lexclass(struct reg_thread_data *g)
 				save = '-';
 				havesave = 1;
 			}
-		} else if (quoted && strchr("DSWdsw", g->yychar)) {
+		} else if (quoted && g->yychar < 128 && g->yychar && strchr("DSWdsw", g->yychar)) {
 			if (havesave) {
 				addrange(g, save, save);
 				if (havedash)
@@ -611,24 +785,30 @@ struct Reinst {
 	Reinst *y;
 };
 
-static unsigned int count(Renode *node)
+/* the size of the compiled program; MAXPROG bounds it, also against overflow (nested repetitions multiply) */
+#define MAXPROG (64 << 10)
+static unsigned int count(struct reg_thread_data *g, Renode *node)
 {
-	unsigned int min, max;
+	unsigned int min, max, n;
 	if (!node) return 0;
 	switch (node->type) {
 	default: return 1;
-	case P_CAT: return count(node->x) + count(node->y);
-	case P_ALT: return count(node->x) + count(node->y) + 2;
+	case P_CAT: n = count(g, node->x) + count(g, node->y); break;
+	case P_ALT: n = count(g, node->x) + count(g, node->y) + 2; break;
 	case P_REP:
 		min = node->m;
 		max = node->n;
-		if (min == max) return count(node->x) * min;
-		if (max < REPINF) return count(node->x) * max + (max - min);
-		return count(node->x) * (min + 1) + 2;
-	case P_PAR: return count(node->x) + 2;
-	case P_PLA: return count(node->x) + 2;
-	case P_NLA: return count(node->x) + 2;
+		n = count(g, node->x);
+		if (min == max) n = n * min;
+		else if (max < REPINF) n = n * max + (max - min);
+		else n = n * (min + 1) + 2;
+		break;
+	case P_PAR: n = count(g, node->x) + 2; break;
+	case P_PLA: n = count(g, node->x) + 2; break;
+	case P_NLA: n = count(g, node->x) + 2; break;
 	}
+	if (n > MAXPROG) die(g, "regular expression too big");
+	return n;
 }
 
 static Reinst *emit(Reprog *prog, int opcode)
@@ -863,7 +1043,7 @@ Reprog *JS_regcomp(const char *pattern, int cflags, const char **errorp)
 		die(&g, "syntax error");
 
 	g.prog->nsub = g.nsub;
-	g.prog->start = g.prog->end = malloc((count(node) + 6) * sizeof (Reinst));
+	g.prog->start = g.prog->end = malloc((count(&g, node) + 6) * sizeof (Reinst));
     if (cflags & REG_GLOBAL) {
 		g.prog->lastIndex = 0;
     } else {
@@ -907,47 +1087,51 @@ static int isnewline(int c)
 	return c == 0xA || c == 0xD || c == 0x2028 || c == 0x2029;
 }
 
-static int iswordchar(int c)
+static int isspacerune(Rune c)
 {
-	return c == '_' ||
-		(c >= 'a' && c <= 'z') ||
-		(c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9');
+	return (c >= 0x9 && c <= 0xD) || c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+		c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
+}
+
+static int iswordchar(Rune c)
+{
+	return iswordrune(c);
 }
 
 static int incclass(Reclass *cc, Rune c)
 {
 	Rune *p;
+	if (cc->word) {
+		int w = iswordrune(c), sp = isspacerune(c);
+		if (((cc->word & 1) && w) || ((cc->word & 2) && !w) || ((cc->word & 4) && sp) || ((cc->word & 8) && !sp))
+			return 1;
+	}
 	for (p = cc->spans; p < cc->end; p += 2)
 		if (p[0] <= c && c <= p[1])
 			return 1;
 	return 0;
 }
 
+/* case insensitive: c is in the class when one of its case variants is */
 static int incclasscanon(Reclass *cc, Rune c)
 {
-	Rune *p, r;
-	for (p = cc->spans; p < cc->end; p += 2)
-		for (r = p[0]; r <= p[1]; ++r)
-			if (c == canon(r))
-				return 1;
-	return 0;
+	return incclass(cc, c) || incclass(cc, tolowerrune(c)) || incclass(cc, toupperrune(c));
 }
 
-static int strncmpcanon(const char *a, const char *b, unsigned int n)
+/* Compares, ignoring the case, the n bytes of the text at b with the text at a. Returns the number of bytes of a that are equal
+   to them, or -1 when they are different. */
+static int refmatchcanon(const char *a, const char *b, unsigned int n)
 {
+	const char *a0 = a, *bend = b + n;
 	Rune ra, rb;
-	int c;
-	while (n--) {
+	while (b < bend) {
 		if (!*a) return -1;
-		if (!*b) return 1;
 		a += chartorune(&ra, a);
 		b += chartorune(&rb, b);
-		c = canon(ra) - canon(rb);
-		if (c)
-			return c;
+		if (canon(ra) != canon(rb))
+			return -1;
 	}
-	return 0;
+	return (int)(a - a0);
 }
 
 struct Rethread {
@@ -963,9 +1147,12 @@ static void spawn(Rethread *t, Reinst *pc, const char *sp, Resub *sub)
 	memcpy(&t->sub, sub, sizeof t->sub);
 }
 
-static int match(Reinst *pc, const char *sp, const char *bol, int flags, Resub *out)
+static int match(Reinst *pc, const char *sp, const char *bol, int flags, Resub *out);
+
+/* ready is the stack of the pending threads; it is on the heap because it is large (more than 500 KB), too large for the stack of
+   a worker thread, and lookaheads call match() again */
+static int match_run(Rethread *ready, Reinst *pc, const char *sp, const char *bol, int flags, Resub *out)
 {
-	Rethread ready[MAXTHREAD];
 	Resub scratch;
 	Resub sub;
 	Rune c;
@@ -1060,9 +1247,14 @@ static int match(Reinst *pc, const char *sp, const char *bol, int flags, Resub *
 				}
 				break;
 			case I_REF:
+				if (!sub.sub[pc->n].sp || !sub.sub[pc->n].ep)
+					break; /* a group that did not match: matches the empty string */
 				i = sub.sub[pc->n].ep - sub.sub[pc->n].sp;
+				if (i < 0)
+					goto dead;
 				if (flags & REG_ICASE) {
-					if (strncmpcanon(sp, sub.sub[pc->n].sp, i))
+					i = refmatchcanon(sp, sub.sub[pc->n].sp, i);
+					if (i < 0)
 						goto dead;
 				} else {
 					if (strncmp(sp, sub.sub[pc->n].sp, i))
@@ -1076,25 +1268,29 @@ static int match(Reinst *pc, const char *sp, const char *bol, int flags, Resub *
 				if (sp == bol && !(flags & REG_NOTBOL))
 					break;
 				if (flags & REG_NEWLINE)
-					if (sp > bol && isnewline(sp[-1]))
+					if (sp > bol && isnewline(prevrune(bol, sp)))
 						break;
 				goto dead;
 			case I_EOL:
 				if (*sp == 0)
 					break;
-				if (flags & REG_NEWLINE)
-					if (isnewline(*sp))
+				if (flags & REG_NEWLINE) {
+					chartorune(&c, sp);
+					if (isnewline(c))
 						break;
+				}
 				goto dead;
 			case I_WORD:
-				i = sp > bol && iswordchar(sp[-1]);
-				i ^= iswordchar(sp[0]);
+				chartorune(&c, sp);
+				i = sp > bol && iswordchar(prevrune(bol, sp));
+				i ^= iswordchar(c);
 				if (i)
 					break;
 				goto dead;
 			case I_NWORD:
-				i = sp > bol && iswordchar(sp[-1]);
-				i ^= iswordchar(sp[0]);
+				chartorune(&c, sp);
+				i = sp > bol && iswordchar(prevrune(bol, sp));
+				i ^= iswordchar(c);
 				if (!i)
 					break;
 				goto dead;
@@ -1113,6 +1309,17 @@ static int match(Reinst *pc, const char *sp, const char *bol, int flags, Resub *
 dead: ;
 	}
 	return 0;
+}
+
+static int match(Reinst *pc, const char *sp, const char *bol, int flags, Resub *out)
+{
+	int r;
+	Rethread *ready = (Rethread *)malloc(MAXTHREAD * sizeof (Rethread));
+	if (!ready)
+		return 0;
+	r = match_run(ready, pc, sp, bol, flags, out);
+	free(ready);
+	return r;
 }
 
 int JS_regexec(Reprog *prog, const char *sp, Resub *sub, int eflags)

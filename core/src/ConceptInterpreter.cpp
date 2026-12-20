@@ -386,46 +386,49 @@ void REPLACE_VARIABLE_AND_FREE_SRC(VariableDATA* DEST, VariableDATA* SRC, SCStac
             PIF->RunTimeError(1204, ERR1204, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                             \
     }
 
-#define EVAL_DIVIDE_INTEGER_EXPRESSION(THISREF, OPERATOR)                                                                                                                                                                                                                                                  \
-    switch (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE) {                                                                                                                                                                                                                                               \
-        case VARIABLE_NUMBER:                                                                                                                                                                                                                                                                              \
-            if (!LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA)                                                                                                                                                                                                                                     \
-                PIF->RunTimeError(260, ERR260, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                           \
-            else                                                                                                                                                                                                                                                                                           \
-                LOCAL_CONTEXT [OE->Result_ID - 1]->NUMBER_DATA = (INTEGER)LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA OPERATOR(INTEGER) LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA;                                                                                                      \
-            break;                                                                                                                                                                                                                                                                                         \
-        case VARIABLE_STRING:                                                                                                                                                                                                                                                                              \
-            {                                                                                                                                                                                                                                                                                              \
-                INTEGER dt = (INTEGER) CONCEPT_STRING_INT(LOCAL_CONTEXT [OE->OperandRight_ID - 1]);                                                                                                                                                                                                        \
-                if (!dt)                                                                                                                                                                                                                                                                                   \
-                    PIF->RunTimeError(260, ERR260, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                       \
-                else                                                                                                                                                                                                                                                                                       \
-                    LOCAL_CONTEXT [OE->Result_ID - 1]->NUMBER_DATA = (INTEGER)LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA OPERATOR dt;                                                                                                                                                             \
-            }                                                                                                                                                                                                                                                                                              \
-            break;                                                                                                                                                                                                                                                                                         \
-        default:                                                                                                                                                                                                                                                                                           \
-            PIF->RunTimeError(1204, ERR1204, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                             \
+// the integer operators (%) always work on 64 bit integers, on 32 bit builds too
+#define EVAL_DIVIDE_INTEGER_EXPRESSION(THISREF, OPERATOR) \
+    { \
+        long long dt_ = 0; \
+        switch (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE) { \
+            case VARIABLE_NUMBER: \
+                dt_ = (long long)LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA; \
+                break; \
+            case VARIABLE_STRING: \
+                dt_ = (long long)CONCEPT_STRING_INT(LOCAL_CONTEXT [OE->OperandRight_ID - 1]); \
+                break; \
+            default: \
+                PIF->RunTimeError(1204, ERR1204, OE, THISREF->OWNER, STACK_TRACE); \
+                break; \
+        } \
+        if ((LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE == VARIABLE_NUMBER) || (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE == VARIABLE_STRING)) { \
+            if (!dt_) \
+                PIF->RunTimeError(260, ERR260, OE, THISREF->OWNER, STACK_TRACE); \
+            else \
+                LOCAL_CONTEXT [OE->Result_ID - 1]->NUMBER_DATA = (dt_ == -1) ? 0 : (double)((long long)LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA OPERATOR dt_); \
+        } \
     }
 
-#define EVAL_ASG_INTEGER_DIVIDE_EXPRESSION(THISREF, OPERATOR)                                                                                                                                                                                                                                              \
-    switch (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE) {                                                                                                                                                                                                                                               \
-        case VARIABLE_NUMBER:                                                                                                                                                                                                                                                                              \
-            if (!LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA)                                                                                                                                                                                                                                     \
-                PIF->RunTimeError(260, ERR260, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                           \
-            else                                                                                                                                                                                                                                                                                           \
-                LOCAL_CONTEXT [OE->Result_ID - 1]->NUMBER_DATA = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA = (INTEGER)LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA OPERATOR(INTEGER) LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA;                                                \
-            break;                                                                                                                                                                                                                                                                                         \
-        case VARIABLE_STRING:                                                                                                                                                                                                                                                                              \
-            {                                                                                                                                                                                                                                                                                              \
-                INTEGER dt = (INTEGER)CONCEPT_STRING_INT(LOCAL_CONTEXT [OE->OperandRight_ID - 1]);                                                                                                                                                                                                         \
-                if (!dt)                                                                                                                                                                                                                                                                                   \
-                    PIF->RunTimeError(260, ERR260, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                       \
-                else                                                                                                                                                                                                                                                                                       \
-                    LOCAL_CONTEXT [OE->Result_ID - 1]->NUMBER_DATA = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA = (INTEGER)LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA OPERATOR dt;                                                                                                       \
-            }                                                                                                                                                                                                                                                                                              \
-            break;                                                                                                                                                                                                                                                                                         \
-        default:                                                                                                                                                                                                                                                                                           \
-            PIF->RunTimeError(1204, ERR1204, OE, THISREF->OWNER, STACK_TRACE);                                                                                                                                                                                                                             \
+#define EVAL_ASG_INTEGER_DIVIDE_EXPRESSION(THISREF, OPERATOR) \
+    { \
+        long long dt_ = 0; \
+        switch (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE) { \
+            case VARIABLE_NUMBER: \
+                dt_ = (long long)LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA; \
+                break; \
+            case VARIABLE_STRING: \
+                dt_ = (long long)CONCEPT_STRING_INT(LOCAL_CONTEXT [OE->OperandRight_ID - 1]); \
+                break; \
+            default: \
+                PIF->RunTimeError(1204, ERR1204, OE, THISREF->OWNER, STACK_TRACE); \
+                break; \
+        } \
+        if ((LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE == VARIABLE_NUMBER) || (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE == VARIABLE_STRING)) { \
+            if (!dt_) \
+                PIF->RunTimeError(260, ERR260, OE, THISREF->OWNER, STACK_TRACE); \
+            else \
+                LOCAL_CONTEXT [OE->Result_ID - 1]->NUMBER_DATA = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA = (dt_ == -1) ? 0 : (double)((long long)LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->NUMBER_DATA OPERATOR dt_); \
+        } \
     }
 
 //---------------------------------------------------------
@@ -914,10 +917,10 @@ static sljit_sw SLJIT_CALL c_divCHECK(VariableDATA *left, VariableDATA *right) {
   #endif
 
 static sljit_sw SLJIT_CALL c_modVD(VariableDATA *left, VariableDATA *right, VariableDATA *result) {
-    sljit_sw o2 = (sljit_sw)right->NUMBER_DATA;
+    long long o2 = (long long)right->NUMBER_DATA; // always 64 bit, on 32 bit builds too
 
     if (o2)
-        result->NUMBER_DATA = (sljit_sw)left->NUMBER_DATA % o2;
+        result->NUMBER_DATA = (o2 == -1) ? 0 : (double)((long long)left->NUMBER_DATA % o2);
     else {
   #ifdef JIT_RUNTIME_CHECKS
         JITRuntimeError(right, ERR260, 260);
@@ -932,10 +935,10 @@ static sljit_sw SLJIT_CALL c_modVD(VariableDATA *left, VariableDATA *right, Vari
 
 // version A
 static sljit_sw SLJIT_CALL c_modVD2(VariableDATA *left, VariableDATA *right, VariableDATA *result) {
-    sljit_sw o2 = (sljit_sw)right->NUMBER_DATA;
+    long long o2 = (long long)right->NUMBER_DATA; // always 64 bit, on 32 bit builds too
 
     if (o2)
-        left->NUMBER_DATA = (sljit_sw)left->NUMBER_DATA % o2;
+        left->NUMBER_DATA = (o2 == -1) ? 0 : (double)((long long)left->NUMBER_DATA % o2);
     else {
   #ifdef JIT_RUNTIME_CHECKS
         JITRuntimeError(right, ERR260, 260);
@@ -981,10 +984,10 @@ static sljit_sw SLJIT_CALL c_ASRVD(VariableDATA *left, VariableDATA *right, Vari
 
 // version B
 static sljit_sw SLJIT_CALL c_modVD2_v2(VariableDATA *left, VariableDATA *right) {
-    sljit_sw o2 = (sljit_sw)right->NUMBER_DATA;
+    long long o2 = (long long)right->NUMBER_DATA; // always 64 bit, on 32 bit builds too
 
     if (o2)
-        left->NUMBER_DATA = (sljit_sw)left->NUMBER_DATA % o2;
+        left->NUMBER_DATA = (o2 == -1) ? 0 : (double)((long long)left->NUMBER_DATA % o2);
     else {
   #ifdef JIT_RUNTIME_CHECKS
         JITRuntimeError(right, ERR260, 260);
