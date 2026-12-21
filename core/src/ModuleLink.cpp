@@ -2109,6 +2109,7 @@ INTEGER Invoke(INTEGER INVOKE_TYPE, ...) {
                         }
                         delete *worker;
                         *worker = NULL;
+                        ref_pif->Workers--;
                     } else {
                         if (((*worker)->WarningCount()) && (PIF->out))
                             PIF->out->Print((*worker)->PRINT_WARNINGS(0));

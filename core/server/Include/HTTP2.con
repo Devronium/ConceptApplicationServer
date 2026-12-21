@@ -792,7 +792,9 @@ class HTTP2Socket {
 						}
 						Status = 1;
 						processed = 24;
-					}
+					} else
+						// incomplete preface: wait for more data (returning the buffer length here would make the caller loop forever)
+						return 0;
 					break;
 				case 1:
 					var len = HTTP2::ParseFrame(InBuffer, var streamid, var payload, var type, var flags, null, var complete, static_table);

@@ -304,8 +304,8 @@ class _webrequest {
 	_webrequest(owner, id, data, timestamp) {
 		this.web = owner;
 		this.timestamp = (timestamp ?? microseconds())/1000;
-		web.requests++;
 		this.id = id;
+		web.track(id);
 		this.env = data["env"];
 		this.headers = data["headers"];
 		this.cookie = data["cookies"];
@@ -375,8 +375,20 @@ class _webrequest {
 		delete this._onoutput;
 
 		this._registered = null;
+		this.web.finish(id);
 		this.web.done(id);
 		this.web.__buffer(["q" => id, "do" => "done"]);
+	}
+
+	// the server closed the request (client gone or timed out) and the application did not finish it:
+	// drop the callbacks, so they don't keep the request alive
+	release() {
+		delete this._onpost;
+		delete this._ondata;
+		delete this._ontimedout;
+		delete this._ondone;
+		delete this._onoutput;
+		this._registered = null;
 	}
 
 	print(data, set_content_length = false) {
@@ -668,7 +680,7 @@ class _webrequest {
 
 	finalize() {
 		this.sync();
-		web.requests--;
+		web.untrack(id);
 		done();
 		console.info(LOG_THIS, "Request fulfilled in ${microseconds()/1000 - this.timestamp}ms");
 	}
@@ -678,6 +690,7 @@ class web {
 	var[] cache;
 	var[] requestdata;
 	var requests;
+	var[] tracked;
 	var drop;
 	var db;
 	var userdata;
@@ -700,8 +713,13 @@ class web {
 			}
 			return false;
 		}
-		this.lazy_call = delegate;
 		this.db = new tinasync(db, host, port);
+		// database not reachable: don't keep the callback (it would keep the request alive forever), try again next time
+		if (!this.db.IsConnected()) {
+			this.db = null;
+			return false;
+		}
+		this.lazy_call = delegate;
 		this.db.auth(username, password).then({
 			this.db.keepopen();
 			if (this.lazy_call) {
@@ -723,6 +741,10 @@ class web {
 		}
 
 		this.db = new tinasync(db, host, port);
+		if (!this.db.IsConnected()) {
+			this.db = null;
+			return false;
+		}
 		this.db.keepopen();
 		return this.db.auth(username, password);
 	}
@@ -731,6 +753,44 @@ class web {
 		if ((!this.db) || (!this.db.ifauth()))
 			throw "Not connected/authorized";
 		return this.db.sql(query, params);
+	}
+
+	// requests are counted until the application finishes them (object destroyed) or until the server reports them
+	// as closed (client gone, timeout): a request that is never finished must not keep this worker spinning forever
+	track(id) {
+		var key = "" + id;
+		if (!key)
+			key = "?";
+		if (!IsSet(tracked, key)) {
+			tracked[key] = 1;
+			requests++;
+		}
+	}
+
+	finish(id) {
+		var key = "" + id;
+		if ((IsSet(tracked, key)) && (tracked[key] == 1))
+			tracked[key] = 2;
+	}
+
+	untrack(id) {
+		var key = "" + id;
+		if (!key)
+			key = "?";
+		if (IsSet(tracked, key)) {
+			deleteArrayElement(tracked, key);
+			requests--;
+		}
+	}
+
+	abandoned(id, obj) {
+		var key = "" + id;
+		// only for requests waiting on their own callbacks: others may still have database work in progress
+		if ((obj) && (IsSet(tracked, key)) && (tracked[key] == 1)) {
+			console.debug(LOG_THIS, "request $key closed by the server before it was finished, releasing it");
+			obj.release();
+			this.untrack(key);
+		}
 	}
 
 	done(id) {
@@ -787,7 +847,12 @@ class web {
 						if ((data_len) && (data_len >= obj.headers["content-length"])) {
 							var arr = data["data"];
 							obj.POST = arr;
-							obj.onpost(arr);
+							{
+								// call through a local: obj.onpost(...) directly keeps a reference to the request, which is then never released
+								var f_onpost = obj.onpost;
+								f_onpost(arr);
+								f_onpost = null;
+							}
 						}
 					}
 				}
@@ -797,7 +862,11 @@ class web {
 					obj = requestdata[id];
 					if (obj) {
 						if (obj.ondata)
-							obj.ondata(data["data"]);
+							{
+								var f_ondata = obj.ondata;
+								f_ondata(data["data"]);
+								f_ondata = null;
+							}
 						else
 							obj._buffer = data["data"];
 					}
@@ -813,22 +882,35 @@ class web {
 				if ((id) && (typeof id == "string") && (IsSet(requestdata, id))) {
 					obj = requestdata[id];
 					if ((obj) && (obj.ontimedout))
-						obj.ontimedout();
+						{
+							var f_ontimedout = obj.ontimedout;
+							f_ontimedout();
+							f_ontimedout = null;
+						}
 				}
 				break;
 			case "done":
 				if ((id) && (typeof id == "string") && (IsSet(requestdata, id))) {
 					obj = requestdata[id];
 					if ((obj) && (obj.ondone))
-						obj.ondone();
+						{
+							var f_ondone = obj.ondone;
+							f_ondone();
+							f_ondone = null;
+						}
 				}
 				this.done(id);
+				this.abandoned(id, obj);
 				break;
 			case "output":
 				if ((id) && (typeof id == "string") && (IsSet(requestdata, id))) {
 					obj = requestdata[id];
 					if ((obj) && (obj.onoutput))
-						obj.onoutput();
+						{
+							var f_onoutput = obj.onoutput;
+							f_onoutput();
+							f_onoutput = null;
+						}
 				}
 				break;
 			default:

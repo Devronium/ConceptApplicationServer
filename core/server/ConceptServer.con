@@ -1404,7 +1404,7 @@ class CGIAsyncWorker {
 		var worker = cgiworkers[app];
 		if (worker) {
 			if (worker.modified(_filelast_mod(app))) {
-				worker.AddData(BinarizeObject([["q" => "0", "do" => "drop"]]), -1);
+				worker.AddData(([["q" => "0", "do" => "drop"]], -1);
 				console.info(LOG_THIS, "$app changed, refreshing worker ...");
 				worker.ClearCache();
 				worker.Join();
