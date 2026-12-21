@@ -1484,11 +1484,31 @@ class ConceptBaseWorker {
 		cacheholders = 0;
 	}
 
+	// removes the released (null) entries from the request cache
+	CompactChildCache() {
+		var[] new_cache;
+		var keys = GetKeys(childcache);
+		for (var i = 0; i < length keys; i++) {
+			var k = keys[i];
+			if (k) {
+				var cgi = childcache[k];
+				if (cgi)
+					new_cache[k] = cgi;
+			}
+		}
+		childcache = new_cache;
+		cacheholders = 0;
+	}
+
 	ClearCache(child) {
 		if ((child) && (child.reqid)) {
 			if (IsSet(childcache, child.reqid)) {
 				childcache[child.reqid] = null;
 				cacheholders ++;
+				// the HTTP/2 worker never calls IterateAsyncWorkers with its children, so it must compact the cache by itself,
+				// otherwise it keeps one entry (the request id) for each request ever served
+				if ((cacheholders > 100) && (cacheholders * 2 > length childcache))
+					this.CompactChildCache();
 			}
 		}
 	}
