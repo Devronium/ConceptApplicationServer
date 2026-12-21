@@ -78,6 +78,7 @@ class TinConnection {
 	protected var InternalBuffer = "";
 	var Database;
 	var OnReconnectRequested;
+	var OnCallbackError;
 	var OnNotify;
 	private var[] ConnectOptions;
 	protected var _cli_mode;
@@ -127,6 +128,32 @@ class TinConnection {
 		if (IsSet(ActiveQueries, qid))
 			return ActiveQueries[qid];
 		return null;
+	}
+
+	IsConnected() {
+		if (socket)
+			return true;
+		return false;
+	}
+
+	protected _FailQueries(pending) {
+		var keys = GetKeys(pending);
+		for (var i = 0; i < length keys; i++) {
+			var k = keys[i];
+			if (k) {
+				var callback = pending[k];
+				if (callback) {
+					try {
+						if (typeof callback == "array") {
+							var deleg = callback[0];
+							deleg(null, null, [-1, "Connection lost"], callback[1]);
+						} else
+							callback(null, null, [-1, "Connection lost"]);
+					} catch (var fail_exc) {
+					}
+				}
+			}
+		}
 	}
 
 	protected _RemoveQuery(qid) {
@@ -188,11 +215,18 @@ class TinConnection {
 								var err = null;
 								if (obj.e)
 									err = [obj.e, obj.et];
-								if (typeof callback == "array") {
-									var deleg = callback[0];
-									deleg(Prepare(obj.p, single_object), obj.id, err, callback[1]);
-								} else
-									callback(Prepare(obj.p, single_object), obj.id, err);
+								// an exception thrown by the application callback is not a connection error:
+								// it must not drop the other queries that are still waiting for an answer
+								try {
+									if (typeof callback == "array") {
+										var deleg = callback[0];
+										deleg(Prepare(obj.p, single_object), obj.id, err, callback[1]);
+									} else
+										callback(Prepare(obj.p, single_object), obj.id, err);
+								} catch (var callback_exc) {
+									if (this.OnCallbackError)
+										this.OnCallbackError(callback_exc);
+								}
 							}
 						} else
 						if ((obj.q == "!") && (OnNotify))
@@ -208,7 +242,19 @@ class TinConnection {
 			}
 		} catch (var exc) {
 			InternalBuffer = "";
+			var pending_queries = ActiveQueries;
 			ActiveQueries = new [];
+			this.isauth = false;
+			// the connection is lost: close it and fail the queries that are still waiting for an answer,
+			// otherwise their callbacks (and whatever waits for them, like a web request) are never called
+			if (socket) {
+				try {
+					socket.Close();
+				} catch (var close_exc) {
+				}
+				socket = null;
+			}
+			this._FailQueries(pending_queries);
 			if (this.OnReconnectRequested)
 				this.OnReconnectRequested(this);
 			return _CheckCLIMode(false);

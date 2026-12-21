@@ -12,7 +12,7 @@ class RCheckMenuItem extends RMenuItem {
 
 	public property Checked { get GetChecked, set SetChecked }
 	public property Inconsistent { get GetInconsistent, set SetInconsistent }
-	public property DrawAsRadio { get DrawAsRadio, set SetDrawAsRadio }
+	public property DrawAsRadio { get DRAWASRADIO, set SetDrawAsRadio }
 
 	//----------- EVENTS ----------------------------------------------------//	
 	public property OnToggled { get GetOnToggled, set SetOnToggled }

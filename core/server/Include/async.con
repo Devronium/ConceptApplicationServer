@@ -690,6 +690,9 @@ class web {
 	protected var lazy_call;
 
 	withdb(delegate, string username = "sysdbadministrator", string password = "sysdbadministrator", string db = "appdb", string host = "localhost", number port = 2668) {
+		// lost connection (database restarted, dropped by the server ...): connect again
+		if ((this.db) && (!this.db.IsConnected()))
+			this.db = null;
 		if (this.db) {
 			if (this.db.ifauth()) {
 				delegate();
@@ -710,6 +713,9 @@ class web {
 	}
 
 	connect(string username = "sysdbadministrator", string password = "sysdbadministrator", string db = "appdb", string host = "localhost", number port = 2668) {
+		// lost connection (database restarted, dropped by the server ...): connect again
+		if ((this.db) && (!this.db.IsConnected()))
+			this.db = null;
 		if (this.db) {
 			if (this.db.ifauth())
 				return true;

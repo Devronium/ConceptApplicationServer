@@ -47,6 +47,9 @@ class tinasync extends TinConnection {
 	ifauth(timeout = 5) {
 		if (this.isauth)
 			return this;
+		// lost connection: nothing to wait for
+		if (!this.IsConnected())
+			return null;
 		timeout += time();
 		do {
 			this.Iterate();
