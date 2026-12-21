@@ -557,7 +557,12 @@ class H2Server {
 
 	protected __consume_tls_established_h2(socket, loop) {
 		try {
-			socket.Socket.IterateOnce(this.__h2_request);
+			var h2 = socket.Socket;
+			h2.IterateOnce(this.__h2_request);
+			// Data that the TLS layer already read from the socket (bigger than one read) is not signaled by poll anymore:
+			// drain it now, otherwise the end of a big request body stays unread until the client sends something else.
+			for (var drain = 0; (drain < 16) && (h2.Socket.GetHasTLSData()); drain++)
+				h2.IterateOnce(this.__h2_request);
 			if (socket.Socket.Pending())
 				loop.onWrite(__h2_write_consume);
 		} catch (var exc) {

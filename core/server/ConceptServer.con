@@ -977,7 +977,7 @@ class ConceptCASChild extends ConceptAsyncChild {
 			owner.ClearCache(this);
 	}
 
-	remotenotify(action, data = null, priority = 0, buffer_len = 0) {
+	remotenotify(action, var data = null, priority = 0, buffer_len = 0) {
 		if (worker) {
 			var arr = ["q" => reqid, "do" => action, "_" => microseconds()];
 			if (data)
@@ -1385,7 +1385,7 @@ class ContainerWorker extends Worker {
 
 	SendCached() {
 		if (cache) {
-			this.AddData(BinarizeObject(cache));
+			this.AddObject(cache);
 			cache = new [];
 		}
 	}

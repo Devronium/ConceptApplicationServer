@@ -841,10 +841,10 @@ class web {
 	flush() {
 		if ((buffercache) || (headercache)) {
 			if (headercache) {
-				Worker::Result(BinarizeObject(headercache + buffercache));
+				Worker::ResultObject(headercache + buffercache);
 				headercache = new [];
 			} else
-				Worker::Result(BinarizeObject(buffercache));
+				Worker::ResultObject(buffercache);
 
 			buffercache = new [];
 		}
