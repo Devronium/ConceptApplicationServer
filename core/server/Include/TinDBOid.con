@@ -63,7 +63,7 @@ class TinDBOid {
 	static strtooid2(arr) {
 		if (typeof arr == "array") {
 			for (var i = 0; i < length arr; i++)
-				TinDBOid::strtooid2(arr[i]);
+				TinDBOid::strtooid(arr[i]);
 		}
 		return arr;
 	}

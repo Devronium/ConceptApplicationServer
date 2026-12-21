@@ -331,6 +331,7 @@ class asyncRequest {
 					this.errInfo = "error in socket write";
 					this.socket.Close();
 					delete this.socket;
+					return true;
 				}
 				if (written < length this._pending)
 					this._pending = SubStr(this._pending, written);
@@ -408,7 +409,7 @@ class asyncRequest {
 
 	wait(max_timeout = 10000) {
 		var start = microseconds();
-		max_timeout /= 1000;
+		max_timeout *= 1000;
 		while (!this.iterate(100)) {
 			// nothing
 			if ((max_timeout) && (microseconds() - start > max_timeout))
