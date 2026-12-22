@@ -696,7 +696,22 @@ public:
         start_print = 0;
     }
 
+#if defined(_WIN64) || (defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8))
+    // the output callbacks take an int length: send huge strings in pieces
+    void Print(const char *str, intptr_t length = -1, int message_id = -1) {
+        const intptr_t chunk = 0x40000000;
+        while ((str) && (length > chunk)) {
+            PrintBuffer(str, (int)chunk, message_id);
+            str    += chunk;
+            length -= chunk;
+        }
+        PrintBuffer(str, (int)length, message_id);
+    }
+
+    void PrintBuffer(const char *str, int length, int message_id) {
+#else
     void Print(const char *str, int length = -1, int message_id = -1) {
+#endif
         if ((!length) || (!str))
             return;
 

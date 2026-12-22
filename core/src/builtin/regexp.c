@@ -210,7 +210,7 @@ struct Reclass {
 struct Reprog {
 	Reinst *start, *end;
 	int flags;
-    int lastIndex;
+    intptr_t lastIndex;
 	unsigned int nsub;
 	Reclass cclass[16];
 };
@@ -1337,10 +1337,10 @@ int JS_regexec(Reprog *prog, const char *sp, Resub *sub, int eflags)
 	return !match(prog->start, sp, sp, prog->flags | eflags, sub);
 }
 
-void JS_setreglastindex(Reprog *prog, int offset) {
+void JS_setreglastindex(Reprog *prog, intptr_t offset) {
     prog->lastIndex = offset;
 }
 
-int JS_reglastindex(Reprog *prog) {
+intptr_t JS_reglastindex(Reprog *prog) {
     return prog->lastIndex;
 }

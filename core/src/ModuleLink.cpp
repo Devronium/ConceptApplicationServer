@@ -190,7 +190,7 @@ INTEGER SetVariable_reachable(VariableDATA *VD, INTEGER TYPE, char *STRING_VALUE
     if (TYPE == _LINK__STRING_DATA) {
         TYPE        = VARIABLE_STRING;
         copy_buffer = 1;
-        if (!(INTEGER)NUMBER_VALUE) {
+        if (!(intptr_t)NUMBER_VALUE) {
             STRING_VALUE = 0;
         }
     } else
@@ -200,7 +200,7 @@ INTEGER SetVariable_reachable(VariableDATA *VD, INTEGER TYPE, char *STRING_VALUE
             copy_buffer = 2;
         // else
         //   copy_buffer = 1;
-        if (!(INTEGER)NUMBER_VALUE) {
+        if (!(intptr_t)NUMBER_VALUE) {
             STRING_VALUE = 0;
         }
     }
@@ -211,12 +211,12 @@ INTEGER SetVariable_reachable(VariableDATA *VD, INTEGER TYPE, char *STRING_VALUE
         } else {
             if (copy_buffer) {
                 if (copy_buffer == 1) {
-                    CONCEPT_STRING_LINK(VD, STRING_VALUE, (INTEGER)NUMBER_VALUE);
+                    CONCEPT_STRING_LINK(VD, STRING_VALUE, (intptr_t)NUMBER_VALUE);
                 } else {
-                    CONCEPT_STRING_LINK_NODELETE(VD, STRING_VALUE, (INTEGER)NUMBER_VALUE);
+                    CONCEPT_STRING_LINK_NODELETE(VD, STRING_VALUE, (intptr_t)NUMBER_VALUE);
                 }
             } else {
-                CONCEPT_STRING_BUFFER(VD, STRING_VALUE, (INTEGER)NUMBER_VALUE);
+                CONCEPT_STRING_BUFFER(VD, STRING_VALUE, (intptr_t)NUMBER_VALUE);
             }
         }
     } else

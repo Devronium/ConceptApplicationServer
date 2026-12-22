@@ -299,7 +299,7 @@ CONCEPT_FUNCTION_IMPL(RE_exec, 2)
 
 #ifndef USE_LIBREGEXP
     Reprog *reg = (Reprog *)(SYS_INT)PARAM(0);
-    int offset = JS_reglastindex(reg);
+    intptr_t offset = JS_reglastindex(reg);
     const char *_string = PARAM(1);
     if (offset >= 0) {
         if (offset >= PARAM_LEN(1)) {
@@ -397,7 +397,7 @@ CONCEPT_FUNCTION_IMPL(RE_test, 2)
     Reprog *reg = (Reprog *)(SYS_INT)PARAM(0);
     Resub sub;
 
-    int offset = JS_reglastindex(reg);
+    intptr_t offset = JS_reglastindex(reg);
     const char *_string = PARAM(1);
     if (offset >= 0) {
         if (offset >= PARAM_LEN(1)) {
@@ -453,7 +453,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(RE_lastindex, 1, 2)
     T_HANDLE(RE_lastindex, 0)
 #ifndef USE_LIBREGEXP
     Reprog *reg = (Reprog *)(SYS_INT)PARAM(0);
-    int lastIndex = JS_reglastindex(reg);
+    intptr_t lastIndex = JS_reglastindex(reg);
 #else
     struct regexp_container *reg = (struct regexp_container *)(SYS_INT)PARAM(0);
     int64_t lastIndex = reg->lastIndex;
@@ -464,7 +464,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(RE_lastindex, 1, 2)
     if (PARAMETERS->COUNT > 1) {
         T_NUMBER(RE_lastindex, 1);
 #ifndef USE_LIBREGEXP
-        int setIndex = PARAM_INT(1);
+        intptr_t setIndex = (intptr_t)__INTERNAL_PARAMETER(bind, 1);
         if (setIndex >= 0)
             JS_setreglastindex(reg, setIndex);
 #else

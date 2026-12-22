@@ -1,14 +1,16 @@
 #ifndef regexp_h
 #define regexp_h
 
+#include <stdint.h>
+
 typedef struct Reprog Reprog;
 typedef struct Resub Resub;
 
 Reprog *JS_regcomp(const char *pattern, int cflags, const char **errorp);
 int JS_regexec(Reprog *prog, const char *string, Resub *sub, int eflags);
 void JS_regfree(Reprog *prog);
-int JS_reglastindex(Reprog *prog);
-void JS_setreglastindex(Reprog *prog, int offset);
+intptr_t JS_reglastindex(Reprog *prog);
+void JS_setreglastindex(Reprog *prog, intptr_t offset);
 
 enum {
 	/* regcomp flags */

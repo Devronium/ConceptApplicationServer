@@ -19,7 +19,7 @@ struct plainstring {
     uintptr_t EXTRA_DATA;
 };
 
-int plainstring_memory_length(const struct plainstring *this_string);
+intptr_t plainstring_memory_length(const struct plainstring *this_string);
 
 void plainstring_init(struct plainstring *str);
 struct plainstring *plainstring_new(void);

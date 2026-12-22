@@ -137,11 +137,11 @@ POOLED_IMPLEMENTATION(ConceptInterpreter)
     if ((VARIABLE->CLASS_DATA) && (VARIABLE->TYPE == VARIABLE_STRING) && (((struct plainstring *)VARIABLE->CLASS_DATA)->EXTRA_DATA)) { \
         RuntimeOptimizedElement *tempOE = &OPT->CODE [((struct plainstring *)VARIABLE->CLASS_DATA)->EXTRA_DATA - 1];                \
         ((struct plainstring *)VARIABLE->CLASS_DATA)->EXTRA_DATA = 0;                                                               \
-        D_LONG_TYPE _def_index = -1;                                                                                                \
+        intptr_t _def_index = -1;                                                                                                 \
         if (LOCAL_CONTEXT [tempOE->OperandLeft_ID - 1]->TYPE == VARIABLE_STRING) {                                                  \
             switch (LOCAL_CONTEXT [tempOE->OperandRight_ID - 1]->TYPE) {                                                            \
                 case VARIABLE_NUMBER:                                                                                               \
-                    _def_index = (D_LONG_TYPE)LOCAL_CONTEXT [tempOE->OperandRight_ID - 1]->NUMBER_DATA;                             \
+                    _def_index = (intptr_t)LOCAL_CONTEXT  [tempOE->OperandRight_ID - 1]->NUMBER_DATA;                             \
                     break;                                                                                                          \
                 case VARIABLE_STRING:                                                                                               \
                     _def_index = CONCEPT_STRING_INT(LOCAL_CONTEXT [tempOE->OperandRight_ID - 1]);                                   \
@@ -4860,7 +4860,7 @@ int ConceptInterpreter_EvalStringExpression(struct ConceptInterpreter *self, PIF
         case KEY_INDEX_OPEN:
             switch (LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE) {
                 case VARIABLE_NUMBER:
-                    NEW_CONCEPT_STRING_INDEX(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandLeft_ID - 1], (D_LONG_TYPE)LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA);
+                    NEW_CONCEPT_STRING_INDEX(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandLeft_ID - 1], (intptr_t)LOCAL_CONTEXT [OE->OperandRight_ID - 1]->NUMBER_DATA);
                     ((struct plainstring *)LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA)->EXTRA_DATA = INSTRUCTION_POINTER;
                     break;
 

@@ -97,7 +97,7 @@
 
 #define PARAM_INT(index)    (long)__INTERNAL_PARAMETER(bind, index)
 
-#define PARAM_LEN(index)    (long)__INTERNAL_PARAMETER(bind_len, index)
+#define PARAM_LEN(index)    (intptr_t)__INTERNAL_PARAMETER(bind_len, index)
 
 #define FAIL_ERROR(text)    return (void *)text;
 

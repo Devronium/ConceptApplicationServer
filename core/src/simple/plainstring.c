@@ -51,7 +51,7 @@ void cstr_loaddouble(char *buffer, double d) {
 #endif
 }
 
-int plainstring_memory_length(const struct plainstring *this_string) {
+intptr_t plainstring_memory_length(const struct plainstring *this_string) {
     return this_string->DATA_SIZE;
 }
 
@@ -506,7 +506,12 @@ int plainstring_loadfile(struct plainstring *this_string, const char *filename) 
         plainstring_detachsubbuffer(this_string);
 
         fseek(in, 0, SEEK_END);
+#ifdef _WIN64
+        // long is 32 bit on Windows
+        size = _ftelli64(in);
+#else
         size = ftell(in);
+#endif
         fseek(in, 0, SEEK_SET);
         PLAINSTRING_FREE(this_string->DATA);
 
@@ -662,12 +667,12 @@ void plainstring_increasebuffer(struct plainstring *this_string, intptr_t size) 
     if (size <= 0)
         return;
 
-    int new_len = this_string->LENGTH + size + 1;
+    intptr_t new_len = this_string->LENGTH + size + 1;
 
     if (this_string->DATA_SIZE < new_len) {
         plainstring_ownsubbuffer(this_string);
 
-        int mod_size = new_len / BLOCK_SIZE;
+        intptr_t mod_size = new_len / BLOCK_SIZE;
 
         if ((mod_size >= 0x2000) && (this_string->DATA_SIZE > 0x20000))
             new_len = (new_len / BLOCK_SIZE + mod_size / 3) * BLOCK_SIZE;
@@ -697,7 +702,7 @@ void plainstring_asg(struct plainstring *this_string, const struct plainstring *
     if (!s)
         return;
     plainstring_detachsubbuffer(this_string);
-    int size = s->LENGTH;
+    intptr_t size = s->LENGTH;
 
     if ((size < this_string->LENGTH) || (!this_string->DATA)) {
         PLAINSTRING_FREE(this_string->DATA);
@@ -725,7 +730,7 @@ void plainstring_replace_char_with_string(struct plainstring *this_string, const
 
     plainstring_ownsubbuffer(this_string);
 
-    int slen = s->LENGTH;
+    intptr_t slen = s->LENGTH;
     if (slen == 1) {
         this_string->DATA[index] = s->DATA[0];
     } else {
