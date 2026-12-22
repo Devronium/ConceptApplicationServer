@@ -3650,6 +3650,9 @@ class BinFile extends File {
 		if (q == null)
 			q = new [];
 
+		// another thread may have reused deleted record slots since the last query
+		this.ResetCache();
+
 		var indexes = Indexes;
 		var keys = GetKeys(q);
 		var index_to_use = new [];
