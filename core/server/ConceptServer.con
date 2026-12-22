@@ -938,6 +938,8 @@ class ConceptJSChild extends ConceptAsyncChild {
 }
 
 class ConceptCASChild extends ConceptAsyncChild {
+	protected var was_reset = false;
+
 	var worker;
 
 	ConceptCASChild(owner, worker, err_buffer, method, Socket, env, buffer, h2 = null, stream = null, default_h2_header = null, headers = null) {
@@ -971,6 +973,9 @@ class ConceptCASChild extends ConceptAsyncChild {
 	}
 
 	reset() {
+		if (was_reset)
+			return;
+		was_reset = true;
 		this.remotenotify("done", null, -1);
 		worker = null;
 		if (owner)
@@ -1353,6 +1358,7 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 
 class ContainerWorker extends Worker {
 	var timestamp;
+	var watched = false;
 	var app;
 	var idx;
 	var[] cache;
@@ -1437,9 +1443,9 @@ class IniCache {
 			inicachetimeout = time() + INI_CACHE_TIMEOUT_S;
 			inicache = new [];
 		} else {
-			var cache = inicache[cachekey];
-			if (cache)
-				return cache;
+			// empty values are cached too, otherwise the ini file is read again on every call
+			if (IsSet(inicache, cachekey))
+				return inicache[cachekey];
 		}
 		var res = trim(IniGet(IniFile, category, key, default_value));
 		if (res[0] == ".")
@@ -1454,9 +1460,9 @@ class IniCache {
 			inicachetimeout = time() + INI_CACHE_TIMEOUT_S;
 			inicache = new [];
 		} else {
-			var cache = inicache[cachekey];
-			if (cache)
-				return cache;
+			// empty values are cached too, otherwise the ini file is read again on every call
+			if (IsSet(inicache, cachekey))
+				return inicache[cachekey];
 		}
 		var res = trim(IniGet(IniFile, category, key, default_value));
 		inicache[cachekey] = res;
@@ -2732,7 +2738,10 @@ pragma used
 
 	CreateCAS(Socket, h2, stream, method, root, path, app, query, hostname, local_port, default_header) {
 		var env = CreateEnv(Socket, stream, method, root, path, app, query, hostname, local_port, default_header, "conceptasync");
-		var cgi = new ConceptCASChild(this, CGIAsyncWorker::Create(this.cgiworkers, app, this.SharedContext, var err), err, method, Socket, env, "", h2, stream, default_header);
+		var worker = CGIAsyncWorker::Create(this.cgiworkers, app, this.SharedContext, var err);
+		if ((!ON_MSWINDOWS) && (worker))
+			this.Watch(worker);
+		var cgi = new ConceptCASChild(this, worker, err, method, Socket, env, "", h2, stream, default_header);
 		if (cgi.reqid)
 			this.childcache[cgi.reqid] = cgi;
 		return cgi;
@@ -2818,6 +2827,23 @@ pragma used
 			h2.UserData++;
 		}
 		return cgi;
+	}
+
+	var loop;
+	// add the output semaphore of a script worker to the server poll
+	Watch(worker) {
+		var fd = GetWorkerOutputSemaphore(worker._workerobj);
+		// flag kept on the worker: a new worker can get the same fd number as a closed one
+		if ((fd > 0) && (!worker.watched)) {
+			worker.watched = true;
+			loop.addSocket(fd, this.OnScriptResult);
+		}
+	}
+
+	// reading the results also resets the semaphore
+	OnScriptResult(socket, loop) {
+		this.IterateAsyncWorkers(null);
+		return 0;
 	}
 
 	ConceptH2Worker(owner, sharedcontext) {
@@ -2949,6 +2975,8 @@ class ConceptServer extends IniCache {
 		if (!SetCurrentUser(user, pwd))
 			console.warn(LOG_THIS, "cannot change user to $user");
 		pwd = "";
+
+		h2worker.loop = httpserver.getLoop();
 
 		// cleaning service
 		httpserver.getLoop().schedule(function(loop) {
