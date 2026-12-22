@@ -2508,23 +2508,29 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
                             OPERAND_LEFT
                             OPERAND_RIGHT
 
-                            sljit_emit_fop2(compiler, SLJIT_ADD_F64,
-                                            SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
-                                            SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA),
-                                            SLJIT_MEM1(SLJIT_R1), OFFSETOF(VariableDATA, NUMBER_DATA));
-
+                            // each operand is tested on its own: one of them may not have been evaluated (short circuit)
                             jump = sljit_emit_fcmp(compiler, SLJIT_NOT_EQUAL_F64,
-                                                    SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
+                                                   SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA),
+                                                   SLJIT_MEM0(), (sljit_sw) & d_false);
+                            jump2 = sljit_emit_fcmp(compiler, SLJIT_NOT_EQUAL_F64,
+                                                    SLJIT_MEM1(SLJIT_R1), OFFSETOF(VariableDATA, NUMBER_DATA),
                                                     SLJIT_MEM0(), (sljit_sw) & d_false);
-
-                            jump2 = sljit_emit_jump(compiler, SLJIT_JUMP);
-                            sljit_set_label(jump, sljit_emit_label(compiler));
 
                             sljit_emit_fop1(compiler, SLJIT_MOV_F64,
                                             SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
-                                            SLJIT_MEM0(), (sljit_sw) & d_true);
+                                            SLJIT_MEM0(), (sljit_sw) & d_false);
+                            {
+                                struct sljit_jump *jump3 = sljit_emit_jump(compiler, SLJIT_JUMP);
+                                struct sljit_label *other = sljit_emit_label(compiler);
+                                sljit_set_label(jump, other);
+                                sljit_set_label(jump2, other);
 
-                            sljit_set_label(jump2, sljit_emit_label(compiler));
+                                sljit_emit_fop1(compiler, SLJIT_MOV_F64,
+                                                SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
+                                                SLJIT_MEM0(), (sljit_sw) & d_true);
+
+                                sljit_set_label(jump3, sljit_emit_label(compiler));
+                            }
                             break;
 
                         case KEY_BAN:
@@ -2535,23 +2541,29 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
                             OPERAND_LEFT
                             OPERAND_RIGHT
 
-                                sljit_emit_fop2(compiler, SLJIT_MUL_F64,
-                                                SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
-                                                SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA),
-                                                SLJIT_MEM1(SLJIT_R1), OFFSETOF(VariableDATA, NUMBER_DATA));
-
-                            jump = sljit_emit_fcmp(compiler, SLJIT_NOT_EQUAL_F64,
-                                                    SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
+                            // each operand is tested on its own: one of them may not have been evaluated (short circuit)
+                            jump = sljit_emit_fcmp(compiler, SLJIT_EQUAL_F64,
+                                                   SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA),
+                                                   SLJIT_MEM0(), (sljit_sw) & d_false);
+                            jump2 = sljit_emit_fcmp(compiler, SLJIT_EQUAL_F64,
+                                                    SLJIT_MEM1(SLJIT_R1), OFFSETOF(VariableDATA, NUMBER_DATA),
                                                     SLJIT_MEM0(), (sljit_sw) & d_false);
-
-                            jump2 = sljit_emit_jump(compiler, SLJIT_JUMP);
-                            sljit_set_label(jump, sljit_emit_label(compiler));
 
                             sljit_emit_fop1(compiler, SLJIT_MOV_F64,
                                             SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
                                             SLJIT_MEM0(), (sljit_sw) & d_true);
+                            {
+                                struct sljit_jump *jump3 = sljit_emit_jump(compiler, SLJIT_JUMP);
+                                struct sljit_label *other = sljit_emit_label(compiler);
+                                sljit_set_label(jump, other);
+                                sljit_set_label(jump2, other);
 
-                            sljit_set_label(jump2, sljit_emit_label(compiler));
+                                sljit_emit_fop1(compiler, SLJIT_MOV_F64,
+                                                SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
+                                                SLJIT_MEM0(), (sljit_sw) & d_false);
+
+                                sljit_set_label(jump3, sljit_emit_label(compiler));
+                            }
                             break;
 
                         case KEY_AAN:
