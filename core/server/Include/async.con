@@ -364,7 +364,7 @@ class _webrequest {
 	}
 
 	header(key, val) {
-		this.web.__buffer(["q" => id, "do" => "header", "data" => ["key" => key, "value" => val]], key);
+		this.web.__buffer(["q" => id, "do" => "header", "data" => ["key" => key, "value" => val]], id + ":" + key);
 	}
 
 	done() {

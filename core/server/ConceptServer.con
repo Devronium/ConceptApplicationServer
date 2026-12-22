@@ -946,7 +946,7 @@ class ConceptCASChild extends ConceptAsyncChild {
 		super(owner, Socket, buffer, h2, stream, default_h2_header);
 
 		worker.idx++;
-		this.reqid = "" + worker.idx + "." + sha1(CryptoRandom(32));
+		this.reqid = "" + worker.idx + "." + worker.token;
 
 		var[] env_data;
 		env_data["env"] = env;
@@ -1359,6 +1359,7 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 class ContainerWorker extends Worker {
 	var timestamp;
 	var watched = false;
+	var token;
 	var app;
 	var idx;
 	var[] cache;
@@ -1375,6 +1376,7 @@ class ContainerWorker extends Worker {
 		super("web", this.GetPath(app), sharedcontext, app, err, CONCEPT_CAS_SANDBOX);
 		console.info(LOG_THIS, "created worker for $app");
 		this.app = app;
+		this.token = sha1(CryptoRandom(32));
 		this.timestamp = filelast_mod(app);
 	}
 
@@ -2762,6 +2764,15 @@ pragma used
 			h2.UserData++;
 			return cgi;
 		}
+
+		return this.CreateCGIProcess(h2, stream, cgi_handler_path, root, path, app, query, hostname, local_port, default_header);
+	}
+
+	// separate method: its environment literal would otherwise be allocated for every .cas request too
+	CreateCGIProcess(h2, stream, cgi_handler_path, root, path, app, query, hostname, local_port, default_header) {
+		var cgi;
+		var headers = stream.Headers;
+		var Socket = h2.GetSocket();
 
 		if (ConceptCGIChild::CreatePipes(var std_out_r, var std_out_w, var std_in_r, var std_in_w))
 			return null;

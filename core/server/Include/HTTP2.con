@@ -95,19 +95,37 @@ class HTTP2 {
 		return headbuf;
 	}
 
-	static Headers(streamid, array headers, flags = 0, first_block_delta = 0) {
+	// separate method, so that the H2_STATIC_INDEX literal is only built on a cache miss
+	private static EncodeUncached(k, val) {
+		return HTTP2::EncodeHeader(k, val, H2_STATIC_INDEX);
+	}
+
+	static Headers(streamid, array headers, flags = 0, first_block_delta = 0, cache_values = null, cache_bytes = null) {
 		var keys = GetKeys(headers);
 		var headbuf = "";
-		var standard_headers = H2_STATIC_INDEX;
 		for (var i = 0; i < length keys; i++) {
 			var k = keys[i];
 			if (k) {
 				var val = headers[k];
 				if (typeof val == "array") {
 					for (var j = 0; j < length val; j++)
-						headbuf += HTTP2::EncodeHeader(k, val[j], standard_headers);
+						headbuf += HTTP2::EncodeUncached(k, val[j]);
 				} else
-					headbuf += HTTP2::EncodeHeader(k, val, standard_headers);
+				if (typeof cache_bytes == "array") {
+					var str_val = "" + val;
+					if ((IsSet(cache_values, k)) && (cache_values[k] == str_val))
+						headbuf += cache_bytes[k];
+					else {
+						var encoded = HTTP2::EncodeUncached(k, str_val);
+						headbuf += encoded;
+						// set-cookie is different every time; bound the cache for scripts using random header names
+						if ((k != "set-cookie") && ((length cache_values < 64) || (IsSet(cache_values, k)))) {
+							cache_values[k] = str_val;
+							cache_bytes[k] = encoded;
+						}
+					}
+				} else
+					headbuf += HTTP2::EncodeUncached(k, val);
 			}
 		}
 		var first_limit = H2_MAX_LEN - first_block_delta;
@@ -275,7 +293,9 @@ class HTTP2 {
 			var index = unpack("U8", payload, pos++)[0];
 			if (index & 0x80) {
 				// indexed header field
-				var i2 = HTTP2::DecodeInt(payload, 7, index, pos);
+				var i2 = index & 0x7F;
+				if (i2 == 0x7F)
+					i2 = HTTP2::DecodeInt(payload, 7, index, pos);
 				// broken header
 				if ((i2 > length arr) || (!i2))
 					return headers;
@@ -294,7 +314,9 @@ class HTTP2 {
 			if (index & 0x40) {
 				// literal header field with incremental indexing
 				if (index & 0x3F) {
-					i2 = HTTP2::DecodeInt(payload, 6, index, pos);
+					i2 = index & 0x3F;
+					if (i2 == 0x3F)
+						i2 = HTTP2::DecodeInt(payload, 6, index, pos);
 					var val = HTTP2::DecodeString(payload, pos);
 					i2--;
 					e = null;
@@ -326,7 +348,9 @@ class HTTP2 {
 				// no altering of dynamic table
 				// var never_indexed = (index & 0x10);
 				if ((index & 0xF) != 0) {
-					i2 = HTTP2::DecodeInt(payload, 4, index, pos);
+					i2 = index & 0x0F;
+					if (i2 == 0x0F)
+						i2 = HTTP2::DecodeInt(payload, 4, index, pos);
 					val = HTTP2::DecodeString(payload, pos);
 					i2--;
 
@@ -474,7 +498,7 @@ class HTTP2Stream {
 			Status = 3;
 			flags = FLAG_ENDSTREAM;
 		}
-		socket.AddBuffer(HTTP2::Headers(StreamID, headers, flags));
+		socket.AddBuffer(HTTP2::Headers(StreamID, headers, flags, 0, socket.HeaderValues, socket.HeaderBytes));
 		if (close)
 			this.Remove(socket);
 	}
@@ -570,6 +594,9 @@ class HTTP2Stream {
 				throw "HTTP2Stream/SafeWrite: Cannot write on a closed stream";
 			return 0;
 		}
+		// only part of the data fits in the flow control window: the stream must stay open for the rest
+		if (max_len < length buf)
+			close = false;
 		return this.Write(socket, buf, close, max_len);
 	}
 	
@@ -653,6 +680,8 @@ class HTTP2Socket {
 	public var RemoteSettings;
 	protected var LastHeaders;
 	protected var static_table;
+	public var[] HeaderValues;
+	public var[] HeaderBytes;
 	protected var WindowSize = H2_INITIAL_WINDOW;
 	protected var TotalReceived = 0;
 	protected var TotalSent = 0;
@@ -714,7 +743,8 @@ class HTTP2Socket {
 		// So keep at least that much (a bigger table than the peer's is harmless, a smaller one breaks the header indexes)
 		var start = HTTP2::LimitTableSize(static_table, H2_DYNAMIC_MAX_BYTES);
 		//if (start > H2_STATIC_TABLE_SIZE) {
-			var new_static_table = H2_STATIC_TABLE;
+			// not the H2_STATIC_TABLE literal: the interpreter allocates a literal on method entry, even if not reached
+			var new_static_table = HTTP2::GetStaticTable();
 			for (var i = start; i < length static_table; i++)
 				new_static_table[length new_static_table] = static_table[i];
 			static_table = new_static_table;
