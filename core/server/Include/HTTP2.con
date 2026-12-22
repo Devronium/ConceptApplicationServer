@@ -378,9 +378,9 @@ class HTTP2 {
 		var start = 9;
 
 		if (flags & FLAG_PADDED) {
-			var padding = unpack("U8", buffer[start]);
+			var padding = unpack("U8", buffer[start])[0];
 			start++;
-			len -= padding;
+			len -= padding + 1;
 		}
 		if (flags & FLAG_PRIORITY) {
 			start += 5;
@@ -979,25 +979,18 @@ class HTTP2Socket {
 	// unidentified bug on slow connections
 	// chunk_size over 4096 seems to reset (in some cases) the connection
 	protected WriteChunk(chunk_size = 4096) {
-		var offset = 0;
-		var timestamp = Date.now();
-
 		if (this.Socket.GetTLSWritePending())
 			return;
 
-		var len = this.Socket.TLSWrite(SubStr(OutBuffer, 0, chunk_size));
+		StrMove(var buf, OutBuffer, chunk_size);
+		var len = this.Socket.TLSWrite(buf);
 		if (len > 0) {
-			offset += len;
 			IdleSince = time();
 			last_err_time = 0;
 			// don't call WriteIterate (WriteOnce will call it)
 			// it is important for WriteOnce to return true, while data is pending
-		}
-
-		if (offset >= length OutBuffer)
-			OutBuffer = "";
-		else
-			OutBuffer = SubStr(OutBuffer, offset);
+		} else
+			OutBuffer = buf + OutBuffer;
 	}
 
 	WriteOnce() {

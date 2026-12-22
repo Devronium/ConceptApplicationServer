@@ -266,7 +266,7 @@ class TLSESocket extends TCPSocket {
 			SocketClose(socket, true);
 			return null;
 		}
-		this.WritePending(true);
+		this.WritePending();
 		if (return_tls_socket)
 			return child_tls;
 		var context = new TLSESocket(socket, child_tls, _ipv6);
@@ -386,9 +386,9 @@ class TLSESocket extends TCPSocket {
 				written += res;
 				// limit buffer to 64k
 				if (written > 0xFFFF)
-					this.WritePending(true);
+					this.WritePending();
 			} while (written < length buffer);
-			this.WritePending(true);
+			this.WritePending();
 			return written;
 		}
 		return 0;
@@ -415,7 +415,7 @@ class TLSESocket extends TCPSocket {
 		return 0;
 	}
 
-	public WritePending(no_loop = true) {
+	public WritePending(no_loop = false) {
 		if (!tls)
 			throw "Invalid TLS context (WritePending)";
 		var written = 0;
@@ -553,14 +553,14 @@ class TLSESocket extends TCPSocket {
 		if (!tls)
 			return false;
 		if (SocketHasData(Socket)) {
-			this.WritePending();
+			this.WritePending(true);
 			var buffer = super::Read(0xFFFF);
 			if (buffer) {
 				if (TLSEConsume(tls, buffer) < 0)
 					return false;
 			}
 		}
-		this.WritePending();
+		this.WritePending(true);
 		return true;
 	}
 
