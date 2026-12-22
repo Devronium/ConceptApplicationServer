@@ -539,9 +539,8 @@ class _webrequest {
 		this.register();
 		if ((this._buffer) && (!this._ondata)) {
 			var data = _buffer;
+			_buffer = "";
 			deleg(data);
-			if (data)
-				deleg(data);
 		}
 		this._ondata = deleg;
 		return deleg;
@@ -595,52 +594,74 @@ class _webrequest {
 		}
 
 		var res = "";
-		var start_pos = Pos(data, "--" + boundary);		
-		if (start_pos > 0) {
-			if ((!_started) && (Pos(data, "\r\n\r\n") <= 0) && (length data <= 1024)) {
-				// ensure enough buffering
-				_buffer = data;
-				data = "";
-				return res;
+		var marker = "--" + boundary;
+		var start_pos = Pos(data, marker);
+		if (start_pos <= 0) {
+			if (_started) {
+				// keep back what could be the start of "\r\n--boundary"
+				StrMove(res, data, length data - length marker - 2);
 			}
-			_started  = true;
-			if (start_pos > 1) {
-				res = SubStr(data, 0, start_pos - 3);
-				// "--" + crlf
-				if (SubStr(data, start_pos + length boundary + 1, 2) == "--")
-					stream_ended = true;
-
-				data = SubStr(data, start_pos + length boundary + 3);
-				if (data[0] + data[1] == "--")
-					stream_ended = true;
-			} else {
-				data = SubStr(data, start_pos + length boundary + 3);
-				var content_start = Pos(data, "\r\n\r\n");
-				if (content_start > 0) {
-					var info_arr = StrSplit(SubStr(data, 0, content_start - 1), "\r\n");
-					for (var i = 0; i < length info_arr; i ++) {
-						var arr = StrSplit(info_arr[i], ";");
-						for (var j = 0; j < length arr; j ++) {
-							var e = trim(arr[j]);
-							if (e)
-								info[length info] = e;
-						}
-					}
-				}
-				if (data[0] + data[1] == "--")
-					stream_ended = true;
-				data = SubStr(data, content_start + 3);
-				return this.parseData(data, stream_ended);
-			}
-		} else {
-			if (_started)
-				res = data;
-			else
-				_buffer += data;
+			_buffer += data;
 			data = "";
+			return res;
 		}
-		return res;
-	}	
+
+		// length of the content before the boundary, without its CRLF
+		var before = 0;
+		if (start_pos > 3)
+			before = start_pos - 3;
+
+		// the two characters after the boundary are not here yet
+		if (length data < start_pos + length marker + 1) {
+			StrMove(res, data, before);
+			if (!_started)
+				res = "";
+			_buffer = data;
+			data = "";
+			return res;
+		}
+
+		if (start_pos > 1) {
+			StrMove(res, data, before);
+			if (!_started)
+				res = "";
+			// leave data starting with the boundary, for the next call
+			StrMove(var skip, data, start_pos - 1 - before);
+			if (SubStr(data, length marker, 2) == "--") {
+				stream_ended = true;
+				data = "";
+			}
+			return res;
+		}
+
+		if (SubStr(data, length marker, 2) == "--") {
+			stream_ended = true;
+			data = "";
+			return res;
+		}
+
+		var content_start = Pos(data, "\r\n\r\n");
+		if (content_start <= 0) {
+			// part headers not complete yet
+			if (length data <= 8192)
+				_buffer = data;
+			data = "";
+			return res;
+		}
+		var head = SubStr(data, 0, content_start - 1);
+		var info_arr = StrSplit(head, "\r\n");
+		for (var i = 1; i < length info_arr; i ++) {
+			var arr = StrSplit(info_arr[i], ";");
+			for (var j = 0; j < length arr; j ++) {
+				var e = trim(arr[j]);
+				if (e)
+					info[length info] = e;
+			}
+		}
+		StrMove(var skipped, data, content_start + 3);
+		_started = true;
+		return this.parseData(data, stream_ended);
+	}
 
 	parse(var data, max_buffer = 1000000) {
 		var content_length = this.headers["content-length"];
@@ -868,7 +889,7 @@ class web {
 								f_ondata = null;
 							}
 						else
-							obj._buffer = data["data"];
+							obj._buffer += data["data"];
 					}
 				}
 				break;

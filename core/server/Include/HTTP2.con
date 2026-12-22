@@ -50,6 +50,7 @@ define H2_FILE_READ_BUFFER	16384
 
 define H2_X_INITIAL_WINDOW_SIZE	0x7FFFF
 define H2_X_INITIAL_WINDOW_SIZE_VAL	1048576
+define H2_X_CONNECTION_WINDOW		16777216
 
 define H2_CLIENT_PREFACE	"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -438,6 +439,8 @@ class HTTP2 {
 		if (!settings)
 			settings = H2_DEFAULT_SETTINGS;
 		socket.AddBuffer(HTTP2::Settings(settings));
+		// enlarge the connection window once; after that, only the consumed bytes are given back
+		socket.AddBuffer(HTTP2::Frame(0, pack("U32", H2_X_CONNECTION_WINDOW), H2_WINDOWUPDATE));
 		return socket;
 	}
 }
@@ -453,6 +456,8 @@ class HTTP2Stream {
 	public var UserData;
 	public var TotalReceived = 0;
 	public var TotalSent = 0;
+	// true while the request body is still arriving
+	public var RequestPending = false;
 	public var WindowSize = H2_INITIAL_WINDOW;
 
 	HTTP2Stream(StreamID, headers) {
@@ -486,6 +491,9 @@ class HTTP2Stream {
 			ResponseFileLimit = 0;
 		}
 		if (Status != -4) {
+			// answered before the whole request arrived: ask the client to stop sending (rfc9113#8.1)
+			if ((Status == 3) && (RequestPending))
+				socket.AddBuffer(HTTP2::Frame(StreamID, pack("U32", H2_ERR_NO_ERROR), H2_RSTSTREAM, 0));
 			socket.RemoveStream(this.StreamID);
 			Status = -4;
 		}
@@ -814,21 +822,29 @@ class HTTP2Socket {
 								this.Reset(-3);
 								throw "HTTP2Socket/Invalid stream id $streamid";
 							}
+							// flow control counts the whole frame payload, padding included
+							var consumed = processed - 9;
+							this.TotalReceived += consumed;
+							if (this.TotalReceived >= H2_X_SEND_WINDOWUPDATE) {
+								this.AddBuffer(HTTP2::Frame(0, pack("U32", this.TotalReceived), H2_WINDOWUPDATE));
+								this.TotalReceived = 0;
+							}
 							var stream = Streams["" + streamid];
 							if ((!stream) || ((stream.Status != 2) && (stream.Status != 1))) {
-								this.Reset(-3);
-								throw "HTTP2Socket/Invalid stream id $streamid";
+								if (streamid > this.RemoteMaxStreamID) {
+									this.Reset(-3);
+									throw "HTTP2Socket/Invalid stream id $streamid";
+								}
+								// already answered or closed: drop the data
+								break;
 							}
 							stream.PendingBuffer += payload;
-							stream.TotalReceived += length payload;
-							this.TotalReceived += length payload;
+							if (flags & FLAG_ENDSTREAM)
+								stream.RequestPending = false;
+							stream.TotalReceived += consumed;
 							if (stream.TotalReceived >= H2_SEND_WINDOWUPDATE) {
-								this.AddBuffer(HTTP2::Frame(streamid, pack("U32", H2_X_INITIAL_WINDOW_SIZE_VAL), H2_WINDOWUPDATE));
+								this.AddBuffer(HTTP2::Frame(streamid, pack("U32", stream.TotalReceived), H2_WINDOWUPDATE));
 								stream.TotalReceived = 0;
-							}
-							if (this.TotalReceived >= H2_X_SEND_WINDOWUPDATE) {
-								this.AddBuffer(HTTP2::Frame(0, pack("U32", H2_X_INITIAL_WINDOW_SIZE_VAL), H2_WINDOWUPDATE));
-								this.TotalReceived = 0;
 							}
 							break;
 						case H2_HEADERS:
@@ -843,6 +859,7 @@ class HTTP2Socket {
 							else
 								headers = [ ];
 							stream = new HTTP2Stream(streamid, headers);
+							stream.RequestPending = !(flags & FLAG_ENDSTREAM);
 							stream.WindowSize = this.InitialWindowSize;
 							Streams["" + streamid] = stream;
 							if (RemoteMaxStreamID < streamid)
