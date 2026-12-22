@@ -578,7 +578,7 @@ static sljit_sw SLJIT_CALL ArrayDataVD(VariableDATA *arr, VariableDATA *idx) {
     return 0;
 }
 
-static sljit_sw SLJIT_CALL ArrayDataCopyVD(VariableDATA *idx, VariableDATA *arr, VariableDATA *result) {
+static sljit_sw SLJIT_CALL ArrayDataCopyVD(VariableDATA *idx, VariableDATA *arr, VariableDATA **slot) {
     int index;
 
     double2int(index, (idx->NUMBER_DATA));
@@ -592,10 +592,19 @@ static sljit_sw SLJIT_CALL ArrayDataCopyVD(VariableDATA *idx, VariableDATA *arr,
         VariableDATA *data = Array_GetWithCreate((struct Array *)arr->CLASS_DATA, index);
   #endif
         if (data->TYPE == VARIABLE_NUMBER) {
-            RESET_VARIABLE(result, NULL);
-            result->NUMBER_DATA = data->NUMBER_DATA;
+            // same as the interpreter: the temporary refers to the element
+            if (*slot != data) {
+                FREE_VARIABLE(*slot, NULL);
+                *slot = data;
+                data->LINKS++;
+            }
             return 1;
         } else {
+            VariableDATA *result = *slot;
+            // still referring to another element, writing into it would change that element
+            if (result->LINKS > 1)
+                return 0;
+
             switch (data->TYPE) {
                 case VARIABLE_STRING:
                     RESET_VARIABLE(result, NULL);
@@ -811,12 +820,12 @@ static sljit_sw SLJIT_CALL ArrayDataASGVD(VariableDATA *arr, VariableDATA *idx, 
   #endif
         if (data->TYPE == VARIABLE_NUMBER) {
             data->NUMBER_DATA = newvalue->NUMBER_DATA;
-            return 1;
+            return (sljit_sw)data;
         } else
         if (data->TYPE != VARIABLE_CLASS) {
             RESET_VARIABLE(data, NULL);
             data->NUMBER_DATA = newvalue->NUMBER_DATA;
-            return 1;
+            return (sljit_sw)data;
         }
     }
     return 0;
@@ -1460,14 +1469,32 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
             }
         }
     }
-    while (instruction_pointer <= count) {
+    // Loops also get their own trace, which checks only the types of the variables used inside the loop.
+    // loop_end[h] is the index following the loop that starts at h, or 0 if h doesn't start a loop.
+    int *loop_end = (int *)calloc(count, sizeof(int));
+    if (loop_end) {
+        for (int i = 0; i < count; i++) {
+            OE = &OPT->CODE[i];
+            if ((IS_KEYWORD(OE)) && ((OE->Operator_ID == KEY_OPTIMIZED_GOTO) || (OE->Operator_ID == KEY_OPTIMIZED_IF))) {
+                int target = OE->OperandReserved_ID;
+                if ((target >= 0) && (target <= i) && (loop_end[target] <= i))
+                    loop_end[target] = i + 1;
+            }
+        }
+    }
+    // the first pass covers the whole method, the next ones a single loop each
+    int  limit     = count;
+    int  header    = -1;
+    bool loop_pass = false;
+    for (;;) {
+    while (instruction_pointer <= limit) {
         int start = instruction_pointer - 1;
         // already optimized
         if (jittracecode[start])
             break;
 
         bool optimizable = true;
-        while (instruction_pointer <= count) {
+        while (instruction_pointer <= limit) {
             OE = &OPT->CODE[instruction_pointer - 1];
             if (IS_OPERATOR(OE)) {
                 switch (OE->Operator_ID) {
@@ -1591,6 +1618,9 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
             if (!optimizable)
                 break;
             prec_is_new = 0;
+            // a trace starting with a loop ends with the loop, so that what follows can't disable it
+            if ((loop_end) && (loop_end[start]) && (instruction_pointer - 1 == loop_end[start]))
+                break;
         }
 
         // at least 2 instructions for optimizer
@@ -1598,7 +1628,8 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
         if (!optimizable)
             end--;
         int delta = end - start;
-        if (delta > 1) {
+        // in a loop pass, only a whole loop is worth compiling
+        if ((delta > 1) && ((!loop_pass) || (end == limit))) {
             int  delta2       = delta + 1;
             int  *labels      = (int *)malloc(sizeof(int) * delta2);
             int  *posj        = (int *)malloc(sizeof(int) * delta2);
@@ -1620,7 +1651,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
                         switch (OE->Operator_ID) {
                             case KEY_OPTIMIZED_GOTO:
                             case KEY_OPTIMIZED_IF:
-                                if ((OE->OperandReserved_ID >= start) && (OE->OperandReserved_ID < end)) {
+                                if ((OE->OperandReserved_ID >= start) && (OE->OperandReserved_ID <= end)) {
                                     labels[OE->OperandReserved_ID - start]++;
                                     //if ((OE->Operator_ID == KEY_OPTIMIZED_GOTO) && (i > start)) {
                                         //OENext = &OPT->CODE[i - 1];
@@ -2127,7 +2158,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                 OPERAND_RIGHT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_GREATER_EQUAL_F64,
@@ -2173,7 +2204,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                 OPERAND_RIGHT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_GREATER_F64,
@@ -2219,7 +2250,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                 OPERAND_RIGHT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_LESS_EQUAL_F64,
@@ -2265,7 +2296,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                 OPERAND_RIGHT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_LESS_F64,
@@ -2311,7 +2342,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                 OPERAND_RIGHT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_NOT_EQUAL_F64,
@@ -2357,7 +2388,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                 OPERAND_RIGHT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_EQUAL_F64,
@@ -2403,7 +2434,7 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) &&
                                 (OENext->OperandRight_ID == OE->Result_ID) && (usedflags[OE->Result_ID - 1] < 2) &&
-                                (icode >= start) && (icode < end) && (!cnt)) {
+                                (icode >= start) && (icode <= end) && (!cnt)) {
                                 OPERAND_LEFT
                                     jump = sljit_emit_fcmp(compiler, SLJIT_NOT_EQUAL_F64,
                                                            SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA),
@@ -2773,26 +2804,33 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
                                 sljit_set_label(jump, sljit_emit_label(compiler));
                                 i++;
                                 if ((usedflags[OENext->Result_ID - 1]) || (usedflags[OENext->OperandLeft_ID - 1] > 1)) {
-                                    sljit_emit_op1(compiler, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), sizeof(VariableDATA *) * (OENext->OperandRight_ID - 1));
-                                    sljit_emit_op1(compiler, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_S0), sizeof(VariableDATA *) * (OENext->OperandLeft_ID - 1));
+                                    // the temporary must refer to the element (as in the interpreter), writing the value into
+                                    // it would change the element it referred to before
+                                    sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R2, 0, SLJIT_RETURN_REG, 0);
+                                    sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+                                    sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, OE->Result_ID - 1);
+ #ifdef ARM_PATCH
+                                    sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_TEMPORARY_EREG1, 0, SLJIT_IMM, SLJIT_FUNC_OFFSET(ReplaceVariable));
+                                    sljit_emit_ijump(compiler, SLJIT_CALL3, SLJIT_TEMPORARY_EREG1, 0);
+ #else
+                                    sljit_emit_ijump(compiler, SLJIT_CALL3, SLJIT_IMM, SLJIT_FUNC_OFFSET(ReplaceVariable));
+ #endif
                                     if (usedflags[OENext->Result_ID - 1]) {
+                                        sljit_emit_op1(compiler, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S0), sizeof(VariableDATA *) * (OENext->OperandRight_ID - 1));
                                         sljit_emit_op1(compiler, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_S0), sizeof(VariableDATA *) * (OENext->Result_ID - 1));
 
                                         sljit_emit_fop1(compiler, SLJIT_MOV_F64,
                                                         SLJIT_MEM1(SLJIT_R2), OFFSETOF(VariableDATA, NUMBER_DATA),
                                                         SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA));
                                     }
-
-                                    sljit_emit_fop1(compiler, SLJIT_MOV_F64,
-                                                    SLJIT_MEM1(SLJIT_R1), OFFSETOF(VariableDATA, NUMBER_DATA),
-                                                    SLJIT_MEM1(SLJIT_R0), OFFSETOF(VariableDATA, NUMBER_DATA));
                                 }
                             } else
                             if ((OENext) && (OENext->Operator_ID == KEY_OPTIMIZED_IF) && (OENext->OperandRight_ID == OE->Result_ID)) {
                                 if (usedflags[OE->Result_ID - 1] != 1) {
                                     OPERAND_LEFT2
                                     OPERAND_RIGHT2
-                                    OPERAND_RESULT
+                                    // address of the result slot
+                                    sljit_emit_op2(compiler, SLJIT_ADD, SLJIT_R2, 0, SLJIT_S0, 0, SLJIT_IMM, sizeof(VariableDATA *) * (OE->Result_ID - 1));
  #ifdef ARM_PATCH
                                         sljit_emit_op1(compiler, SLJIT_MOV, SLJIT_TEMPORARY_EREG1, 0, SLJIT_IMM, SLJIT_FUNC_OFFSET(ArrayDataCopyVD));
                                     sljit_emit_ijump(compiler, SLJIT_CALL3, SLJIT_TEMPORARY_EREG1, 0);
@@ -3014,6 +3052,8 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
             if (posj)
                 free(posj);
         }
+        if (loop_pass)
+            break;
         if ((instruction_pointer > count) || (is_outsidejump)) {
             bool has_jumps = false;
             for (int i = is_outsidejump; i < count; i++) {
@@ -3028,6 +3068,20 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
                 break;
         }
     }
+        if (!loop_end)
+            break;
+        // next loop which doesn't have a trace yet
+        do {
+            header++;
+        } while ((header < count) && ((!loop_end[header]) || (jittracecode[header])));
+        if (header >= count)
+            break;
+        loop_pass           = true;
+        instruction_pointer = header + 1;
+        limit               = loop_end[header];
+        prec_is_new         = 0;
+    }
+    free(loop_end);
     if (outsidejump)
         free(outsidejump);
     if (dataflags)
