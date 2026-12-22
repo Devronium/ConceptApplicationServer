@@ -155,10 +155,25 @@ POOLED_IMPLEMENTATION(ConceptInterpreter)
 #define CHECK_IF_STRING_INDEX_VAR(THISREF, VARIABLE)                                                                                \
     if ((asg_type != VARIABLE_STRING) && (VARIABLE->TYPE == VARIABLE_STRING) && (VARIABLE->CLASS_DATA) && (((struct plainstring *)VARIABLE->CLASS_DATA)->EXTRA_DATA)) {      \
         PIF->RunTimeError(1330, ERR1330, OE, THISREF->OWNER, STACK_TRACE);                                                          \
+        LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = VARIABLE_NUMBER;                                                                  \
         continue;                                                                                                                   \
     }
 //---------------------------------------------------------
 
+// A temporary result gets its type before the operation runs. The old number must be cleared first, so that
+// a failed operation leaves an empty value, not a number that is later used as a pointer.
+#define SET_RESULT_TYPE(RESULT, OPERAND) {                                \
+    VariableDATA *_res = (RESULT); VariableDATA *_op = (OPERAND);         \
+    if ((_op->TYPE != VARIABLE_NUMBER) && (_res != _op))                  \
+        _res->CLASS_DATA = NULL;                                          \
+    _res->TYPE = _op->TYPE; }
+
+// an object, array or delegate without data can't be used
+#define CHECK_RESULT_DATA(RESULT) {                                                                  \
+    VariableDATA *_res = (RESULT);                                                                   \
+    if ((_res->TYPE != VARIABLE_NUMBER) && (_res->TYPE != VARIABLE_STRING) && (!_res->CLASS_DATA))   \
+        _res->TYPE = VARIABLE_NUMBER; }
+//---------------------------------------------------------
 #define CLASS_CHECK_KEEP_EXTRA(VARIABLE)                                                   \
     if ((VARIABLE->CLASS_DATA) && (VARIABLE->TYPE != VARIABLE_STRING)) {                   \
         if (VARIABLE->TYPE == VARIABLE_CLASS) {                                            \
@@ -3197,7 +3212,7 @@ int ConceptInterpreter_StacklessInterpret(PIFAlizator *PIF, GreenThreadCycle *GR
                                 CLASS_CHECK_RESULT(LOCAL_CONTEXT [OE->Result_ID - 1])
                                 // ------------------- //
                                 // pushed_type = LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE;
-                                LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
+                                SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandRight_ID - 1]);
                                 char asg_type = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
                                 CHECK_IF_STRING_INDEX_VAR(THIS_REF, LOCAL_CONTEXT [OE->OperandLeft_ID - 1]);
                                 if ((asg_type == VARIABLE_CLASS) || (asg_type == VARIABLE_ARRAY)) {
@@ -3240,9 +3255,10 @@ int ConceptInterpreter_StacklessInterpret(PIFAlizator *PIF, GreenThreadCycle *GR
                                 CLASS_CHECK_RESULT(LOCAL_CONTEXT [OE->Result_ID - 1])
                                 if ((PIF->ASG_OVERLOADED) && (CCTEMP->_Class->Relocation(DEF_ASG))) {
                                     LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = VARIABLE_CLASS;
+                                    LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA = NULL;
                                 } else {
                                     // ------------------- //
-                                    LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
+                                    SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandRight_ID - 1]);
                                     OE_Operator_ID = KEY_BY_REF;
                                 }
                             }
@@ -3630,7 +3646,7 @@ nothrow:
                             ////////////////////////////////////////////////////////////
                             //pushed_type = VARIABLE_NUMBER;//LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE;
                             ////////////////////////////////////////////////////////////
-                            LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->TYPE;
+                            SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandLeft_ID - 1]);
                         } else {
                             CLASS_CHECK_RESULT(LOCAL_CONTEXT [OE->Result_ID - 1]);
                         }
@@ -3663,6 +3679,7 @@ numbereval:
 #else
                         ConceptInterpreter_EvalClassExpression(THIS_REF, PIF, LOCAL_CONTEXT, OE, TARGET_THREAD->PROPERTIES, ClassID, THROW_DATA, STACK_TRACE, OE_Operator_ID, INSTRUCTION_POINTER, CATCH_INSTRUCTION_POINTER, CATCH_VARIABLE, PREVIOUS_TRY, NULL);
 #endif
+                    CHECK_RESULT_DATA(LOCAL_CONTEXT [OE->Result_ID - 1]);
                         continue;
 
                     case VARIABLE_ARRAY:
@@ -3671,6 +3688,7 @@ numbereval:
 #else
                         ConceptInterpreter_EvalArrayExpression(THIS_REF, PIF, LOCAL_CONTEXT, OE, TARGET_THREAD->PROPERTIES, ClassID, THROW_DATA, STACK_TRACE, INSTRUCTION_POINTER, CATCH_INSTRUCTION_POINTER, CATCH_VARIABLE, PREVIOUS_TRY);
 #endif
+                    CHECK_RESULT_DATA(LOCAL_CONTEXT [OE->Result_ID - 1]);
                         continue;
 
                     case VARIABLE_DELEGATE:
@@ -3679,6 +3697,7 @@ numbereval:
 #else
                         ConceptInterpreter_EvalDelegateExpression(THIS_REF, PIF, LOCAL_CONTEXT, OE, TARGET_THREAD->PROPERTIES, ClassID, THROW_DATA, STACK_TRACE, INSTRUCTION_POINTER, CATCH_INSTRUCTION_POINTER, CATCH_VARIABLE, PREVIOUS_TRY);
 #endif
+                    CHECK_RESULT_DATA(LOCAL_CONTEXT [OE->Result_ID - 1]);
                         continue;
                 }
             } else {
@@ -5310,7 +5329,7 @@ int ConceptInterpreter_EvalSimpleExpression(struct ConceptInterpreter *self, PIF
             }
 
             // pushed_type = VARIABLE_NUMBER;
-            LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
+            SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandRight_ID - 1]);
             return 2;
 
         case KEY_TYPE_OF:
@@ -5590,7 +5609,7 @@ asg_label:
                         CLASS_CHECK_RESULT(LOCAL_CONTEXT [OE->Result_ID - 1])
                         // ------------------- //
                         // pushed_type = LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE;
-                        LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
+                        SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandRight_ID - 1]);
                         char asg_type = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
                         CHECK_IF_STRING_INDEX_VAR(self, LOCAL_CONTEXT [OE->OperandLeft_ID - 1]);
                         if ((asg_type == VARIABLE_CLASS) || (asg_type == VARIABLE_ARRAY)) {
@@ -5631,9 +5650,10 @@ asg_label:
                         CLASS_CHECK_RESULT(LOCAL_CONTEXT [OE->Result_ID - 1])
                         if ((PIF->ASG_OVERLOADED) && (CCTEMP->_Class->Relocation(DEF_ASG))) {
                             LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = VARIABLE_CLASS;
+                            LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA = NULL;
                         } else {
                             // ------------------- //
-                            LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->TYPE;
+                            SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandRight_ID - 1]);
                             OE_Operator_ID = KEY_BY_REF;
                         }
                     }
@@ -6237,7 +6257,7 @@ simple_label:
                         ////////////////////////////////////////////////////////////
                         //pushed_type = VARIABLE_NUMBER;//LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE;
                         ////////////////////////////////////////////////////////////
-                        LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->TYPE;
+                        SET_RESULT_TYPE(LOCAL_CONTEXT [OE->Result_ID - 1], LOCAL_CONTEXT [OE->OperandLeft_ID - 1]);
                     } else {
                         CLASS_CHECK_RESULT(LOCAL_CONTEXT [OE->Result_ID - 1]);
                     }
@@ -6271,6 +6291,7 @@ numbereval:
 #else
                     ConceptInterpreter_EvalClassExpression(self, PIF, LOCAL_CONTEXT, OE, PROPERTIES, ClassID, THROW_DATA, STACK_TRACE, OE_Operator_ID, INSTRUCTION_POINTER, CATCH_INSTRUCTION_POINTER, CATCH_VARIABLE, PREVIOUS_TRY, &IS_AWAIT);
 #endif
+                    CHECK_RESULT_DATA(LOCAL_CONTEXT [OE->Result_ID - 1]);
                     if ((IS_AWAIT) && (pdata)) {
                         *pdata = PIF->AllocatePromise(LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA);
 
@@ -6306,6 +6327,7 @@ numbereval:
 #else
                     ConceptInterpreter_EvalArrayExpression(self, PIF, LOCAL_CONTEXT, OE, PROPERTIES, ClassID, THROW_DATA, STACK_TRACE, INSTRUCTION_POINTER, CATCH_INSTRUCTION_POINTER, CATCH_VARIABLE, PREVIOUS_TRY);
 #endif
+                    CHECK_RESULT_DATA(LOCAL_CONTEXT [OE->Result_ID - 1]);
                     continue;
 
                 case VARIABLE_DELEGATE:
@@ -6314,6 +6336,7 @@ numbereval:
 #else
                     ConceptInterpreter_EvalDelegateExpression(self, PIF, LOCAL_CONTEXT, OE, PROPERTIES, ClassID, THROW_DATA, STACK_TRACE, INSTRUCTION_POINTER, CATCH_INSTRUCTION_POINTER, CATCH_VARIABLE, PREVIOUS_TRY);
 #endif
+                    CHECK_RESULT_DATA(LOCAL_CONTEXT [OE->Result_ID - 1]);
                     continue;
             }
         } else {
