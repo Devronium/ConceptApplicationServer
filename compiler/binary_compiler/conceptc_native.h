@@ -38,7 +38,7 @@ typedef void *(*NInitFn)(long, void *, NInvFn);
 typedef struct NClassReg { const char *name; V (*ctor)(int, V *); V (*alloc)(void); } NClassReg;
 typedef struct NMPar { Fn f; int np, nmin; } NMPar;   /* parameters of every compiled method (delegate introspection) */
 typedef struct NMod { void *h; char *name; } NMod;
-typedef struct NConst { char *name; V v; } NConst;
+typedef struct NConst { char *name; V v; int call; } NConst; /* call: the value is "name()" and not evaluated yet */
 
 GV(const char *const *n_fidn, ); GV(int n_nfid, );
 GV(const NClassReg *n_cls, ); GV(int n_ncls, );
@@ -251,13 +251,29 @@ static void n_defconst(const char *name, const char *value) {
         if (l >= 2 && value[0] == '"' && value[l - 1] == '"') v = VS(str_new(value + 1, l - 2));
         else v = VS(str_new(value, l));
     }
-    for (i = 0; i < n_nconsts; i++) if (!strcmp(n_consts[i].name, name)) { dec(n_consts[i].v); n_consts[i].v = v; return; }
+    for (i = 0; i < n_nconsts; i++) if (!strcmp(n_consts[i].name, name)) { dec(n_consts[i].v); n_consts[i].v = v; break; }
+    if (i < n_nconsts) { n_consts[i].call = v.t == T_S && strlen(value) > 2 && !strcmp(value + strlen(value) - 2, "()"); return; }
     n_consts = (NConst *)realloc(n_consts, (n_nconsts + 1) * sizeof(NConst));
-    n_consts[n_nconsts].name = n_dup(name); n_consts[n_nconsts].v = v; n_nconsts++;
+    n_consts[n_nconsts].name = n_dup(name); n_consts[n_nconsts].v = v;
+    n_consts[n_nconsts].call = v.t == T_S && strlen(value) > 2 && !strcmp(value + strlen(value) - 2, "()");
+    n_nconsts++;
+}
+static NFn n_find(const char *name);
+static V rt_ncall(const char *name, void **cache, int argc, V *argv, unsigned *dm);
+/* A module may define a constant as a call, such as ON_MSWINDOWS = "_MSWINDOWS()": the interpreter compiles that text,
+   here the function is called the first time the constant is used. */
+static void n_evalconst(NConst *c) {
+    char fname[128]; size_t l = ((Str *)c->v.u.p)->len - 2; void *cache; unsigned dm = 0; V r;
+    if (l >= sizeof fname) return;
+    memcpy(fname, ((Str *)c->v.u.p)->d, l); fname[l] = 0;
+    cache = (void *)n_find(fname);
+    if (!cache) return; /* not a module function: the text is kept */
+    r = rt_ncall(fname, &cache, 0, NULL, &dm);
+    if (r.t == T_N) { c->v = r; c->call = 0; } else dec(r);
 }
 static V rt_nconst(const char *name) {
     int i;
-    for (i = 0; i < n_nconsts; i++) if (!strcmp(n_consts[i].name, name)) return n_consts[i].v;
+    for (i = 0; i < n_nconsts; i++) if (!strcmp(n_consts[i].name, name)) { if (n_consts[i].call) n_evalconst(&n_consts[i]); return n_consts[i].v; }
     rt_errf("undefined variable or constant '%s' (not defined by any imported module)", name);
     return mk(0);
 }

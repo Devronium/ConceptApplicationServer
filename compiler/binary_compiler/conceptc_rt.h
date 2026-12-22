@@ -544,6 +544,24 @@ static void arr_set_slow(V o, V i, V val) { /* val is owned and moved in */
         if (x >= 0) { V old = a->v[x]; a->v[x] = val; dec(old); if (a->hb) a->hb[x] = 0; } else arr_push(a, val, (Str *)i.u.p);
     } else { rt_soft("invalid array index type"); dec(val); }
 }
+/* s[i] = val on a string: the character at i is replaced by the string val, which may be empty or longer than one
+   character. Returns 0 when nothing changes: index outside of the string, or val is not a string (an error). */
+static int str_setidx(V s, V i, V val, V *out) {
+    Str *a = (Str *)s.u.p, *b; long x; size_t n; char *buf;
+    if (val.t != T_S) { rt_soft("A string character must be replaced only by a string"); return 0; }
+    if (i.t == T_N) x = (long)i.u.n; else if (i.t == T_S) x = (long)strtod(((Str *)i.u.p)->d, NULL); else return 0;
+    if (x < 0 || (size_t)x >= (size_t)a->len) return 0;
+    b = (Str *)val.u.p;
+    n = (size_t)a->len - 1 + (size_t)b->len;
+    buf = (char *)malloc(n + 1);
+    if (!buf) rt_err("out of memory");
+    memcpy(buf, a->d, (size_t)x);
+    memcpy(buf + x, b->d, (size_t)b->len);
+    memcpy(buf + x + b->len, a->d + x + 1, (size_t)a->len - (size_t)x - 1);
+    *out = VS(str_new(buf, n));
+    free(buf);
+    return 1;
+}
 static void op_delete(V o, V i) {
     Arr *a; long x, j;
     if (o.t != T_A) return;

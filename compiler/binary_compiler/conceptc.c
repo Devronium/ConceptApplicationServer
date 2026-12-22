@@ -2870,7 +2870,7 @@ static CExpr gen_string_expr(MethodGen *g, Node *n) {
 
 /* lvalues: a variable, a member or an array element */
 enum { LV_LOC, LV_MEM, LV_IDX };
-typedef struct {
+typedef struct LValue_s {
     int kind;
     char *local;
     char *obj;
@@ -2880,6 +2880,9 @@ typedef struct {
     int fid;
     int dyn;
     int mid;
+    int plain;           /* stored by a plain assignment (only that one changes a character of a string) */
+    Node *base;          /* element: the expression of the container, when it can be assigned to */
+    struct LValue_s *bl; /* element: the container as an lvalue, evaluated once (its expression has side effects) */
 } LValue;
 /* Is a a local variable or 'this'? Those are plain C variables that need no temporary. */
 static int is_local_or_this(MethodGen *g, Node *a) {
@@ -2887,6 +2890,8 @@ static int is_local_or_this(MethodGen *g, Node *a) {
 }
 /* Describes an assignable place (local, member of an object, array element): evaluates the object and index once
    so that compound assignments (a.b += 1) and ++ do not evaluate them twice. See lvalue_load/store/release. */
+static int is_lvalue(MethodGen *g, Node *x);
+static CExpr lvalue_load(MethodGen *g, LValue *l);
 static LValue gen_lvalue(MethodGen *g, Node *n) {
     LValue l;
     memset(&l, 0, sizeof l);
@@ -2919,7 +2924,15 @@ static LValue gen_lvalue(MethodGen *g, Node *n) {
         return l;
     }
     {
-        CExpr o = gen_expr(g, n->a, 1), i;
+        CExpr o, i;
+        if (n->k == N_INDEX && is_lvalue(g, n->a))
+            l.base = n->a;
+        if (l.base && has_side_effects(l.base)) { /* s[k] = v on a string stores a new string in the container */
+            l.bl = xmalloc(sizeof(LValue));
+            *l.bl = gen_lvalue(g, l.base);
+            o = lvalue_load(g, l.bl);
+        } else
+            o = gen_expr(g, n->a, 1);
         if (!o.own && !is_local_or_this(g, n->a))
             o = make_owned_result(g, o);
         i = gen_expr(g, n->b, 1);
@@ -2951,13 +2964,42 @@ static CExpr lvalue_load(MethodGen *g, LValue *l) {
     return make_result(t, 1);
 }
 /* Stores v in an lvalue (the old value is released). */
+static void lvalue_release(MethodGen *g, LValue *l);
 static void lvalue_store(MethodGen *g, LValue *l, const char *v) {
     if (l->kind == LV_LOC)
         emit_line(g, "{ V o_ = %s; %s = %s; dec(o_); }", l->local, l->local, v);
     else if (l->kind == LV_MEM)
         emit_line(g, "%s(%s, %d, %s);", l->dyn ? "msetp" : "mset", l->obj, l->fid, v);
-    else
-        emit_line(g, "arr_set(%s, %s, %s);", l->obj, l->idx, v);
+    else if (!l->plain) /* s[k] += v and the like leave a string as it is, as in the interpreter */
+        emit_line(g, "if (%s.t == T_S) dec(%s); else arr_set(%s, %s, %s);", l->obj, v, l->obj, l->idx, v);
+    else {
+        static int uid;
+        int id = ++uid;
+        char *ns = format_alloc("ns%d_", id);
+        emit_line(g, "if (%s.t == T_S) {", l->obj);
+        g->ind++;
+        emit_line(g, "V sv%d_ = %s, %s;", id, v, ns);
+        if (l->base) {
+            emit_line(g, "if (str_setidx(%s, %s, sv%d_, &%s)) {", l->obj, l->idx, id, ns);
+            g->ind++;
+            if (l->bl) {
+                l->bl->plain = 0; /* s[i][0] = v on a string changes nothing */
+                lvalue_store(g, l->bl, ns);
+            } else {
+                LValue b = gen_lvalue(g, l->base);
+                b.plain = 0;
+                lvalue_store(g, &b, ns);
+                lvalue_release(g, &b);
+            }
+            g->ind--;
+            emit_line(g, "}");
+        } else /* a temporary string: the change is lost */
+            emit_line(g, "if (str_setidx(%s, %s, sv%d_, &%s)) dec(%s);", l->obj, l->idx, id, ns, ns);
+        emit_line(g, "dec(sv%d_);", id);
+        g->ind--;
+        emit_line(g, "} else");
+        emit_line(g, "    arr_set(%s, %s, %s);", l->obj, l->idx, v);
+    }
 }
 /* Releases the temporaries that gen_lvalue evaluated for the object and the index. */
 static void lvalue_release(MethodGen *g, LValue *l) {
@@ -2965,6 +3007,8 @@ static void lvalue_release(MethodGen *g, LValue *l) {
         emit_line(g, "dec(%s);", l->obj);
     if (l->idxown)
         emit_line(g, "dec(%s);", l->idx);
+    if (l->bl)
+        lvalue_release(g, l->bl);
 }
 
 /* evaluates the arguments (each one owned) and emits "t = <prefix>n, ar);" */
@@ -4120,6 +4164,7 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
             }
             l = gen_lvalue(g, n->a);
             int plain = !strcmp(n->s, "=") || !strcmp(n->s, "=&"); /* =& is = that ignores operator= */
+            l.plain = plain;
             int ovi = plain ? (!strcmp(n->s, "=") && !(n->a->k == N_ID && n->a->n == 1) ? OVIDX_ASG : -1) : overload_by_symbol(n->s);
             if (plain) {
                 CExpr r = gen_expr(g, n->b, 1);
