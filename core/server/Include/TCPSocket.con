@@ -32,8 +32,6 @@ class TCPSocket {
 	public function Connect(host, port) {
 		if (Socket<=0)
 			throw "Invalid socket (connect operation)";
-		if (_ipv6)
-			return !SocketConnect(Socket, host, port, true, ConnectTimeout);
 		return !SocketConnect(Socket, host, port, ConnectTimeout);
 	}
 	

@@ -2,6 +2,9 @@ import standard.lib.thread
 
 class ReentrantLock {
 	protected var sem;
+	// the thread holding the lock, and how many times it has locked it
+	protected var owner = 0;
+	protected var depth = 0;
 
 	ReentrantLock() {
 		var sem = semcreate();
@@ -10,11 +13,25 @@ class ReentrantLock {
 	}
 
 	Lock() {
+		var id = ThreadID();
+		// only this thread can have set owner to its own id
+		if (this.owner == id) {
+			this.depth++;
+			return;
+		}
 		semp(this.sem);
+		this.owner = id;
+		this.depth = 1;
 	}
 
 	Unlock() {
-		semv(this.sem);
+		if (this.owner != ThreadID())
+			throw "ReentrantLock: Unlock() called by a thread that does not hold the lock";
+		this.depth--;
+		if (!this.depth) {
+			this.owner = 0;
+			semv(this.sem);
+		}
 	}
 	
 	finalize() {

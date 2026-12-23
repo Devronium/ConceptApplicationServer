@@ -39,7 +39,10 @@ class Cache {
 			var valObj = cache[i];
 			if (valObj.expired()) {
 				deleteArrayElement(cache, k);
+
 				keys = GetKeys(cache);
+
+				i --;
 			} else
 			if ((!min_expires) || (valObj.expires < min_expires))
 				min_expires = valObj.expires;
