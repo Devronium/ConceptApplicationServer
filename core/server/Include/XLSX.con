@@ -8,15 +8,88 @@ include CSV.con
 class XLSX {
 	static csvSafe(val) {
 		val = "" + val;
-		if ((Pos(val, ",") > 0) || (Pos(val, "\"") > 0) || (Pos(val, "\r") > 0) || (Pos(val, "\n") > 0)) {
-			val = StrReplace(val, "\\", "\\\\");
-			val = StrReplace(val, "\"", "\\\"");
-			val = StrReplace(val, "\r\n", "\n");
-			val = StrReplace(val, "\r", "\\r");
-			val = StrReplace(val, "\n", "\\n");
+		if ((Pos(val, ",") > 0) || (Pos(val, "\"") > 0) || (Pos(val, "\r") > 0) || (Pos(val, "\n") > 0) || (XLSX::hasOuterSpace(val))) {
+			// standard CSV: quotes are doubled, line breaks are kept inside the quotes
+			val = StrReplace(val, "\"", "\"\"");
 			val = "\"$val\"";
 		}
 		return val;
+	}
+
+	// CSV readers trim the spaces around unquoted values
+	static hasOuterSpace(val) {
+		var len = length val;
+		if (!len)
+			return false;
+		var first = val[0];
+		var last = val[len - 1];
+		return (first == " ") || (first == "\t") || (last == " ") || (last == "\t");
+	}
+
+	// the content of the first child element called name, or null
+	static child(node, name) {
+		if (typeof node == "array") {
+			for (var i = 0; i < length node; i++) {
+				var e = node[i];
+				if ((typeof e == "array") && (IsSet(e, name)))
+					return e[name];
+			}
+		}
+		return null;
+	}
+
+	// the text of an element (not of its attributes)
+	static text(node) {
+		if (typeof node == "string")
+			return node;
+		var result = "";
+		if (typeof node == "array") {
+			var keys = GetKeys(node);
+			for (var i = 0; i < length node; i++) {
+				if ((i < length keys) && (keys[i]))
+					continue;
+				if (typeof node[i] == "string")
+					result += node[i];
+			}
+		}
+		return result;
+	}
+
+	// a plain (<t>) or formatted (<r><t>) string, as used by <si> and <is>
+	static richText(node) {
+		var result = "";
+		if (typeof node == "array") {
+			for (var i = 0; i < length node; i++) {
+				var e = node[i];
+				if (typeof e != "array")
+					continue;
+				if (IsSet(e, "t"))
+					result += XLSX::text(e["t"]);
+				else
+				if (IsSet(e, "r")) {
+					var t = XLSX::child(e["r"], "t");
+					var part = XLSX::text(t);
+					// FromXML drops a text made only of spaces, for example the run between two words
+					if ((!part) && (typeof t == "array") && (IsSet(t, "xml:space")))
+						part = " ";
+					result += part;
+				}
+			}
+		}
+		return result;
+	}
+
+	// "A1" is 0, "Z1" is 25, "AA1" is 26; -1 if there is no column
+	static columnIndex(reference) {
+		var result = 0;
+		var len = length reference;
+		for (var i = 0; i < len; i++) {
+			var c = reference[i];
+			if ((c < "A") || (c > "Z"))
+				break;
+			result = result * 26 + ord(c) - ord("A") + 1;
+		}
+		return result - 1;
 	}
 
 	static getDictionary(var data) {
@@ -35,16 +108,8 @@ class XLSX {
 		var index = 0;
 		for (var i = 0; i < length xml; i ++) {
 			var e = xml[i];
-			if ((e) && (typeof e == "array")) {
-				e = e["si"];
-				if (e) {
-					var val = e[0];
-					if ((val) && (typeof val == "array")) {
-						val = val["t"];
-						if (typeof val == "string")
-							dictionary[index] = XLSX::csvSafe(val);
-					}
-				}
+			if ((typeof e == "array") && (IsSet(e, "si"))) {
+				dictionary[index] = XLSX::csvSafe(XLSX::richText(e["si"]));
 				index ++;
 			}
 		}
@@ -70,7 +135,7 @@ class XLSX {
 		if (!data)
 			return "";
 
-		var first_row = "A";
+		var first_column = 0;
 
 		var csv = "";
 		for (var i = 0; i < length data; i ++) {
@@ -79,9 +144,9 @@ class XLSX {
 				continue;
 
 			if (arr["dimension"]) {
-				first_row = arr["dimension"]["ref"][0];
-				if (!first_row)
-					first_row = "A";
+				first_column = XLSX::columnIndex("" + arr["dimension"]["ref"]);
+				if (first_column < 0)
+					first_column = 0;
 			}
 
 			if (arr["sheetData"]) {
@@ -92,39 +157,40 @@ class XLSX {
 						line = line["row"];
 					if ((line) && (typeof line == "array")) {
 						var csv_line = "";
-						var index = 0;
+						// separators written so far, and the column of the next cell
+						var separators = 0;
+						var next_column = 0;
 						for (var i1 = 0; i1 < length line; i1 ++) {
 							var e = line[i1];
 							if ((e) && (typeof e == "array")) {
 								e = e["c"];
 								if ((e) && (typeof e == "array")) {
-									if (csv_line)
-										csv_line += ", ";
+									var column = next_column;
+									if (IsSet(e, "r"))
+										column = XLSX::columnIndex(e["r"]) - first_column;
 
-									var row = e['r'];
-									if (row) {
-										row = row[0];
-										var delta = ord(row) - ord(first_row);
-
-										while (index < delta) {
-											csv_line += ",";
-											index ++;
-										}
+									while (separators < column) {
+										csv_line += ",";
+										separators ++;
 									}
 
-									var val = e[length e - 1];
-									if (typeof val == "array")
-										val = val["v"];
-
-									switch ("" + e["t"]) {
+									var type = "";
+									if (IsSet(e, "t"))
+										type = "" + e["t"];
+									switch (type) {
 										case "s":
-											csv_line += dictionary[value val];
+											var val = XLSX::text(XLSX::child(e, "v"));
+											if (val != "")
+												csv_line += dictionary[value val];
+											break;
+										case "inlineStr":
+											csv_line += XLSX::csvSafe(XLSX::richText(XLSX::child(e, "is")));
 											break;
 										default:
-											csv_line += XLSX::csvSafe(val);
+											csv_line += XLSX::csvSafe(XLSX::text(XLSX::child(e, "v")));
 											break;
 									}
-									index ++;
+									next_column = column + 1;
 								}
 							}
 						}
@@ -142,7 +208,9 @@ class XLSX {
 		var csv = XLSX::CSV(data, sheet);
 		if (!csv)
 			return [ ];
-		return CSV::Do(csv);
+		// the delimiter is known, do not guess it from the first line
+		var error_text = "";
+		return CSV::Do(csv, 0, var error, error_text, ",");
 	}
 
 	static safeVal(val) {
@@ -192,15 +260,21 @@ class XLSX {
 				var style_is = styles[is]; 
 				if ((style_is) && (typeof style_is == "array")) {
 					style_is["index"] = xf_count;
-					fills += "<fill><patternFill patternType=\"${style_is["patternType"] ?? "solid"}\">";
 					var fgColor = style_is["fgColor"];
 					var bgColor = style_is["bgColor"];
+					var pattern = style_is["patternType"];
+					if (!pattern) {
+						// a solid fill without a color is painted black
+						pattern = "none";
+						if (bgColor)
+							pattern = "solid";
+					}
+					fills += "<fill><patternFill patternType=\"$pattern\">";
 					var font = style_is["font"];
 					var font_size = style_is["fontSize"];
-					if (fgColor)
-						fills += "<fgColor rgb=\"$bgColor\"/>";
+					// a solid fill is painted with fgColor, so it gets the background color
 					if (bgColor)
-						fills += "<bgColor rgb=\"$bgColor\"/>";
+						fills += "<fgColor rgb=\"$bgColor\"/><bgColor rgb=\"$bgColor\"/>";
 
 					fills += "</patternFill></fill>";
 

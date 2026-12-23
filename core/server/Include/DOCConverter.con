@@ -5,8 +5,8 @@ import standard.C.math
 include Serializable.con
 include DirectoryList.con
 
-define CONVERT_CMD	"abiword \"--to=$output\" \"$input\" --exp-props=\"embed-css: yes;\""
-define CONVERT_TXT_CMD	"abiword \"--to=$output_txt\" \"$input\""
+define CONVERT_CMD	"abiword --to=${this.ShellQuote(output)} ${this.ShellQuote(input)} --exp-props=\"embed-css: yes;\""
+define CONVERT_TXT_CMD	"abiword --to=${this.ShellQuote(output_txt)} ${this.ShellQuote(input)}"
 
 define TEMP_OUT		"${this._TEMP_DIR}/result${this.KID}.$format"
 define TEMP_OUT_DIR	"${this._TEMP_DIR}/result${this.KID}.${format}_files"
@@ -36,6 +36,17 @@ class DOCConverter {
 		_mkdir(this._TEMP_DIR);
 	}
 
+	// quotes a file name, so that the shell takes it as plain text
+	protected function ShellQuote(string val) {
+		if (_getenv("COMSPEC")) {
+			// cmd.exe expands %VAR% even inside quotes, and has no escape for a quote
+			if ((Pos(val, "\"")>0) || (Pos(val, "%")>0))
+				throw "DOCConverter: quotes and percent signs are not allowed in file names on Windows";
+			return "\"" + val + "\"";
+		}
+		return "'" + StrReplace(val, "'", "'\\''") + "'";
+	}
+
 	public function Convert(string input, string format="html") {
 		var output=TEMP_OUT;
 		//var output_txt=TEMP_OUT_TXT;
@@ -54,7 +65,7 @@ class DOCConverter {
 		_unlink(output);
 		//_unlink(output_txt);
 
-		var files=DirectoryList::ListByExt(TEMP_OUT_DIR,["*"], true);
+		var files=DirectoryList::ListByExt(TEMP_OUT_DIR+"/",["*"], true);
 
 		var len=length files;
 		for (var i=0;i<len;i++) {

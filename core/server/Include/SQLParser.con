@@ -169,10 +169,55 @@ class SQLParser {
 			switch (atom[0]) {
 				case "'":
 				case '"':	
-					return SubStr(atom, 1, length atom - 2);
+					return SQLParser::unescape(SubStr(atom, 1, length atom - 2));
 			}
 		}
 		return atom;
+	}
+
+	// removes the escapes added by escapestr: \\ , \' and \"
+	// any other backslash is kept, so regular expressions and paths are not changed
+	static unescape(str) {
+		if (Pos(str, "\\") <= 0)
+			return str;
+		var result = "";
+		var len = length str;
+		for (var i = 0; i < len; i++) {
+			var c = str[i];
+			if ((c == "\\") && (i + 1 < len)) {
+				var next = str[i + 1];
+				if ((next == "\\") || (next == "'") || (next == '"')) {
+					c = next;
+					i++;
+				}
+			}
+			result += c;
+		}
+		return result;
+	}
+
+	// true for "1.50" or "-0.10", which are valid even if value() writes them differently
+	static is_decimal(atom) {
+		var len = length atom;
+		var i = 0;
+		if (atom[0] == "-")
+			i = 1;
+		var start = i;
+		var dot = -1;
+		for (var j = start; j < len; j++) {
+			var c = atom[j];
+			if ((c == ".") && (dot < 0))
+				dot = j;
+			else
+			if (!SQLParser::numeric(c))
+				return false;
+		}
+		if ((dot <= start) || (dot == len - 1))
+			return false;
+		// no leading zeros, "007.5" is more likely a code than a number
+		if ((atom[start] == "0") && (dot != start + 1))
+			return false;
+		return true;
 	}
 
 	static stripcode(atom, var err, var offset, root_prefix = "") {
@@ -273,7 +318,7 @@ class SQLParser {
 				parameter = "";
 				for (var i = 0; i < length parameters; i++)
 					parameter += SQLParser::prepare(parameters[i], err, false, variables);
-				return '"' + parameter + '"';
+				return '"' + SQLParser::escapestr(parameter) + '"';
 				break;
 			case "COUNT":
 			default:
@@ -302,7 +347,7 @@ class SQLParser {
 				// if list, silent is true
 				var param = SQLParser::parseAtom(buffer, err, offset, 1, list);
 				if (param == "(") {
-					var parameters = SQLParser::parseList(buffer, err, offset, 2, null, false);
+					var parameters = SQLParser::parseList(buffer, err, offset, 2, null, false, variables);
 					var end_list = SQLParser::parseAtom(buffer, err, offset, 2);
 					if (end_list != ")") {
 						SQLParser::error(err, offset, "')' expected");
@@ -398,7 +443,7 @@ class SQLParser {
 			return 0;
 		}
 		var val = value command;
-		if ("" + val != command) {
+		if (("" + val != command) && (!SQLParser::is_decimal(command))) {
 			SQLParser::error(err, offset, "Invalid number value '$command'");
 		}
 		return val;
@@ -422,7 +467,7 @@ class SQLParser {
 						return JSONDeserialize(val);
 				default:
 					var new_val = value val;
-					if ("" + new_val != val) {
+					if (("" + new_val != val) && (!SQLParser::is_decimal(val))) {
 						SQLParser::error(err, -1, "Invalid number value '$val'");
 					} else
 						return new_val;
@@ -444,6 +489,8 @@ class SQLParser {
 	static parseWhere(var buffer, var err, var offset, parameters) {
 		var state = -1;
 		var[] criteria;
+		// variables already set by "=" or "IN"
+		var[] fixed;
 		var condition;
 		var variable = "";
 		var op = "";
@@ -453,17 +500,22 @@ class SQLParser {
 			if (state == 1)
 				command = SQLParser::parseAtom(buffer, err, offset);
 			else
-				command = SQLParser::parseValue(buffer, err, offset);
+				command = SQLParser::parseValue(buffer, err, offset, 0, parameters);
 			var is_list = false;
 			if (command) {
 				switch (state) {
 					case -1:
 					case 0:
 						variable = SQLParser::strip(command);
-						condition = criteria[variable];
-						if (!condition) {
+						if (IsSet(fixed, variable)) {
+							SQLParser::error(err, offset, "Impossible condition (same variable, multiple values; use 'IN' operator)");
 							condition = new [];
-							criteria[variable] = condition;
+						} else {
+							condition = criteria[variable];
+							if (!condition) {
+								condition = new [];
+								criteria[variable] = condition;
+							}
 						}
 						state = 1;
 						break;
@@ -485,7 +537,7 @@ class SQLParser {
 								command = "";
 								break;
 							}
-							var list = SQLParser::parseList(buffer, err, offset, 2, null, false);
+							var list = SQLParser::parseList(buffer, err, offset, 2, null, false, parameters);
 							command = SQLParser::parseAtom(buffer, err, offset, 2);
 							if (command != ")") {
 								SQLParser::error(err, offset, "')' expected");
@@ -497,15 +549,17 @@ class SQLParser {
 							break;
 					case 2:
 						if (is_list)
-							var val = SQLParser::prepareList(command, err);
+							var val = SQLParser::prepareList(command, err, false, parameters);
 						else
 							val = SQLParser::prepare(command, err, false, parameters);
 						if ((op == "=") || (op == "IN") || (op == "NOT IN") || (op == "!=")) {
 							if (condition) {
 								SQLParser::error(err, offset, "Impossible condition (same variable, multiple values; use 'IN' operator)");
 							} else
-							if ((op == "=") || (op == "IN"))
+							if ((op == "=") || (op == "IN")) {
 								criteria[variable] = val;
+								fixed[variable] = true;
+							}
 						}
 						if (op == "NOT IN")
 							op = "!=";
@@ -535,7 +589,7 @@ class SQLParser {
 		var op = "";
 		do {
 			var prev_offset = offset;
-			var command = SQLParser::parseValue(buffer, err, offset);
+			var command = SQLParser::parseValue(buffer, err, offset, 0, parameters);
 			if (command) {
 				switch (state) {
 					case -1:
@@ -812,7 +866,7 @@ class SQLParser {
 				SQLParser::error(err, offset, "Expected '(' after 'VALUES'");
 				return false;
 			}
-			var values = SQLParser::parseList(buffer, err, offset, 2, null, false);
+			var values = SQLParser::parseList(buffer, err, offset, 2, null, false, parameters);
 			if (SQLParser::parseAtom(buffer, err, offset, 2) != ")") {
 				SQLParser::error(err, offset, "Expected ')'");
 				return false;
@@ -1263,7 +1317,6 @@ class SQLParser {
 							command = "";
 							syntax = null;
 						}
-						next_is_explain = false;
 						break;
 					case "DELETE":
 						if (!SQLParser::parseDelete(buffer, err, offset, syntax, parameters)) {

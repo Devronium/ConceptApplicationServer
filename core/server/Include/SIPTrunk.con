@@ -352,6 +352,7 @@ class SRTPContext {
 	var srtp_in;
 	var srtp_out;
 	var generated_key_data;
+	var remote_key_data;
 
 	private Init(var rtp, key_data, tag_size = 32) {
 		if (rtp)
@@ -375,7 +376,9 @@ class SRTPContext {
 		if (!generated_key_data)
 			generated_key_data = MasterSecret(CryptoRandom(30));
 		var key_data = generated_key_data;
-		LocalInit(key_data, tag_size);
+		// a new SDP for a running call keeps the context (and its rollover counter)
+		if (!srtp_out)
+			LocalInit(key_data, tag_size);
 		return key_data;
 	}
 
@@ -389,6 +392,10 @@ class SRTPContext {
 	}
 
 	RemoteInit(key_data, tag_size = 32) {
+		var key_id = "$tag_size:$key_data";
+		if ((srtp_in) && (remote_key_data == key_id))
+			return true;
+		remote_key_data = key_id;
 		return Init(srtp_in, key_data, tag_size);
 	}
 
@@ -494,6 +501,8 @@ class SIPSession {
 
 	var Branch;
 	var NoForward;
+	// set when an incoming call was answered with 2xx
+	var accepted = false;
 
 	var MaxJitter;
 
@@ -618,6 +627,9 @@ class SIPSession {
 		var rtp_dtmf_type;
 		// sdp_in = msg.PayloadBlob;
 		var has_connection = false;
+		// media section being read ("" = session level)
+		var media = "";
+		var audio_port = 0;
 		var ice_fingerprint = "";
 		var ice_ufrag = "";
 		var ice_pwd = "";
@@ -631,14 +643,20 @@ class SIPSession {
 					remote_id = value arr[1];
 					break;
 				case "c=":
-					arr = StrSplit(SubStr(line, 2, length line), " ");
-					remote_host = arr[2];
-					has_connection = true;
+					if ((!media) || (media == "audio")) {
+						arr = StrSplit(SubStr(line, 2, length line), " ");
+						remote_host = arr[2];
+						has_connection = true;
+					}
 					break;
 				case "m=":
 					arr = StrSplit(SubStr(line, 2, length line), " ");
-					if ((arr) && (ToLower(arr[0]) == "audio")) {
+					media = "other";
+					// a declined second audio stream (port 0) must not replace the one in use
+					if ((arr) && (ToLower(arr[0]) == "audio") && ((!audio_port) || (value arr[1]))) {
+						media = "audio";
 						remote_port = value arr[1];
+						audio_port = remote_port;
 						for (var j = 3; j < length arr; j ++){
 							var codec = value arr[j];
 							if ((codec == 0) || (codec == 8) || (codec == 18))
@@ -652,7 +670,7 @@ class SIPSession {
 					break;
 				case "a=":
 					var line_a = trim(SubStr(line, 2));
-					if (this.s.SRTP)
+					if ((this.s.SRTP) && (media != "other"))
 						this.ParseA(line_a);
 					if ((SubStr(line_a, 0, 6) == "rtpmap") && (Pos(line_a, "telephone-event/8000") > 0)) {
 						rtp_dtmf_type = value StrSplit(line_a, ":")[1];
@@ -798,6 +816,8 @@ class SIPSession {
 				this.write_timestamp = microseconds();
 				this.write_server = [ip, port];	
 			}
+			if ((code >= 200) && (code < 300))
+				this.accepted = true;
 			this.last_timestamp = microseconds();
 
 			UpdateTags();
@@ -1282,6 +1302,53 @@ class SIPSession {
 			res += "a=$extra\r\n";
 		// sdp_out = res;
 		return res;
+	}
+
+	// direction attribute of the audio stream; the media level overrides the session level
+	static AudioDirection(var payload) {
+		var direction = "";
+		var media = "";
+		for (var i = 0; i < length payload; i++) {
+			var line = payload[i];
+			var prefix = SubStr(line, 0, 2);
+			if (prefix == "m=")
+				media = ToLower(StrSplit(SubStr(line, 2), " ")[0]);
+			else
+			if ((prefix == "a=") && ((!media) || (media == "audio"))) {
+				var attribute = trim(SubStr(line, 2));
+				if ((attribute == "sendonly") || (attribute == "recvonly") || (attribute == "inactive") || (attribute == "sendrecv"))
+					direction = attribute;
+			}
+		}
+		return direction;
+	}
+
+	// SDP for the 200 OK of a re-INVITE or UPDATE: the answer to the offer in msg,
+	// or our offer if msg has no SDP
+	GetAnswerSDP(msg) {
+		if (rtc_channel)
+			return this.GetSDP();
+
+		// only the codec already in use
+		var codec = 48;
+		if (remote_type >= 0)
+			codec = remote_type;
+
+		var direction = "";
+		if (msg.Payload)
+			direction = SIPSession::AudioDirection(msg.Payload);
+
+		var answer_direction = "";
+		if (direction == "sendonly")
+			answer_direction = "recvonly";
+		else
+		if (direction == "recvonly")
+			answer_direction = "sendonly";
+		else
+		if (direction == "inactive")
+			answer_direction = "inactive";
+
+		return this.GetSDP(codec, answer_direction);
 	}
 
 	finalize() {
@@ -3385,7 +3452,7 @@ class SIPStack {
 		return null;
 	}
 
-	CreateSession(msg, ip, port, check_branch = false, var ref_session = null, var is_reinvite = false) {
+	CreateSession(msg, ip, port, check_branch = false, var ref_session = null, var is_reinvite = false, in_dialog = false) {
 		var id = msg.Headers["call-id"];
 		is_reinvite = false;
 		if (id) {
@@ -3393,9 +3460,13 @@ class SIPStack {
 			var branch = this.ParseBranch(msg);
 			if (parent_session) {
 				if ((check_branch) && (branch)) {
-					if ((parent_session.callStatus >= 180) && (parent_session.callStatus < 300)) {
+					// incoming calls keep callStatus 0: they are recognised by accepted + the To tag
+					if (((parent_session.callStatus >= 180) && (parent_session.callStatus < 300)) || ((parent_session.accepted) && (in_dialog))) {
 						is_reinvite = true;
 						parent_session.Branch = branch;
+						// a re-INVITE may move the remote target used by our BYE
+						if ((!parent_session.is_invite) && (parent_session.msg) && (IsSet(msg.Headers, "contact")))
+							parent_session.msg.Headers["contact"] = msg.Headers["contact"];
 						parent_session.UpdateMedia(msg, ip, port);
 						return parent_session;
 					}
@@ -4344,9 +4415,13 @@ class SIPStack {
 			switch (msg.Method) {
 				case "INVITE":
 					use_socket = null;
+					// must be read before EnsureTag adds one
+					var in_dialog = false;
+					if (SIPSession::GetTag(msg.Headers["to"]))
+						in_dialog = true;
 					SIPSession::EnsureTag(msg.Headers["from"]);
 					SIPSession::EnsureTag(msg.Headers["to"]);
-					var sess = this.CreateSession(msg, ip, port, true, var ref_session, var is_reinvite);
+					var sess = this.CreateSession(msg, ip, port, true, var ref_session, var is_reinvite, in_dialog);
 					var invite_code = 100;
 					if (is_reinvite)
 						invite_code = 200;
@@ -4359,10 +4434,14 @@ class SIPStack {
 							}
 						}
 
+						// the 200 of a re-INVITE must carry SDP
+						var answer = "";
+						if (is_reinvite)
+							answer = sess.GetAnswerSDP(msg);
 						if (non_routable)
-							this.ResponseUDP(invite_code, msg, msg.Headers["from"], "", "", 70, null, "", sess.ip, sess.port);
+							this.ResponseUDP(invite_code, msg, msg.Headers["from"], answer, "application/sdp", 70, null, "", sess.ip, sess.port);
 						else
-							this.ResponseUDP(invite_code, msg, msg.Headers["from"]);
+							this.ResponseUDP(invite_code, msg, msg.Headers["from"], answer);
 					} else {
 						echo "Cannot create session (session/branch already exists?)\n";
 						if ((ref_session) && (ref_session.ip == ip) && (ref_session.port == port)) {
@@ -4476,6 +4555,9 @@ class SIPStack {
 					if (sess) {
 						sess.write_timestamp = 0;
 						delete sess.write_server;
+						// SDP here answers an offer sent in our 200
+						if (msg.Payload)
+							sess.UpdateMedia(msg, ip, port);
 					}
 					break;
 				case "MESSAGE":
@@ -4555,11 +4637,16 @@ class SIPStack {
 						this.ResponseUDP(200, msg, msg.Headers["from"], "", "", 70, extra_headers);
 					break;
 				case "UPDATE":
-					if (this.UpdateSession(msg, ip, port)) {
+					var update_session = this.UpdateSession(msg, ip, port);
+					if (update_session) {
+						// an UPDATE with an offer needs the answer; a plain refresh has no body
+						var update_answer = "";
+						if (msg.Payload)
+							update_answer = update_session.GetAnswerSDP(msg);
 						if (non_routable)
-							this.ResponseUDP(200, msg, msg.Headers["from"], "", "", 70, null, "", ip, port);
+							this.ResponseUDP(200, msg, msg.Headers["from"], update_answer, "application/sdp", 70, null, "", ip, port);
 						else
-							this.ResponseUDP(200, msg, msg.Headers["from"]);
+							this.ResponseUDP(200, msg, msg.Headers["from"], update_answer);
 					} else {
 						echo "UPDATE on invalid session\n";
 						if (non_routable)

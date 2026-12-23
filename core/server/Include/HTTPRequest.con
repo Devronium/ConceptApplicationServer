@@ -21,6 +21,10 @@ class HTTPRequest {
 
 	public var OnResponse;
 	public var UserData;
+	// https: set to false before request() to accept a self-signed certificate
+	public var VerifyCertificate = true;
+	// https: PEM file with the trusted authorities; empty means the system list
+	public var CAFile = "";
 
 	HTTPRequest(string url) {
 		url = this.parseurl(url);
@@ -131,7 +135,12 @@ class HTTPRequest {
 		this.chunk_buffer_pos = 0;
 		this.chunked = false;
 		if (!connected) {
-			if (socket.Connect(url["host"], url["port"])) {
+			if (classof socket == "TLSESocket") {
+				socket.VerifyCertificate = VerifyCertificate;
+				socket.CAFile = CAFile;
+			}
+			// TLSESocket returns 0 or -1 when the handshake fails
+			if (socket.Connect(url["host"], url["port"]) > 0) {
 				connected = true;
 			}
 		}
@@ -179,11 +188,16 @@ class HTTPRequest {
 		var done = !chunked;
 		while (pending(maxtimeout)) {
 			try {
-				buffer += socket.Read();
+				var chunk = socket.Read();
+				if ((!chunk) && (classof socket != "TLSESocket")) {
+					// readable but no data: the server closed the connection
+					exc = "connection closed";
+				}
+				buffer += chunk;
 			} catch (exc) {
-				done = true;
-				this.close();
 			}
+			if (exc)
+				this.close();
 			if (!headersreceived) {
 				var header_pos = Pos(buffer, "\r\n\r\n");
 				if (header_pos > 0) {
@@ -223,8 +237,8 @@ class HTTPRequest {
 						}
 					}
 					buffer = SubStr(buffer, header_pos + 3);
+					headersreceived = true;
 				}
-				headersreceived = true;
 			}
 			if (chunked) {
 				var tmp = "";
@@ -257,10 +271,8 @@ class HTTPRequest {
 			if ((headersreceived) && (((content_length >= 0) && (length buffer >= content_length)) || ((chunked) && (done)))) {
 				break;
 			}
-			if (exc) {
-				this.close();
+			if (exc)
 				break;
-			}
 		}
 		if ((OnResponse) && (headersreceived) && (((content_length >= 0) && (length buffer >= content_length)) || ((content_length < 0) && (done))))
 			OnResponse(this);

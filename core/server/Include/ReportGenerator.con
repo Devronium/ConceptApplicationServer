@@ -93,7 +93,7 @@ class ReportGenerator {
 	}
 
 	static safeCSV(k, separator) {
-		if ((Pos(k, separator) > 0) || (Pos(k, "\n") > 0)) {
+		if ((Pos(k, separator) > 0) || (Pos(k, '"') > 0) || (Pos(k, "\n") > 0) || (Pos(k, "\r") > 0)) {
 			k = StrReplace(k, '"', '""');
 			k = "\"" + k + "\"";
 		}
@@ -260,7 +260,7 @@ class ReportGenerator {
 			}
 			for (i = 0; i < length all_keys; i++) {
 				k = ReportGenerator::safeCSV(all_keys[i], separator);
-				if (csv)
+				if (i)
 					csv += separator;
 				csv +=  k;
 			}
@@ -274,7 +274,8 @@ class ReportGenerator {
 					var line = "";
 					for (j = 0; j < length all_keys; j++) {
 						k = all_keys[j];
-						if (line)
+						// every column gets a separator, even if the previous values are empty
+						if (j)
 							line += separator;
 						if (IsSet(obj, k)) {
 							var v = obj[k];
@@ -288,8 +289,7 @@ class ReportGenerator {
 							}
 						}
 					}
-					if (line)
-						csv += line + line_ending;
+					csv += line + line_ending;
 				}
 			}
 		}

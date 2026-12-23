@@ -152,6 +152,10 @@ class InvertedIndex {
 	}
 
 	loadDocument(key, var document, doc_info = "", lang = "en") {
+		// loading the same key again replaces the document
+		if ((key) && (IsSet(documents, key)))
+			this.deleteDocument(key, false);
+
 		var words = this.extractWords(document, lang, var word_count);
 		if ((!words) || (!word_count))
 			return 0;
@@ -182,6 +186,9 @@ class InvertedIndex {
 
 		avgdl_sum += document_length;
 		avgdl = avgdl_sum / length documents;
+		// computed again on the next search (when useBM25 is false)
+		if (words_frequency)
+			words_frequency = [ ];
 
 		return length words;
 	}
@@ -236,8 +243,15 @@ class InvertedIndex {
 		for (var i = 0; i < length words; i ++) {
 			var k = keys[i];
 
-			if ((!k) || (!IsSet(indexes, k)))
+			if (!k)
 				continue;
+
+			if (!IsSet(indexes, k)) {
+				// a required word that no document has
+				if (words[i] == "+")
+					return [ ];
+				continue;
+			}
 
 			switch (words[i]) {
 				case "+":

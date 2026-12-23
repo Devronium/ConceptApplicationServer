@@ -489,8 +489,19 @@ class IVR {
 		minute = arr["tm_min"];
 	}
 
+	// quotes a file name, so that the shell takes it as plain text
+	static ShellQuote(val) {
+		if (_getenv("COMSPEC")) {
+			// cmd.exe expands %VAR% even inside quotes, and has no escape for a quote
+			if ((Pos(val, "\"") > 0) || (Pos(val, "%") > 0))
+				throw "IVR: quotes and percent signs are not allowed in file names on Windows";
+			return "\"" + val + "\"";
+		}
+		return "'" + StrReplace(val, "'", "'\\''") + "'";
+	}
+
 	static PrepareAudio(directory = "./repository") {
-		var files = DirectoryList::ListByExt(directory + "/original", ["*"]);
+		var files = DirectoryList::ListByExt(directory + "/original/", ["*"]);
 		for (var i = 0; i < length files; i++) {
 			var file = files[i];
 			var file_no_ext = "";
@@ -507,8 +518,11 @@ class IVR {
 
 			_unlink("$directory/alaw/$file_no_ext.alaw");
 			_unlink("$directory/ulaw/$file_no_ext.ulaw");
-			_system("ffmpeg -loglevel error -i $directory/original/$file -ac 1 -ar 8000 -f s8 -acodec pcm_alaw $directory/alaw/$file_no_ext.alaw");
-			_system("ffmpeg -loglevel error -i $directory/original/$file -ac 1 -ar 8000 -f s8 -acodec pcm_mulaw $directory/ulaw/$file_no_ext.ulaw");
+			var source = IVR::ShellQuote("$directory/original/$file");
+			var alaw = IVR::ShellQuote("$directory/alaw/$file_no_ext.alaw");
+			var ulaw = IVR::ShellQuote("$directory/ulaw/$file_no_ext.ulaw");
+			_system("ffmpeg -loglevel error -i $source -ac 1 -ar 8000 -f s8 -acodec pcm_alaw $alaw");
+			_system("ffmpeg -loglevel error -i $source -ac 1 -ar 8000 -f s8 -acodec pcm_mulaw $ulaw");
 		}
 	}
 

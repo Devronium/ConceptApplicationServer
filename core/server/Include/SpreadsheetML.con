@@ -93,13 +93,11 @@ class XMLTable {
 							data = SpreadsheetML::__xmlsafe(data);
 							break;
 						case "array":
-							if (length data > 1) {
-								var keys = GetKeys(data);
-								if ((keys) && (keys[0] == "=")) {
-									var formula = SpreadsheetML::__xmlsafe(data["="]);
-									xml += "   <ss:Cell$style ss:Formula=\"$formula\"/>";
-									continue;
-								}
+							// a formula is given as ["=" => "=..."]
+							if (IsSet(data, "=")) {
+								var formula = SpreadsheetML::__xmlsafe(data["="]);
+								xml += "   <ss:Cell$style ss:Formula=\"$formula\"/>\n";
+								continue;
 							}
 							// no break here
 						default:

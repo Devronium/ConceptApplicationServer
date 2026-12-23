@@ -14,22 +14,43 @@ define LIST_LEVELS	6
 define MAX_BLOCK_SIZE	0xFFF
 
 class SkipNode {
-	var next;
 	var key;
-	var next_list;
-	var prev_list;
+	var data;
 
-	SkipNode(key = null) {
+	SkipNode(key = null, data = 0) {
 		this.key = key;
+		this.data = data;
 	}
 }
 
+// The list is kept in memory. The file holds one record for every added key,
+// and Open() builds the list again from these records.
+//
+// The nodes are entries in flat arrays, not linked objects: a long chain of
+// objects would make the garbage collector recurse until the stack overflows.
 class SkipList extends File {
-	protected var first;
+	protected var[] keys;
+	protected var[] values;
+	// links[node * LIST_LEVELS + level] is the next node on that level, 0 for none
+	protected var[] links;
+	// number of used entries; entry 0 is the head of the list
+	protected var count = 0;
 
 	SkipList(name) {
 		super("ab+");
 		this.Name = name;
+		this.Clear();
+	}
+
+	protected Clear() {
+		keys = new [];
+		values = new [];
+		links = new [];
+		keys[0] = null;
+		values[0] = 0;
+		for (var i = 0; i < LIST_LEVELS; i++)
+			links[i] = 0;
+		count = 1;
 	}
 
 	ReadNode(offset) {
@@ -47,120 +68,125 @@ class SkipList extends File {
 			this.Seek(offset);
 		else
 			this.Seek(0, SEEK_END);
-		var obj = [node.key, 0, 0, 0, 0];
+		var obj = [node.key, node.data];
 		var buf = BinarizeObject(obj);
-		if (buf) {
+		if ((buf) && (length buf <= 0xFFFF)) {
 			this.Write(toubin(htons(length buf), 16) + buf);
+			this.Flush();
 			return true;
 		}
 		return false;
+	}
+
+	// the last node on level 0 having a key smaller than key; path gets one for each level
+	protected FindPrevious(key, var path = null) {
+		path = new [];
+		var node = 0;
+		for (var i = LIST_LEVELS - 1; i >= 0; i--) {
+			var next = links[node * LIST_LEVELS + i];
+			while ((next) && (keys[next] < key)) {
+				node = next;
+				next = links[node * LIST_LEVELS + i];
+			}
+			path[i] = node;
+		}
+		return node;
+	}
+
+	protected Insert(key, data) {
+		this.FindPrevious(key, var path);
+
+		var node = count;
+		count++;
+		keys[node] = key;
+		values[node] = data;
+
+		var levels = 1;
+		while ((levels < LIST_LEVELS) && (RandomInteger(0, 1)))
+			levels++;
+
+		for (var i = 0; i < LIST_LEVELS; i++) {
+			if (i < levels) {
+				var previous = path[i] * LIST_LEVELS + i;
+				links[node * LIST_LEVELS + i] = links[previous];
+				links[previous] = node;
+			} else
+				links[node * LIST_LEVELS + i] = 0;
+		}
 	}
 
 	override Open;
 	Open() {
-		if (File::Open()) {
-			this.ReadNode(0);
+		if (!File::Open())
+			return false;
+
+		this.Clear();
+		var offset = 0;
+		var size = this.Size;
+		var last_old_key;
+		var has_old_key = false;
+		while (offset + 2 <= size) {
+			this.Seek(offset);
+			this.Read(var header, 2);
+			var record_size = ntohs(tounumber(header, 16));
+			if (offset + 2 + record_size > size)
+				break;
+
+			var obj = this.ReadNode(offset);
+			if (typeof obj != "array")
+				throw "SkipList: invalid record at offset $offset";
+
+			// the old format wrote the same key once for every level, and no data
+			if (length obj == 5) {
+				if ((!has_old_key) || (last_old_key != obj[0]))
+					this.Insert(obj[0], 0);
+				last_old_key = obj[0];
+				has_old_key = true;
+			} else {
+				this.Insert(obj[0], obj[1]);
+				has_old_key = false;
+			}
+
+			offset += 2 + record_size;
+		}
+		// remove a record that was only partially written
+		if (offset < size)
+			this.Truncate(offset);
+		this.Seek(0, SEEK_END);
+		return true;
+	}
+
+	Add(key, number data) {
+		var node = new SkipNode(key, data);
+		if (!this.WriteNode(node))
+			return false;
+		this.Insert(key, data);
+		return true;
+	}
+
+	// finds the data last added with this key
+	Get(key, var data = 0) {
+		var next = links[this.FindPrevious(key) * LIST_LEVELS];
+		if ((next) && (keys[next] == key)) {
+			data = values[next];
 			return true;
 		}
 		return false;
 	}
 
-	Add(key, number data) {
-		if (first) {
-			var list = first;
-			var last_list;
-			var level = 0;
-			var[] trace;
-			var index = 0;
-			var before = false;
-			var last_last_list;
-			do {
-				last_last_list = last_list;
-				last_list = list;
-				if (key <= list.key) {
-					if (!last_last_list)
-						break;
-					last_list = last_last_list;
-					while (last_list.next_list) {
-						last_list = last_list.next_list;
-						level++;
-					}
-					before = true;
-					break;
-				} else {
-					list = list.next;
-					index++;
-				}
-
-				if (!list) {
-					trace[length trace] = last_list;
-					list = last_list.next_list;
-					if (list)
-						level++;
-				}
-			} while (list);
-
-			level = LIST_LEVELS - 1;
-			var prec_node;
-			do {
-				var node = new SkipNode(key);
-				node.next = last_list.next;
-				last_list.next = node;
-				node.next_list = prec_node;
-				if (prec_node)
-					prec_node.prev_list = node;
-
-				prec_node = node;
-				this.WriteNode(node);
-				level--;
-				if (level < 0)
-					break;
-				if (before)
-					last_list = last_list.prev_list;
-				else
-					last_list = trace[level];
-
-				if (!last_list)
-					break;
-			} while (RandomInteger(0,1));
-		} else {
-			var prev_node;
-			for (var i = 0; i < LIST_LEVELS; i++) {
-				node = new SkipNode(key);
-				if (!first)
-					first = node;
-				if (prev_node)
-					prev_node.next_list = node;
-				node.prev_list = prev_node;
-				prev_node = node;
-			}
-			this.WriteNode(first);
-		}
-	}
-
 	Print(level = 0) {
-		var list = first;
-		var step = level;
-		while (step > 0) {
-			if (!list)
-				return;
-			list = list.next_list;
-			step--;
-		}
+		if ((level < 0) || (level >= LIST_LEVELS))
+			return;
+		var node = links[level];
 		echo "\nLEVEL: $level\n";
 		var idx = 0;
-		while (list) {
+		while (node) {
 			echo "$idx.KEY: ";
-			echo list.key;
+			echo keys[node];
 			echo "\n";
-			list = list.next;
+			node = links[node * LIST_LEVELS + level];
 			idx++;
 		}
 		echo "==============\n";
-	}
-
-	finalize() {
-		first = null;
-		CheckReachability();
 	}
 }

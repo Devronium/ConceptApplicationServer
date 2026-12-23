@@ -18,42 +18,91 @@ class MDParser {
 		return false;
 	}
 
+	private static escape(str) {
+		str = StrReplace(str, "&", "&amp;");
+		str = StrReplace(str, "<", "&lt;");
+		str = StrReplace(str, ">", "&gt;");
+		str = StrReplace(str, "\"", "&quot;");
+		return StrReplace(str, "'", "&#39;");
+	}
+
+	// the position of the bracket closing the one at start, or -1
+	private static closing(line, start, open_char, close_char) {
+		var level = 0;
+		var len = length line;
+		for (var i = start; i < len; i++) {
+			var c = line[i];
+			if (c == open_char)
+				level++;
+			else
+			if (c == close_char) {
+				level--;
+				if (!level)
+					return i;
+			}
+		}
+		return -1;
+	}
+
+	// replaces the links that would run a script
+	private static safeURL(url, is_link) {
+		var compact = "";
+		var len = length url;
+		for (var i = 0; i < len; i++) {
+			var c = url[i];
+			if (ord(c) > 32)
+				compact += c;
+		}
+		compact = ToLower(compact);
+		if ((Pos(compact, "javascript:") == 1) || (Pos(compact, "vbscript:") == 1) || ((is_link) && (Pos(compact, "data:") == 1)))
+			return "#";
+		return MDParser::escape(url);
+	}
+
 	private static _do(var line, is_list = false) {
 		line = trim(line);
 		var line2 = "";
 		var[] modifiers;
 		for (var i = 0; i < length line; i ++) {
-			if ((line[i] + line[i + 1] == "![") || (line[i] == "[")) {
-				var is_link = false;
-				if (line[i] == "[")
-					is_link = true;
-				var alt = "";
-				var url = "";
-				var in_alt = true;
-				var in_url = false;
-				while (i ++ < length line) {
-					var ch = line[i];
-					if (ch == "]")
-						in_alt = false;
-					else
-					if (ch == "(")
-						in_url = true;
-					else
-					if (ch == ")") {
-						break;
-					} else
-					if (in_alt)
-						alt += ch;
-					else
-					if (in_url)
-						url += ch;
+			// only a complete [text](url) or ![text](url) is a link or an image
+			if ((!modifiers["code"]) && ((line[i] == "[") || ((line[i] == "!") && (line[i + 1] == "[")))) {
+				var is_link = true;
+				var alt_start = i;
+				if (line[i] == "!") {
+					is_link = false;
+					alt_start = i + 1;
 				}
-				url = StrSplit(url, " ")[0];
-				if (is_link)
-					line2 += "<a href=\"$url\" title=\"$alt\">$alt</a>\n";
-				else
-					line2 += "<img alt=\"$alt\" src=\"$url\"/>\n";
-				continue;
+				var alt_end = MDParser::closing(line, alt_start, "[", "]");
+				if ((alt_end > 0) && (line[alt_end + 1] == "(")) {
+					var url_end = MDParser::closing(line, alt_end + 1, "(", ")");
+					if (url_end > 0) {
+						var alt = "";
+						if (alt_end > alt_start + 1)
+							alt = SubStr(line, alt_start + 1, alt_end - alt_start - 1);
+						var url = "";
+						// the url ends at the first space, a title may follow
+						var target = "";
+						if (url_end > alt_end + 2)
+							target = trim(SubStr(line, alt_end + 2, url_end - alt_end - 2));
+						for (var u = 0; u < length target; u++) {
+							if ((target[u] == " ") || (target[u] == "\t"))
+								break;
+							url += target[u];
+						}
+						url = MDParser::safeURL(url, is_link);
+						var title = MDParser::escape(alt);
+						if (is_link) {
+							// an image used as the text of a link
+							var body = alt;
+							if (Pos(alt, "![") == 1)
+								body = MDParser::_do(alt);
+							line2 += "<a href=\"$url\" title=\"$title\">$body</a>\n";
+						} else
+							line2 += "<img alt=\"$title\" src=\"$url\"/>\n";
+						i = url_end;
+						continue;
+					}
+				}
 			}
 			switch (line[i]) {
 				case '`':
@@ -102,7 +151,10 @@ class MDParser {
 						break;
 					}
 				default:
-					line2 += line[i];
+					var c = line[i];
+					if (modifiers["code"])
+						c = MDParser::escape(c);
+					line2 += c;
 			}
 		}
 		var keys = GetKeys(modifiers);
@@ -223,7 +275,7 @@ class MDParser {
 				}
 			} else 
 			if (code) {
-				html += line_orig + "\n";
+				html += MDParser::escape(line_orig) + "\n";
 			} else {
 				if (line) {
 					if (paragraph) {

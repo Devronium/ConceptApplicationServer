@@ -662,14 +662,17 @@ class BM25 extends BagOfWords {
 			if (key) {
 				for (var j = 0; j < length documents; j++) {
 					var document = documents[j];
-					if (document) {
-						docs++;
-						if (IsSet(document, key))
-							documents_qi[key]++;
-						sum += length document;
-						docs++;
-					}
+					if ((document) && (IsSet(document, key)))
+						documents_qi[key]++;
 				}
+			}
+		}
+		// every document counts once, with its length measured as in score()
+		for (var j2 = 0; j2 < length documents; j2++) {
+			var doc = documents[j2];
+			if (doc) {
+				docs++;
+				sum += BM25::doclen(doc);
 			}
 		}
 		if (docs)
