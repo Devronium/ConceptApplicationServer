@@ -321,10 +321,13 @@ INTEGER GetClassMember(void *CLASS_PTR, const char *class_member_name, INTEGER *
                     ((struct CompiledClass *)CLASS_PTR)->LINKS --;
                     int result = -1;
                     if (VarDATA) {
-                        if (!VarDATA->LINKS)
+                        char floating = !VarDATA->LINKS;
+                        if (floating)
                             VarDATA->LINKS = 1;
                         result = GetVariable(VarDATA, TYPE, STRING_VALUE, NUMBER_VALUE);
-                        FREE_VARIABLE(VarDATA, STACK_TRACE);
+                        if (floating) {
+                            FREE_VARIABLE(VarDATA, STACK_TRACE);
+                        }
                     }
                     if (THROW_DATA) {
                         FREE_VARIABLE(THROW_DATA, STACK_TRACE);
@@ -2650,6 +2653,11 @@ INTEGER Invoke(INTEGER INVOKE_TYPE, ...) {
                 // sandbox can only be set
                 struct PromiseData *pdata = pif->GetPromise(ID);
                 if (pdata) {
+                    // work on a copy and release the slot first: the resumed code may await
+                    // again, which can move the promise table or resolve this promise once more
+                    struct PromiseData suspended = *pdata;
+                    pif->ResolvePromise(pdata);
+                    pdata = &suspended;
                     SCStack *STACK_TRACE = NULL;
     #ifndef SIMPLE_MULTI_THREADING
                     if (pif) {
@@ -2685,7 +2693,6 @@ INTEGER Invoke(INTEGER INVOKE_TYPE, ...) {
                         pif->RunTimeError(1319, ERR1319, NULL, (ClassMember *)pdata->CM, STACK_TRACE);
                         FREE_VARIABLE(EXCEPTION, STACK_TRACE);
                     }
-                    pif->ResolvePromise(pdata);
 
                     return INVOKE_SUCCESS;
                 }

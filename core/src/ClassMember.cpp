@@ -356,6 +356,10 @@ VariableDATA *ClassMember::Execute(void *PIF, intptr_t CONCEPT_CLASS_ID, struct 
         if (CONTEXT)
             STACK_TRACE.len = ((struct Optimizer *)OPTIMIZER)->dataCount;
 
+        // the frame is no longer in the promise table, keep it visible to the collector
+        if (!PREV)
+            AddGCRoot(PIF, &STACK_TRACE);
+
         goto promise_resolve;
     }
 
@@ -557,6 +561,7 @@ promise_resolve:
             RESULT = USE_RESULT;
             RESULT->LINKS++;
         }
+        // suspended: the context now belongs to the promise table, don't destroy it
         if (pdata)
             goto promise_await;
 #if defined(POOL_BLOCK_ALLOC) && defined(POOL_STACK) && (!defined(SIMPLE_MULTI_THREADING))
@@ -583,6 +588,7 @@ promise_resolve:
 #endif
         ConceptInterpreter_DestroyEnviroment((struct ConceptInterpreter *)INTERPRETER, (PIFAlizator *)PIF, CONTEXT, &STACK_TRACE, is_main);
     }
+promise_await:
     if (!PREV) {
         STACK_TRACE.len = 0;
 #ifdef POOL_STACK
@@ -609,7 +615,6 @@ promise_resolve:
     if (RESULT) {
         RESULT->LINKS--;
     }
-promise_await:
     return RESULT;
 }
 

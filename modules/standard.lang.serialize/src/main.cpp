@@ -128,6 +128,9 @@ typedef struct {
     std::vector<char> BACK_TYPES;
 #endif
     int        BACK_REF_COUNT;
+    // variables that received an object or array while unbinarizing
+    std::set<void *> decoded;
+    char       unknown_members;
     void       *top_variable;
     AnsiString full_error;
     xmlDocPtr  doc;
@@ -146,7 +149,31 @@ typedef struct {
     int        increment;
     int        filter_set;
     int        no_defaults;
+    // objects and arrays currently being written (simple XML mode has no cyclic references)
+    std::set<void *> PARENTS;
 } RefContainer;
+
+class ParentGuard {
+    RefContainer *rc;
+    void         *data;
+
+public:
+    char cycle;
+
+    ParentGuard(RefContainer *rc, void *data, char enabled) : rc(rc), data(NULL), cycle(0) {
+        if (enabled) {
+            if (rc->PARENTS.insert(data).second)
+                this->data = data;
+            else
+                this->cycle = 1;
+        }
+    }
+
+    ~ParentGuard() {
+        if (data)
+            rc->PARENTS.erase(data);
+    }
+};
 
 INVOKE_CALL LocalInvoker;
 
@@ -329,6 +356,11 @@ void SerializeArray(RefContainer *rc, void *pData, void *arr_id, XML_NODE_REF pa
         }
     }
 
+
+    // a structure that contains itself would recurse until the stack overflows
+    ParentGuard guard(rc, arr_id, (!rc->is_buffer) && (is_simple));
+    if (guard.cycle)
+        return;
 
     DEBUG2("           array", arr_id);
     int count = LocalInvoker(INVOKE_GET_ARRAY_COUNT, pData);
@@ -581,6 +613,10 @@ void Serialize(RefContainer *rc, void *pData, XML_NODE_REF parent, char is_simpl
         }
     }
 
+    ParentGuard guard(rc, pData, (!rc->is_buffer) && (is_simple));
+    if (guard.cycle)
+        return;
+
     DEBUG("Getting members count, classname");
     int members_count = LocalInvoker(INVOKE_GET_SERIAL_CLASS, pData, (int)0, &class_name, (char **)0, (char *)0, (char *)0, (char *)0, (char **)0, (NUMBER *)0, (char *)0, (char *)0);
     DEBUG("... success");
@@ -720,6 +756,7 @@ CONCEPT_DLL_API CONCEPT_SerializeObject CONCEPT_API_PARAMETERS {
 
     RefContainer *rc = new RefContainer();
     rc->BACK_REF_COUNT = 0;
+    rc->unknown_members = 0;
     rc->top_variable   = NULL;
     rc->is_buffer      = 0;
     rc->err_ser        = 0;
@@ -1113,6 +1150,7 @@ CONCEPT_DLL_API CONCEPT_UnSerializeObject CONCEPT_API_PARAMETERS {
     RefContainer *rc = new RefContainer();
     rc->err_ser        = 0;
     rc->BACK_REF_COUNT = 0;
+    rc->unknown_members = 0;
     rc->top_variable   = RESULT;
     rc->no_defaults    = 0;
 #ifdef WITH_LIBXML2
@@ -1452,6 +1490,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(ToXML, 1, 3)
 
     RefContainer *rc = new RefContainer();
     rc->BACK_REF_COUNT = 0;
+    rc->unknown_members = 0;
     rc->top_variable   = NULL;
     rc->is_buffer      = 0;
     rc->err_ser        = 0;
@@ -1850,6 +1889,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(ToArray, 1, 3)
 
     RefContainer *rc = new RefContainer();
     rc->BACK_REF_COUNT = 0;
+    rc->unknown_members = 0;
     rc->top_variable   = NULL;
     rc->is_buffer      = 0;
     rc->err_ser        = 0;
@@ -1900,11 +1940,9 @@ int bin_write(RefContainer *rc, char *data, int d_size, int write_increment) {
 }
 
 //---------------------------------------------------------------------------
-char *bin_read(RefContainer *rc, int d_size) {
-    if (d_size <= 0)
-        return NULL;
-
-    if (rc->offset + d_size > rc->size)
+char *bin_read(RefContainer *rc, uint64_t d_size) {
+    // unsigned 64 bit compare: a size read from the stream must not be truncated or overflow
+    if ((!d_size) || (rc->offset >= rc->size) || (d_size > (uint64_t)(rc->size - rc->offset)))
         return NULL;
 
     char *res = rc->buf + rc->offset;
@@ -2052,6 +2090,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(BinarizeObject, 1, 3)
     RefContainer rc_stack;
     RefContainer *rc = &rc_stack; // = new RefContainer();
     rc->BACK_REF_COUNT = 0;
+    rc->unknown_members = 0;
     rc->top_variable   = NULL;
     rc->buf            = 0;
     rc->size           = 0;
@@ -2109,13 +2148,57 @@ int FilterContains(RefContainer *rc, AnsiString *name) {
     return 1;
 }
 
-int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 0) {
+//---------------------------------------------------------------------------
+// maximum nesting level accepted by UnBinarizeObject (protects the stack)
+#define MAX_BIN_DEPTH    20000
+
+static int BinError(RefContainer *rc, const char *message) {
+    rc->full_error = (char *)message;
+    rc->err_ser    = (void *)rc->full_error.c_str();
+    return -1;
+}
+
+// a back reference is valid only if it points to an object or array already decoded
+static int DoBackReference(RefContainer *rc, void *OwnerPTR, int ref_id) {
+    // ref_id is negative here
+    if ((ref_id < -MAX_OBJECTS) || (!OwnerPTR))
+        return BinError(rc, "Invalid serialized data (reference)");
+    int index = -ref_id - 1;
+#ifndef NO_VECTORS
+    if ((index >= (int)rc->BACK_REFERENCES.size()) || (index >= (int)rc->BACK_TYPES.size()) || (!rc->BACK_REFERENCES[index])) {
+        // may be legitimate: the referenced value was skipped (member filter or unknown member)
+        if ((rc->filters) || (rc->unknown_members))
+            return 1;
+        return BinError(rc, "Invalid serialized data (reference)");
+    }
+#endif
+    LocalInvoker(INVOKE_SET_VARIABLE_WITH_GC, OwnerPTR, (INTEGER)rc->BACK_TYPES[index], rc->BACK_REFERENCES[index], (NUMBER)0);
+    return 1;
+}
+
+int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 0, int depth = 0) {
     int type;
 
+    if (depth > MAX_BIN_DEPTH)
+        return BinError(rc, "Invalid serialized data (nesting too deep)");
+
     do {
+        if (rc->offset >= rc->size)
+            return BinError(rc, "Invalid serialized data (truncated)");
         type = bin_read_char(rc);
         // padding ?
     } while (type == 0x01);
+
+    if (!dry_run) {
+        if (!OwnerPTR)
+            return BinError(rc, "Invalid serialized data");
+        // damaged data may write twice to the same variable: an object or array already
+        // decoded must not be released, a later reference could point into it
+        if ((depth) && (rc->decoded.count(OwnerPTR)))
+            return BinError(rc, "Invalid serialized data (duplicate key)");
+        if ((type == VARIABLE_CLASS) || (type == VARIABLE_ARRAY))
+            rc->decoded.insert(OwnerPTR);
+    }
     char       *temp = NULL;
     AnsiString buf;
     uint64_t   size   = 0;
@@ -2127,6 +2210,8 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
     switch (type) {
         case VARIABLE_STRING:
             size = bin_read_size(rc);
+            if (size > (uint64_t)(rc->size - rc->offset))
+                return BinError(rc, "Invalid serialized data (truncated)");
             if (dry_run) {
                 // skip it
                 bin_read(rc, size);
@@ -2152,11 +2237,8 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
             ref_id = bin_read_int(rc);
             if (ref_id < 0) {
                 if (!dry_run) {
-                    ref_id *= -1;
-                    if ((ref_id > 0) && (ref_id <= MAX_OBJECTS)) {
-                        ref_id--;
-                        LocalInvoker(INVOKE_SET_VARIABLE_WITH_GC, OwnerPTR, (INTEGER)rc->BACK_TYPES[ref_id], rc->BACK_REFERENCES[ref_id], (NUMBER)0);
-                    }
+                    if (DoBackReference(rc, OwnerPTR, ref_id) == -1)
+                        return -1;
                 }
             } else {
                 size = bin_read_size(rc);
@@ -2195,9 +2277,10 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
                         rc->BACK_REFERENCES[ref_id] = str;
                         rc->BACK_TYPES[ref_id] = VARIABLE_CLASS;
 #endif
+                        rc->BACK_CACHE[(void *)str] = ref_id;
                     }
                 }
-                int msize = 0;
+                uint64_t msize = 0;
                 do {
                     msize = bin_read_size(rc);
                     if (msize > 0) {
@@ -2208,6 +2291,7 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
                         if (!dry_run) {
                             buf.LoadBuffer(temp, msize);
                             if ((!rc->filters) || (FilterContains(rc, &buf))) {
+                                handler = NULL;
                                 if (!IS_OK(LocalInvoker(INVOKE_GET_CLASS_VARIABLE, OwnerPTR, (char *)buf.c_str(), &handler))) {
                                     rc->full_error = (char *)"Error in member serialization. Member not defined ?";
                                     rc->err_ser    = (void *)rc->full_error.c_str();
@@ -2215,12 +2299,17 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
                                 }
                                 if (rc->filters)
                                     ref_dry_run = 0;
+                                // the class has no such member (anymore): skip the value
+                                if (!handler) {
+                                    ref_dry_run         = 1;
+                                    rc->unknown_members = 1;
+                                }
                             } else
                                 ref_dry_run = 1;
                         }
-                        if (DoBin(rc, ConceptHandler, handler, ref_dry_run) == -1)
+                        if (DoBin(rc, ConceptHandler, handler, ref_dry_run, depth + 1) == -1)
                             return -1;
-                        if ((ref_dry_run) && (rc->filters_used >= rc->filters_count))
+                        if ((ref_dry_run) && (rc->filters) && (rc->filters_used >= rc->filters_count))
                             return -1;
                     }
                 } while (msize != 0);
@@ -2231,11 +2320,8 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
             ref_id = bin_read_int(rc);
             if (ref_id < 0) {
                 if (!dry_run) {
-                    ref_id *= -1;
-                    if ((ref_id > 0) && (ref_id <= MAX_OBJECTS)) {
-                        ref_id--;
-                        LocalInvoker(INVOKE_SET_VARIABLE_WITH_GC, OwnerPTR, (INTEGER)rc->BACK_TYPES[ref_id], rc->BACK_REFERENCES[ref_id], (NUMBER)0);
-                    }
+                    if (DoBackReference(rc, OwnerPTR, ref_id) == -1)
+                        return -1;
                 }
             } else {
                 if (!dry_run) {
@@ -2262,12 +2348,19 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
                         rc->BACK_REFERENCES[ref_id] = str;
                         rc->BACK_TYPES[ref_id] = VARIABLE_ARRAY;
 #endif
+                        rc->BACK_CACHE[(void *)str] = ref_id;
                     }
                 }
                 size = bin_read_size(rc);
+                // every element needs at least two bytes (key size and type)
+                if (size > (uint64_t)(rc->size - rc->offset))
+                    return BinError(rc, "Invalid serialized data (truncated)");
                 for (int i = 0; i < (int)size; i++) {
+                    if (rc->offset >= rc->size)
+                        return BinError(rc, "Invalid serialized data (truncated)");
                     uint64_t key_size = bin_read_size(rc);
                     ref_dry_run = dry_run;
+                    handler = NULL;
                     if (key_size) {
                         temp = bin_read(rc, key_size);
                         if (!temp)
@@ -2297,7 +2390,7 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
                             } else
                                 ref_dry_run = 1;
                         }
-                        if (DoBin(rc, ConceptHandler, handler, ref_dry_run) == -1)
+                        if (DoBin(rc, ConceptHandler, handler, ref_dry_run, depth + 1) == -1)
                             return -1;
                     } else {
                         if (rc->filters)
@@ -2305,10 +2398,10 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
 
                         if (!ref_dry_run)
                             LocalInvoker(INVOKE_ARRAY_VARIABLE, OwnerPTR, i, &handler);
-                        if (DoBin(rc, ConceptHandler, handler, ref_dry_run) == -1)
+                        if (DoBin(rc, ConceptHandler, handler, ref_dry_run, depth + 1) == -1)
                             return -1;
                     }
-                    if ((ref_dry_run) && (rc->filters_used >= rc->filters_count))
+                    if ((ref_dry_run) && (rc->filters) && (rc->filters_used >= rc->filters_count))
                         return -1;
                 }
             }
@@ -2374,6 +2467,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(UnBinarizeObject, 1, 4)
     RefContainer rc_stack;
     RefContainer *rc = &rc_stack; // = new RefContainer();
     rc->BACK_REF_COUNT = 0;
+    rc->unknown_members = 0;
     rc->top_variable   = RESULT;
     rc->doc            = NULL;
     rc->buf            = PARAM(0) + offset;

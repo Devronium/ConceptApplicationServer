@@ -1087,6 +1087,9 @@ int CheckReachability(void *PIF, bool skip_top) {
         for (INTEGER i = 0; i < ((PIFAlizator *)PIF)->PromisesAllocated; i ++) {
             struct PromiseData *pdata = &((PIFAlizator *)PIF)->Promises[i];
             if (pdata->ID) {
+                CompiledClass *promise = (struct CompiledClass *)pdata->ID;
+                if ((promise->reachable & 0x03) != reach_id_flag)
+                    MarkRecursiveClass(PIF, promise, reach_id_flag, promise->reachable & 0x1C);
                 for (INTEGER j = 0; j < ((Optimizer *)((ClassMember *)pdata->CM)->OPTIMIZER)->dataCount; j ++) {
                     VariableDATA *Var = pdata->LOCAL_CONTEXT[j];
                     if ((Var) && (Var->CLASS_DATA)) {

@@ -30,6 +30,7 @@ extern "C" {
 
     CONCEPT_FUNCTION(CreateWorker)
     CONCEPT_FUNCTION(CurrentWorker)
+    CONCEPT_FUNCTION(ThreadID)
     CONCEPT_FUNCTION(FreeWorker)
     CONCEPT_FUNCTION(AddWorkerData)
     CONCEPT_FUNCTION(AddWorkerDataAll)

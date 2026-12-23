@@ -464,7 +464,8 @@ struct Array *Array_Concat(struct Array *self, struct Array *array) {
     ARRAY_COUNT_TYPE count = array->COUNT;
 
     for (ARRAY_COUNT_TYPE i = 0; i < count; i++) {
-        Array_Add(self, Array_Get(array, i));
+        // Array_Get returns NULL for a hole (an element never accessed), create it first
+        Array_Add(self, Array_GetWithCreate(array, i));
     }
     return self;
 }
@@ -1096,7 +1097,7 @@ struct Array *Array_SortArrayElementsByKey(struct Array *self) {
     Array *newARRAY = new_Array(GET_ARRAY_PIF(self));
     Array_CleanIndex(self, true);
     for (ARRAY_COUNT_TYPE i = 0; i < self->KeysCount; i++) {
-        Array_Add(newARRAY, Array_Get(self, self->Keys [i].index));
+        Array_Add(newARRAY, Array_GetWithCreate(self, self->Keys [i].index));
         Array_AddKey(newARRAY, self->Keys [i].KEY, i);
     }
     return newARRAY;

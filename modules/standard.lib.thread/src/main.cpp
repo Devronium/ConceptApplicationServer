@@ -6,7 +6,6 @@
 #include "library.h"
 #ifdef _WIN32
  #include <windows.h>
- #include <pthread.h>
 #else
  #include <pthread.h>
  #include <unistd.h>
@@ -50,6 +49,19 @@ struct WorkerContainer {
     AnsiString  class_name;
     AnsiString  data;
     INVOKE_CALL Invoke;
+    volatile int *finished;
+};
+
+// set when WorkerFunction ends, also when the thread is cancelled by KillThread
+struct WorkerFinished {
+    volatile int *flag;
+
+    WorkerFinished(volatile int *flag) : flag(flag) { }
+
+    ~WorkerFinished() {
+        if (flag)
+            *flag = 1;
+    }
 };
 
 #ifdef POSIX_SEMAPHORES
@@ -282,6 +294,81 @@ public:
 #endif
     }
 };
+
+#ifdef _WIN32
+// reader/writer lock for Windows, so that pthreads is not needed.
+// Only uses functions available in every Windows version and compiler.
+// Like the Linux default, a reader can lock again while a writer is waiting.
+// Unlocking a lock that is not held is an error, not a crash.
+struct NativeRWLock {
+    CRITICAL_SECTION cs;
+    HANDLE           released;  // manual reset, set on every unlock
+    int              readers;
+    int              writer;
+};
+
+static int NativeRWLockInit(NativeRWLock *lock, const void *) {
+    lock->released = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!lock->released)
+        return 1;
+    InitializeCriticalSection(&lock->cs);
+    lock->readers = 0;
+    lock->writer  = 0;
+    return 0;
+}
+
+static int NativeRWLockAcquire(NativeRWLock *lock, bool write, bool wait) {
+    while (1) {
+        EnterCriticalSection(&lock->cs);
+        if ((!lock->writer) && ((!write) || (!lock->readers))) {
+            if (write)
+                lock->writer = 1;
+            else
+                lock->readers++;
+            LeaveCriticalSection(&lock->cs);
+            return 0;
+        }
+        if (!wait) {
+            LeaveCriticalSection(&lock->cs);
+            return 1;
+        }
+        // the lock is held, so whoever holds it will set the event again
+        ResetEvent(lock->released);
+        LeaveCriticalSection(&lock->cs);
+        WaitForSingleObject(lock->released, INFINITE);
+    }
+}
+
+static int NativeRWLockUnlock(NativeRWLock *lock) {
+    int result = 0;
+    EnterCriticalSection(&lock->cs);
+    if (lock->writer)
+        lock->writer = 0;
+    else
+    if (lock->readers > 0)
+        lock->readers--;
+    else
+        result = 1;
+    SetEvent(lock->released);
+    LeaveCriticalSection(&lock->cs);
+    return result;
+}
+
+static int NativeRWLockDestroy(NativeRWLock *lock) {
+    DeleteCriticalSection(&lock->cs);
+    CloseHandle(lock->released);
+    return 0;
+}
+
+ #define pthread_rwlock_t                NativeRWLock
+ #define pthread_rwlock_init             NativeRWLockInit
+ #define pthread_rwlock_rdlock(lock)     NativeRWLockAcquire(lock, false, true)
+ #define pthread_rwlock_tryrdlock(lock)  NativeRWLockAcquire(lock, false, false)
+ #define pthread_rwlock_wrlock(lock)     NativeRWLockAcquire(lock, true, true)
+ #define pthread_rwlock_trywrlock(lock)  NativeRWLockAcquire(lock, true, false)
+ #define pthread_rwlock_unlock           NativeRWLockUnlock
+ #define pthread_rwlock_destroy          NativeRWLockDestroy
+#endif
 
 #define RWLOCK_TYPE pthread_rwlock_t *
 class RWLock {
@@ -521,6 +608,8 @@ private:
 public:
     ShareContext *sharecontext;
     void *worker;
+    // 0 while the worker thread is running
+    volatile int finished;
 
     int AddInput(char *S, int len, int priority = 0, intptr_t key = 0) {
         ThreadDataContainer *temp = new ThreadDataContainer();
@@ -764,6 +853,7 @@ public:
         this->output_cond_wait = 0;
         this->worker = worker;
         this->sharecontext = NULL;
+        this->finished = 0;
     }
 
     void SetShareContext(void *context) {
@@ -1168,6 +1258,7 @@ DWORD WINAPI WorkerFunction(LPVOID DPARAM) {
 LPVOID WorkerFunction(LPVOID DPARAM) {
 #endif
     WorkerContainer *cdc       = (WorkerContainer *)DPARAM;
+    WorkerFinished  done(cdc->finished);
     void            *worker    = cdc->worker;
     //void            *variable  = cdc->variable;
     AnsiString      class_name = cdc->class_name;
@@ -1233,6 +1324,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(CreateWorker, 3, 6)
             cdc->class_name = PARAM(0);
             cdc->data.LoadBuffer(PARAM(2), PARAM_LEN(2));
             cdc->Invoke = Invoke;
+            cdc->finished = &tmc->finished;
 #ifdef _WIN32
             DWORD threadID2 = 0;
             uintptr_t threadID;
@@ -1241,6 +1333,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(CreateWorker, 3, 6)
             if (!thandle) {
                 delete cdc;
                 cdc = NULL;
+                tmc->finished = 1;
                 //LocalInvoker(INVOKE_FREE_VARIABLE, variable);
                 //variable = NULL;
             }
@@ -1250,6 +1343,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(CreateWorker, 3, 6)
                 threadID = 0;
                 delete cdc;
                 cdc = NULL;
+                tmc->finished = 1;
                 //LocalInvoker(INVOKE_FREE_VARIABLE, variable);
                 //variable = NULL;
             } else {
@@ -1616,12 +1710,38 @@ CONCEPT_FUNCTION_IMPL(FreeWorker, 1)
 
     void *worker = (void *)(uintptr_t)PARAM(0);
     if (worker) {
+#ifndef _WIN32
+        // a thread stopped with KillThread ends asynchronously, and freeing the
+        // worker while its thread is still running crashes the process
+        ThreadMetaContainer *tmc = NULL;
+        Invoke(INVOKE_GETPROTODATA, worker, (int)2, &tmc);
+        if (tmc) {
+            for (int i = 0; (i < 1000) && (!tmc->finished); i++)
+                usleep(1000);
+            __sync_synchronize();
+            if (!tmc->finished) {
+                // still running (no cancellation point reached): leave it alive
+                SET_NUMBER(0, 0);
+                RETURN_NUMBER(-1);
+                return 0;
+            }
+        }
+#endif
         Invoke(INVOKE_FREE_WORKER, worker);
         SET_NUMBER(0, 0);
     }
     RETURN_NUMBER(0);
 END_IMPL
 //---------------------------------------------------------------------------
+// identifies the calling thread, used by ReentrantLock
+CONCEPT_FUNCTION_IMPL(ThreadID, 0)
+#ifdef _WIN32
+    RETURN_NUMBER(GetCurrentThreadId());
+#else
+    RETURN_NUMBER((uintptr_t)pthread_self());
+#endif
+END_IMPL
+//------------------------------------------------------------------------
 CONCEPT_FUNCTION_IMPL(CurrentWorker, 0)
     ThreadMetaContainer * tmc = NULL;
     Invoke(INVOKE_GETPROTODATA, PARAMETERS->HANDLER, (int)2, &tmc);

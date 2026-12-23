@@ -620,10 +620,22 @@ int AnsiString::LoadFile(char *filename) {
         fseek(in, 0, SEEK_END);
         size = ftell(in);
         fseek(in, 0, SEEK_SET);
+
+        // a directory can be opened too, ftell then returns -1 or a huge value
+        char     *new_data = NULL;
+        intptr_t data_size = 0;
+        if ((size >= 0) && (size < 0x7FFF0000)) {
+            data_size = ((size + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
+            new_data  = (char *)malloc(data_size);
+        }
+        if (!new_data) {
+            fclose(in);
+            return -1;
+        }
         free(Data);
 
-        _DATA_SIZE  = ((size + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
-        Data        = (char *)malloc(_DATA_SIZE);
+        _DATA_SIZE  = data_size;
+        Data        = new_data;
         Data [size] = 0;
         fread(Data, size, 1, in);
         fclose(in);
@@ -663,7 +675,8 @@ intptr_t AnsiString::Length() const {
 
 intptr_t AnsiString::Pos(const AnsiString& substr) const {
     intptr_t result = -1;
-    char     *ptr   = strstr(Data, substr.c_str());
+    // an empty string has no buffer
+    char     *ptr   = Data ? strstr(Data, substr.c_str()) : NULL;
 
     if (ptr) {
         result = ptr - Data + 1;

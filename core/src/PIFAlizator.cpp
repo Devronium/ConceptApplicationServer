@@ -522,6 +522,13 @@ void PIFAlizator::Clear() {
 
 void PIFAlizator::ResetPromises(int free_vars) {
     if (this->Promises) {
+        // a resumed frame may await again and land in a slot already visited: repeat (bounded)
+        for (int pass = 1; (free_vars) && (pass < 16) && (this->PromisesLength > 0); pass++) {
+            for (INTEGER i = 0; i < this->PromisesAllocated; i ++) {
+                if (this->Promises[i].ID)
+                    this->ResolveWithExceptionByID(&this->Promises[i]);
+            }
+        }
         for (INTEGER i = 0; i < this->PromisesAllocated; i ++) {
             struct PromiseData *pdata = &this->Promises[i];
             if (pdata->ID) {
@@ -1471,6 +1478,8 @@ INTEGER PIFAlizator::BuildFunction(ClassCode *CC, AnsiParser *P, INTEGER on_line
         }
 
         if (TYPE < 0) {
+            // sPARSE may have been reassigned since ptr_parse was taken
+            ptr_parse = sPARSE.c_str();
             if ((ptr_parse [0] == '"') || (ptr_parse [0] == '\'')) {
                 Errors.Add(new AnsiException(ERR830, on_line ? on_line : P->LastLine(), 830, sPARSE, FileName, CC->NAME, CM->NAME), DATA_EXCEPTION);
             } else {
@@ -3801,6 +3810,7 @@ struct PromiseData *PIFAlizator::AllocatePromise(void *ID) {
         pdata = &this->Promises[i];
         if (!pdata->ID) {
             pdata->ID = ID;
+            ((struct CompiledClass *)ID)->LINKS++;
             this->PromisesLength ++;
             return pdata;
         }
@@ -3827,6 +3837,7 @@ void PIFAlizator::ResolvePromise(struct PromiseData *pdata) {
     if (!pdata)
         return;
 
+    struct CompiledClass *promise = (struct CompiledClass *)pdata->ID;
     pdata->ID = 0;
     this->PromisesLength --;
 
@@ -3835,6 +3846,9 @@ void PIFAlizator::ResolvePromise(struct PromiseData *pdata) {
         this->Promises = NULL;
         this->PromisesAllocated = 0;
     }
+
+    if ((promise) && (!--promise->LINKS))
+        delete_CompiledClass(promise, this->GetStackTrace());
 }
 
 void PIFAlizator::ResolveWithExceptionByID(struct PromiseData *pdata) {
@@ -3842,6 +3856,11 @@ void PIFAlizator::ResolveWithExceptionByID(struct PromiseData *pdata) {
         return;
 
     SCStack *STACK_TRACE = this->GetStackTrace();
+
+    // as for __resolve: release the slot first and resume from a copy
+    struct PromiseData suspended = *pdata;
+    this->ResolvePromise(pdata);
+    pdata = &suspended;
 
     pdata->THROW_DATA = (VariableDATA *)VAR_ALLOC(this);
     pdata->THROW_DATA->IS_PROPERTY_RESULT = 0;
@@ -3852,7 +3871,8 @@ void PIFAlizator::ResolveWithExceptionByID(struct PromiseData *pdata) {
     VariableDATA *EXCEPTION = NULL;
     VariableDATA *RES = ((ClassMember *)pdata->CM)->Execute(this, ((ClassCode *)((ClassMember *)pdata->CM)->Defined_In)->CLSID, NULL, NULL, NULL, EXCEPTION, STACK_TRACE, NULL, MAY_IGNORE_RESULT, pdata, 0);
 
-    FREE_VARIABLE(pdata->THROW_DATA, STACK_TRACE);
+    if (pdata->THROW_DATA)
+        FREE_VARIABLE(pdata->THROW_DATA, STACK_TRACE);
 
     if (RES) {
         FREE_VARIABLE(RES, STACK_TRACE);
@@ -3861,8 +3881,6 @@ void PIFAlizator::ResolveWithExceptionByID(struct PromiseData *pdata) {
         this->RunTimeError(1319, ERR1319, NULL, (ClassMember *)pdata->CM, STACK_TRACE);
         FREE_VARIABLE(EXCEPTION, STACK_TRACE);
     }
-
-    this->ResolvePromise(pdata);
 }
 
 void PIFAlizator::ResolveWithException(CompiledClass *self) {

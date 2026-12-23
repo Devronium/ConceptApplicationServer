@@ -4,6 +4,9 @@
 // #define NO_TC
 
 #include "ConceptInterpreter.h"
+#ifdef __GLIBCXX__
+ #include <cxxabi.h>
+#endif
 #include "AnsiException.h"
 #include "ModuleLink.h"
 #include "Debugger.h"
@@ -3478,6 +3481,11 @@ nothrow:
                             PIF->skip_reachability = 1;
                             try {
                                 STATIC_ERROR = (char *)((EXTERNAL_CALL)(PIF->StaticLinks [OE->OperandRight_ID - 1]))(&FORMAL_PARAMETERS2, LOCAL_CONTEXT, LOCAL_CONTEXT [OE->Result_ID - 1], SetVariable, GetVariable, PIF->out->sock, PIF->SERVER_PUBLIC_KEY, PIF->SERVER_PRIVATE_KEY, PIF->CLIENT_PUBLIC_KEY, SetClassMember, GetClassMember, Invoke);
+#ifdef __GLIBCXX__
+                            } catch (abi::__forced_unwind &) {
+                                // the thread is being cancelled (KillThread): must not be swallowed
+                                throw;
+#endif
                             } catch (...) {
                                 PIF->RunTimeError(690, ERR690, OE, THIS_REF->OWNER, STACK_TRACE);
                             }
@@ -4242,9 +4250,10 @@ int ConceptInterpreter_EvalClassExpression(struct ConceptInterpreter *self, PIFA
         return 1;
     }
     if (OE->Operator_FLAGS == MAY_IGNORE_RESULT) {
-        if (RESULT) {
-            if (!RESULT->LINKS)
-                RESULT->LINKS = 1;
+        // Execute() returns a borrowed value: free it only if nothing else owns it
+        // (an operator such as ++ may return a member of the object itself)
+        if ((RESULT) && (!RESULT->LINKS)) {
+            RESULT->LINKS = 1;
             FREE_VARIABLE(RESULT, STACK_TRACE);
         }
         return 1;
@@ -4277,11 +4286,14 @@ int ConceptInterpreter_EvalArrayExpression(struct ConceptInterpreter *self, PIFA
         case KEY_ASG:
         case KEY_BY_REF:
             //SMART_LOCK(LOCAL_CONTEXT [OE->OperandLeft_ID - 1])
-            CLASS_CHECK(LOCAL_CONTEXT [OE->OperandLeft_ID - 1], STACK_TRACE)
-            // next line was commented (?)
-            //---------------------------//
-            LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->CLASS_DATA = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->CLASS_DATA;
-            ((struct Array *)LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA)->LINKS += 2;
+            {
+                // take the references before releasing the left side: it may be the right side
+                // itself (a =& a) or the only thing keeping it alive (w = w[0])
+                struct Array *source = (struct Array *)LOCAL_CONTEXT [OE->OperandRight_ID - 1]->CLASS_DATA;
+                source->LINKS += 2;
+                CLASS_CHECK(LOCAL_CONTEXT [OE->OperandLeft_ID - 1], STACK_TRACE)
+                LOCAL_CONTEXT [OE->Result_ID - 1]->CLASS_DATA = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->CLASS_DATA = source;
+            }
             LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->TYPE = VARIABLE_ARRAY;
             if ((PROPERTIES) && (PROPERTIES [OE->OperandLeft_ID - 1].IS_PROPERTY_RESULT)) {
                 CCTEMP = (struct CompiledClass *)PROPERTIES [OE->OperandLeft_ID - 1].CALL_SET;
@@ -4510,10 +4522,14 @@ int ConceptInterpreter_EvalDelegateExpression(struct ConceptInterpreter *self, P
         case KEY_ASG:
         case KEY_BY_REF:
             // ------------------- //
-            CLASS_CHECK(LOCAL_CONTEXT [OE->OperandLeft_ID - 1], STACK_TRACE)
+            {
+                // copy before releasing the left side, it may be the right side itself (d =& d)
+                void *source = copy_Delegate(LOCAL_CONTEXT [OE->OperandRight_ID - 1]->CLASS_DATA);
+                CLASS_CHECK(LOCAL_CONTEXT [OE->OperandLeft_ID - 1], STACK_TRACE)
+                LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->CLASS_DATA = source;
+            }
             // ------------------- //
             //LOCAL_CONTEXT [OE->Result_ID - 1]->DELEGATE_DATA = LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->DELEGATE_DATA = LOCAL_CONTEXT [OE->OperandRight_ID - 1]->DELEGATE_DATA;
-            LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->CLASS_DATA = copy_Delegate(LOCAL_CONTEXT [OE->OperandRight_ID - 1]->CLASS_DATA);
             LOCAL_CONTEXT [OE->OperandLeft_ID - 1]->TYPE = VARIABLE_DELEGATE;
             if (OE->Operator_FLAGS == MAY_IGNORE_RESULT) {
                 LOCAL_CONTEXT [OE->Result_ID - 1]->TYPE = VARIABLE_NUMBER;
@@ -5501,6 +5517,8 @@ tail_call:
         LOCAL_CONTEXT = (*pdata)->LOCAL_CONTEXT;
         PROPERTIES = (*pdata)->PROPERTIES;
         THROW_DATA = (*pdata)->THROW_DATA;
+        // the interpreter now owns the rejection value: the caller must not release it again
+        (*pdata)->THROW_DATA = NULL;
         INSTRUCTION_POINTER = (*pdata)->INSTRUCTION_POINTER;
         CATCH_INSTRUCTION_POINTER = (*pdata)->CATCH_INSTRUCTION_POINTER;
         CATCH_VARIABLE = (*pdata)->CATCH_VARIABLE;
@@ -5897,9 +5915,8 @@ call_label:
                             continue;
                         }
                         if (OE->Operator_FLAGS == MAY_IGNORE_RESULT) {
-                            if ((RESULT) && (RESULT != LOCAL_CONTEXT [OE->Result_ID - 1])) {
-                                if (!RESULT->LINKS)
-                                    RESULT->LINKS = 1;
+                            if ((RESULT) && (RESULT != LOCAL_CONTEXT [OE->Result_ID - 1]) && (!RESULT->LINKS)) {
+                                RESULT->LINKS = 1;
                                 FREE_VARIABLE(RESULT, STACK_TRACE);
                             }
                             continue;
@@ -5933,6 +5950,11 @@ call_label:
                         PIF->skip_reachability = 1;
                         try {
                             STATIC_ERROR = (char *)((EXTERNAL_CALL)(PIF->StaticLinks [OE->OperandRight_ID - 1]))(&FORMAL_PARAMETERS2, LOCAL_CONTEXT, LOCAL_CONTEXT [OE->Result_ID - 1], SetVariable, GetVariable, PIF->out->sock, PIF->SERVER_PUBLIC_KEY, PIF->SERVER_PRIVATE_KEY, PIF->CLIENT_PUBLIC_KEY, SetClassMember, GetClassMember, Invoke);
+#ifdef __GLIBCXX__
+                        } catch (abi::__forced_unwind &) {
+                            // the thread is being cancelled (KillThread): must not be swallowed
+                            throw;
+#endif
                         } catch (...) {
                             PIF->RunTimeError(690, ERR690, OE, self->OWNER, STACK_TRACE);
                         }
@@ -5994,9 +6016,8 @@ call_label:
                             continue;
                         }
                         if (OE->Operator_FLAGS == MAY_IGNORE_RESULT) {
-                            if ((RESULT) && (RESULT != LOCAL_CONTEXT [OE->Result_ID - 1])) {
-                                if (!RESULT->LINKS)
-                                    RESULT->LINKS = 1;
+                            if ((RESULT) && (RESULT != LOCAL_CONTEXT [OE->Result_ID - 1]) && (!RESULT->LINKS)) {
+                                RESULT->LINKS = 1;
                                 FREE_VARIABLE(RESULT, STACK_TRACE);
                             }
                             WRITE_UNLOCK

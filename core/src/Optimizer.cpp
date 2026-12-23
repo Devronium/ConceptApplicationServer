@@ -1256,6 +1256,7 @@ INTEGER Optimizer_OptimizeArray(struct Optimizer *self, struct OptimizerHelper *
     int iteratii = 0;
     while (1) {
         AnalizerElement *AE = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
+        INTEGER ae_line = AE ? AE->_DEBUG_INFO_LINE : 0;
         if (!AE) {
             break;
         }
@@ -1271,16 +1272,19 @@ INTEGER Optimizer_OptimizeArray(struct Optimizer *self, struct OptimizerHelper *
                     Optimizer_OptimizeExpression(self, helper, TVM, KEY_COMMA, TYPE_OPERATOR, 0, 1, KEY_INDEX_CLOSE);
                     RES_KEY = RES;
                     RES     = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION - 1);
+                    // [key => ] has no value, the key must not be consumed twice
+                    if (RES == RES_KEY)
+                        RES = 0;
                 } else
                     RES_KEY = 0;
                 INTEGER _id     = 0;
                 INTEGER _KEY_id = 0;
 
                 if ((RES_KEY) && (RES_KEY->TYPE != TYPE_VARIABLE))
-                    helper->PIFOwner->Errors.Add(new AnsiException(ERR1260, AE ? AE->_DEBUG_INFO_LINE : 0, 1260, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+                    helper->PIFOwner->Errors.Add(new AnsiException(ERR1260, ae_line, 1260, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
 
                 if ((!RES) || (RES->TYPE != TYPE_VARIABLE)) {
-                    helper->PIFOwner->Errors.Add(new AnsiException(ERR1100, AE ? AE->_DEBUG_INFO_LINE : 0, 1100, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+                    helper->PIFOwner->Errors.Add(new AnsiException(ERR1100, ae_line, 1100, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
                 } else {
                     _id = RES->ID;
                     helper->PIFList->Delete(helper->PIF_POSITION - 1);
@@ -1363,7 +1367,7 @@ INTEGER Optimizer_OptimizeArray(struct Optimizer *self, struct OptimizerHelper *
                 break;
             }
         } else {
-            helper->PIFOwner->Errors.Add(new AnsiException(ERR1100, AE ? AE->_DEBUG_INFO_LINE : 0, 1100, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR1100, ae_line, 1100, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
             break;
         }
     }
@@ -1954,6 +1958,9 @@ INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHel
             VALID  = 1;
             break;
         }
+        // a comma with nothing before it (return ,; echo ,; if (,)) would be used as an operand
+        if ((!ITERATII) && (!IS_PARAM_LIST) && (!is_array) && (!is_for_exp) && (AE->TYPE == TYPE_OPERATOR) && (AE->ID == KEY_COMMA))
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR030, AE->_DEBUG_INFO_LINE, 30, ",", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
         ITERATII++;
 
         if (((AE->TYPE == TYPE_OPERATOR) && (AE->ID == KEY_ASG)) && ((TYPE == TYPE_OPERATOR) && ((ID == KEY_P_CLOSE) || (ID == KEY_INDEX_CLOSE)))) {
@@ -2105,6 +2112,9 @@ INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHel
     }
     FLAGS = 0;
 
+    // Optimizer_Reduce deletes the elements it combines, AE may be one of them
+    INTEGER end_line = AE ? AE->_DEBUG_INFO_LINE : LAST_LINE;
+
     if (Optimizer_Reduce(self, helper, TVM, START_POSITION, IS_PARAM_LIST, MARKER, LAST_LINE, LAST_OP, LAST_OP_2, NO_JUNK))
         return -1;
 
@@ -2130,6 +2140,17 @@ INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHel
     }
 
     if (IS_PARAM_LIST) {
+        // on malformed source the method element may have been reduced (and deleted)
+        if ((PREC_METHOD) && (helper->PIFOwner->Errors.Count())) {
+            bool found = false;
+            for (int i = helper->PIFList->Count() - 1; i >= 0; i--)
+                if (helper->PIFList->Item(i) == PREC_METHOD) {
+                    found = true;
+                    break;
+                }
+            if (!found)
+                PREC_METHOD = NULL;
+        }
         Optimizer_BuildParameterList(self, helper, START_POSITION, PREC_METHOD, TVM);
         return TYPE_PARAM_LIST;
     }
@@ -2187,7 +2208,11 @@ INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHel
                         // NOTE: this will not work for properties
                         // code like this.property =& new A, where property has a setproperty setter
                         // will not work!
-                        if (LAST_OP_2->Result_ID != helper->JUNK) {
+                        // the two temporaries can be removed only if they are the last ones: code compiled
+                        // later (e.g. a ?: used as a constructor argument) may own higher variables
+                        INTEGER high = LAST_OP->Result_ID > LAST_OP_2->Result_ID ? LAST_OP->Result_ID : LAST_OP_2->Result_ID;
+                        INTEGER low  = LAST_OP->Result_ID < LAST_OP_2->Result_ID ? LAST_OP->Result_ID : LAST_OP_2->Result_ID;
+                        if ((LAST_OP_2->Result_ID != helper->JUNK) && (high == helper->VDList->Count()) && (high - low <= 1)) {
                             if (LAST_OP_2->Result_ID < LAST_OP->Result_ID) {
                                 helper->VDList->Delete(LAST_OP_2->Result_ID - 1);
                                 helper->VDList->Delete(LAST_OP->Result_ID - 2);
