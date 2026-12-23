@@ -2937,9 +2937,11 @@ static LValue gen_lvalue(MethodGen *g, Node *n) {
         l.mid = any_class_has_method(n->s) ? method_id(n->s) : -1;
         return l;
     }
+    if (n->k != N_INDEX) /* ++length x, 5++, f()++ and so on */
+        compile_error(n->line, "invalid assignment target");
     {
         CExpr o, i;
-        if (n->k == N_INDEX && is_lvalue(g, n->a))
+        if (is_lvalue(g, n->a))
             l.base = n->a;
         if (l.base && has_side_effects(l.base)) { /* s[k] = v on a string stores a new string in the container */
             l.bl = xmalloc(sizeof(LValue));

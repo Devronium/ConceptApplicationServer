@@ -383,8 +383,9 @@ static int n_invoke(int type, ...) {
     case NI_GET_CLASS_VARIABLE: {
         NVar *x = va_arg(ap, NVar *); const char *nm = va_arg(ap, const char *); void **out = va_arg(ap, void **);
         V *s = x ? n_slot(x) : NULL; V *m = (s && s->t == T_O) ? n_member(s->u.p, nm) : NULL;
-        if (!m) { res = N_INVALID; break; }
-        *out = n_extvar(m, *s);
+        if (!s || s->t != T_O) { res = N_INVALID; break; }
+        if (m) /* no such member: *out is left unchanged, as in the interpreter */
+            *out = n_extvar(m, *s);
         break; }
     case NI_CREATE_VARIABLE: { NVar **out = va_arg(ap, NVar **); *out = n_newvar(); break; }
     case NI_CREATE_VARIABLE_2: { (void)va_arg(ap, void *); { NVar **out = va_arg(ap, NVar **); *out = n_newvar(); } break; }

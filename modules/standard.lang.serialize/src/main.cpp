@@ -128,7 +128,7 @@ typedef struct {
     std::vector<char> BACK_TYPES;
 #endif
     int        BACK_REF_COUNT;
-    // variables that received an object or array while unbinarizing
+    // the objects and arrays created while unbinarizing
     std::set<void *> decoded;
     char       unknown_members;
     void       *top_variable;
@@ -2194,10 +2194,15 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
             return BinError(rc, "Invalid serialized data");
         // damaged data may write twice to the same variable: an object or array already
         // decoded must not be released, a later reference could point into it
-        if ((depth) && (rc->decoded.count(OwnerPTR)))
-            return BinError(rc, "Invalid serialized data (duplicate key)");
-        if ((type == VARIABLE_CLASS) || (type == VARIABLE_ARRAY))
-            rc->decoded.insert(OwnerPTR);
+        if (depth) {
+            INTEGER old_type = 0;
+            char    *old_data = 0;
+            NUMBER  old_value;
+            LocalInvoker(INVOKE_GET_VARIABLE, OwnerPTR, &old_type, &old_data, &old_value);
+            // compared by value: a host may give a different handle for the same member
+            if (((old_type == VARIABLE_CLASS) || (old_type == VARIABLE_ARRAY)) && (old_data) && (rc->decoded.count((void *)old_data)))
+                return BinError(rc, "Invalid serialized data (duplicate key)");
+        }
     }
     char       *temp = NULL;
     AnsiString buf;
@@ -2253,6 +2258,13 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
                         rc->full_error += (char *)" undefined.";
                         rc->err_ser     = (void *)rc->full_error.c_str();
                         return -1;
+                    }
+                    {
+                        INTEGER new_type = 0;
+                        char    *new_data = 0;
+                        NUMBER  new_value;
+                        LocalInvoker(INVOKE_GET_VARIABLE, OwnerPTR, &new_type, &new_data, &new_value);
+                        rc->decoded.insert((void *)new_data);
                     }
                     if ((ref_id > 0) && (ref_id <= MAX_OBJECTS)) {
                         INTEGER type;
@@ -2326,6 +2338,13 @@ int DoBin(RefContainer *rc, void *ConceptHandler, void *OwnerPTR, int dry_run = 
             } else {
                 if (!dry_run) {
                     LocalInvoker(INVOKE_CREATE_ARRAY, OwnerPTR, 0);
+                    {
+                        INTEGER new_type = 0;
+                        char    *new_data = 0;
+                        NUMBER  new_value;
+                        LocalInvoker(INVOKE_GET_VARIABLE, OwnerPTR, &new_type, &new_data, &new_value);
+                        rc->decoded.insert((void *)new_data);
+                    }
                     if ((ref_id > 0) && (ref_id <= MAX_OBJECTS)) {
                         INTEGER type;
                         char    *str = 0;
