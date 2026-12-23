@@ -23,9 +23,9 @@ extern "C" {
 }
 
 typedef struct {
-    char *str;
-    int  length;
-    int  bufsize;
+    char     *str;
+    intptr_t length;
+    intptr_t bufsize;
     int  free_string_on_destroy;
 }
 metastring;
@@ -38,6 +38,32 @@ std::string UriEncode(const std::string& sSrc);
 // Boyer-Moore fast string search ...
 //----------------------------------------------------------------------------------------//
 #include <limits.h>
+
+// lengths and positions are intptr_t: 64 bit on 64 bit systems, unchanged on 32 bit
+// (stdlibrary.h casts them to long, which is 32 bit on 64 bit Windows)
+#undef PARAM_LEN
+#define PARAM_LEN(index)    (intptr_t)__INTERNAL_PARAMETER(bind_len, index)
+#undef PARAM_INT
+#define PARAM_INT(index)    (intptr_t)__INTERNAL_PARAMETER(bind, index)
+
+// CORE_NEW takes an int size: bigger results are built in a temporary buffer and then copied
+static char *NewResult(INVOKE_CALL Invoke, intptr_t size) {
+    char *buf = 0;
+    if (size <= INT_MAX) {
+        CORE_NEW(size, buf);
+    } else
+        buf = (char *)malloc(size);
+    return buf;
+}
+
+static void SetResult(CALL_BACK_VARIABLE_SET SetVariable, VariableDATA *RESULT, char *buf, intptr_t len, intptr_t size) {
+    if (size <= INT_MAX) {
+        SetVariable(RESULT, -1, buf, len);
+    } else {
+        SetVariable(RESULT, VARIABLE_STRING, buf, len);
+        free(buf);
+    }
+}
 
 //static size_t max(ssize_t a, ssize_t b) { return a>b ? a : b; }
 #ifndef max
@@ -82,12 +108,12 @@ const unsigned char *memmem_boyermoore_simplified
 }
 
 //----------------------------------------------------------------------------------------//
-int a_rtrim(char *bin, int len) {
+intptr_t a_rtrim(char *bin, intptr_t len) {
     //AnsiString result;
 
     //int len=strlen(bin);
     if (len) {
-        for (int i = len - 1; i >= 0; i--) {
+        for (intptr_t i = len - 1; i >= 0; i--) {
             char c = bin[i];
             if ((c != ' ') && (c != '\t') && (c != '\n') && (c != '\r') && (c != '\0') && (c != '\x0B'))
                 return len - i - 1;
@@ -96,9 +122,9 @@ int a_rtrim(char *bin, int len) {
     return -1;
 }
 
-int a_ltrim(char *bin, int len) {
+intptr_t a_ltrim(char *bin, intptr_t len) {
     if (len) {
-        for (int i = 0; i < len; i++) {
+        for (intptr_t i = 0; i < len; i++) {
             char c = bin[i];
             if ((c != ' ') && (c != '\t') && (c != '\n') && (c != '\r') && (c != '\0') && (c != '\x0B'))
                 return i;
@@ -285,66 +311,35 @@ CONCEPT_DLL_API CONCEPT_StrReplace CONCEPT_API_PARAMETERS {
     double     len_rep;
     char       *with;
     double     len_with;
-    AnsiString result;
+    std::string result;
 
     GET_CHECK_BUFFER(0, string, len_st, "StrReplace : parameter 1 should be a string (STATIC STRING)");
     GET_CHECK_BUFFER(1, replace, len_rep, "StrReplace : parameter 2 should be a string (STATIC STRING)");
     GET_CHECK_BUFFER(2, with, len_with, "StrReplace : parameter 3 should be a string (STATIC STRING)");
 
-    result.LoadBuffer(string, (size_t)len_st);
-
-    int delta = 0;
+    size_t len0  = (size_t)len_st;
+    size_t after = 0;
+    result.reserve(len0);
     if (len_rep) {
-        int position = 0;
-        size_t after    = 0;
-        do {
-            const char *szParam0 = result.c_str();
-            size_t len0      = result.Length() - delta;
-
-            if (after > len0)
-                break;
-            const unsigned char *ptr = memmem_boyermoore_simplified((const unsigned char *)szParam0 + after,
-                                                                    (size_t)len0 - after,
+        while (after <= len0) {
+            const unsigned char *ptr = memmem_boyermoore_simplified((const unsigned char *)string + after,
+                                                                    len0 - after,
                                                                     (const unsigned char *)replace,
                                                                     (size_t)len_rep
                                                                     );
-            if (ptr) {
-                position = (uintptr_t)ptr - (uintptr_t)szParam0;
-
-                int len_temp = len0 - position - (size_t)len_rep;
-
-                if (len_with > len_rep) {
-                    AnsiString tmp;
-                    tmp.LoadBuffer(szParam0, position);
-
-                    if ((size_t)len_with)
-                        tmp.AddBuffer(with, (size_t)len_with);
-
-                    if (len_temp)
-                        tmp.AddBuffer((char *)ptr + (long)len_rep, len_temp);
-
-                    result = tmp;
-                } else {
-                    int delta2 = (int)len_rep - (int)len_with;
-                    memcpy((void *)ptr, (void *)with, (size_t)len_with);
-                    if (delta2) {
-                        int  _def_len = len0 - position - delta2;
-                        char *ptr2    = (char *)ptr;
-                        for (int i = (int)len_with; i < _def_len; i++)
-                            ptr2[i] = ptr2[i + delta2];
-
-                        delta += delta2;
-                    }
-                }
-                after = position + (size_t)len_with;
-            } else
+            if (!ptr)
                 break;
-        } while (1);
+            size_t position = (const char *)ptr - string;
+            result.append(string + after, position - after);
+            result.append(with, (size_t)len_with);
+            after = position + (size_t)len_rep;
+        }
     }
+    if (after < len0)
+        result.append(string + after, len0 - after);
 
-    int len = result.Length() - delta;
-    if (len) {
-        RETURN_BUFFER(result.c_str(), len);
+    if (result.length()) {
+        RETURN_BUFFER(result.data(), result.length());
     } else {
         RETURN_STRING("");
     }
@@ -382,9 +377,9 @@ CONCEPT_DLL_API CONCEPT_BinToNumber CONCEPT_API_PARAMETERS {
     char   *bin;
     GET_CHECK_STRING(0, bin, "BinToNumber : parameter 1 should be a string (STATIC STRING)");
 
-    AnsiString temp = bin;
-    int        len  = temp.Length();
-    for (int i = 0; i < len; i++) {
+    const char *temp = bin;
+    intptr_t   len   = strlen(temp);
+    for (intptr_t i = 0; i < len; i++) {
         if (temp[i] != '0')
             result += pow(2, len - i - 1);
     }
@@ -401,9 +396,9 @@ CONCEPT_DLL_API CONCEPT_RepeatString CONCEPT_API_PARAMETERS {
     GET_CHECK_STRING(0, fill_string, "RepeatString : parameter 1 should be a string (STATIC STRING)");
     GET_CHECK_NUMBER(1, times, "RepeatString : parameter 2 should be a number (STATIC NUMBER)");
 
-    int len = (int)times;
+    intptr_t len = (intptr_t)times;
     if (len) {
-        int len2 = strlen(fill_string);
+        intptr_t len2 = strlen(fill_string);
         if (!len2) {
             RETURN_STRING("");
             return 0;
@@ -413,7 +408,7 @@ CONCEPT_DLL_API CONCEPT_RepeatString CONCEPT_API_PARAMETERS {
         buffer[len * len2] = 0;
 
         char *ptr = buffer;
-        for (int i = 0; i < len; i++) {
+        for (intptr_t i = 0; i < len; i++) {
             memcpy(ptr, fill_string, len2);
             ptr += len2;
         }
@@ -447,8 +442,8 @@ CONCEPT_DLL_API CONCEPT_SubStr CONCEPT_API_PARAMETERS {
     if (len < 0)
         len = 0;
 
-    int end      = (int)start + (int)len;
-    int fill_len = (int)mfill_len;
+    intptr_t end      = (intptr_t)start + (intptr_t)len;
+    intptr_t fill_len = (intptr_t)mfill_len;
 
     if (!fill_len) {
         RETURN_STRING("");
@@ -459,7 +454,7 @@ CONCEPT_DLL_API CONCEPT_SubStr CONCEPT_API_PARAMETERS {
     if (end > fill_len)
         end = fill_len;
 
-    char *result = fill_string + (INTEGER)start;
+    char *result = fill_string + (intptr_t)start;
 
     if (end - start <= 0) {
         RETURN_STRING("");
@@ -477,7 +472,7 @@ CONCEPT_DLL_API CONCEPT_String CONCEPT_API_PARAMETERS {
     NUMBER     len;
     GET_CHECK_BUFFER(0, fill_string, len, "String : parameter 1 should be a string (STATIC STRING)");
 
-    if (((int)len) && (fill_string)) {
+    if (((intptr_t)len) && (fill_string)) {
         RETURN_STRING(fill_string);
     } else {
         RETURN_STRING("");
@@ -571,9 +566,9 @@ CONCEPT_DLL_API CONCEPT_HexToNumber CONCEPT_API_PARAMETERS {
     char   *bin;
     GET_CHECK_STRING(0, bin, "HexToNumber : parameter 1 should be a string (STATIC STRING)");
 
-    AnsiString temp = bin;
-    int        len  = temp.Length();
-    for (int i = 0; i < len; i++) {
+    const char *temp = bin;
+    intptr_t   len   = strlen(temp);
+    for (intptr_t i = 0; i < len; i++) {
         if (temp[i] != '0')
             switch (temp[i]) {
                 case '1':
@@ -614,13 +609,17 @@ CONCEPT_DLL_API CONCEPT_HexToNumber CONCEPT_API_PARAMETERS {
 CONCEPT_FUNCTION_IMPL(HexToString, 1)
     T_STRING(HexToString, 0)
     unsigned char *str = (unsigned char *)PARAM(0);
-    int len = PARAM_LEN(0);
+    intptr_t len = PARAM_LEN(0);
     if (len > 1) {
-        int           idx  = 0;
-        unsigned char *res = NULL;
-        CORE_NEW(len / 2 + 1, res);
+        intptr_t      idx  = 0;
+        intptr_t      size = len / 2 + 1;
+        unsigned char *res = (unsigned char *)NewResult(Invoke, size);
+        if (!res) {
+            RETURN_STRING("");
+            return 0;
+        }
 
-        for (int i = 0; i < len; i += 2) {
+        for (intptr_t i = 0; i < len; i += 2) {
             unsigned char c1 = str[i];
             unsigned char c2 = str[i + 1];
             if ((c1 >= 'a') && (c1 <= 'f'))
@@ -649,7 +648,7 @@ CONCEPT_FUNCTION_IMPL(HexToString, 1)
             res[idx++] = c;
         }
         res[idx] = 0;
-        SetVariable(RESULT, -1, (char *)res, idx);
+        SetResult(SetVariable, RESULT, (char *)res, idx, size);
     } else {
         RETURN_STRING("");
     }
@@ -658,13 +657,17 @@ END_IMPL
 CONCEPT_FUNCTION_IMPL(StringToHex, 1)
     T_STRING(StringToHex, 0)
     unsigned char *str = (unsigned char *)PARAM(0);
-    int len = PARAM_LEN(0);
+    intptr_t len = PARAM_LEN(0);
     if (len > 0) {
-        int           idx  = 0;
-        unsigned char *res = NULL;
-        CORE_NEW(len * 2 + 1, res);
+        intptr_t      idx  = 0;
+        intptr_t      size = len * 2 + 1;
+        unsigned char *res = (unsigned char *)NewResult(Invoke, size);
+        if (!res) {
+            RETURN_STRING("");
+            return 0;
+        }
 
-        for (int i = 0; i < len; i++) {
+        for (intptr_t i = 0; i < len; i++) {
             unsigned char c  = str[i];
             unsigned char c1 = c / 16;
             unsigned char c2 = c % 16;
@@ -679,7 +682,7 @@ CONCEPT_FUNCTION_IMPL(StringToHex, 1)
                 res[idx++] = 'a' + c2 - 10;
         }
         res[idx] = 0;
-        SetVariable(RESULT, -1, (char *)res, idx);
+        SetResult(SetVariable, RESULT, (char *)res, idx, size);
     } else {
         RETURN_STRING("");
     }
@@ -716,9 +719,9 @@ CONCEPT_DLL_API CONCEPT_OctToNumber CONCEPT_API_PARAMETERS {
     char   *bin;
     GET_CHECK_STRING(0, bin, "OctToNumber : parameter 1 should be a string (STATIC STRING)");
 
-    AnsiString temp = bin;
-    int        len  = temp.Length();
-    for (int i = 0; i < len; i++) {
+    const char *temp = bin;
+    intptr_t   len   = strlen(temp);
+    for (intptr_t i = 0; i < len; i++) {
         if (temp[i] != '0')
             result += (temp[i] - '0') * pow(8, len - i - 1);
     }
@@ -733,9 +736,9 @@ CONCEPT_DLL_API CONCEPT_ltrim CONCEPT_API_PARAMETERS {
     char *bin;
     GET_CHECK_STRING(0, bin, "ltrim : parameter 1 should be a string (STATIC STRING)");
 
-    int len = strlen(bin);
+    intptr_t len = strlen(bin);
     if (len) {
-        int left = a_ltrim(bin, len);
+        intptr_t left = a_ltrim(bin, len);
         if (left < 0) {
             RETURN_STRING("");
             return 0;
@@ -755,9 +758,9 @@ CONCEPT_DLL_API CONCEPT_rtrim CONCEPT_API_PARAMETERS {
 
     GET_CHECK_BUFFER(0, bin, nDummyLen, "rtrim : parameter 1 should be a string (STATIC STRING)");
 
-    int len = (INTEGER)nDummyLen;
+    intptr_t len = (intptr_t)nDummyLen;
     if (len) {
-        int right = a_rtrim(bin, len);
+        intptr_t right = a_rtrim(bin, len);
         if (right < 0) {
             RETURN_STRING("");
             return 0;
@@ -776,14 +779,14 @@ CONCEPT_DLL_API CONCEPT_trim CONCEPT_API_PARAMETERS {
     NUMBER blen;
     GET_CHECK_BUFFER(0, bin, blen, "trim : parameter 1 should be a string (STATIC STRING)");
 
-    if ((!(INTEGER)blen) || (!bin)) {
+    if ((!(intptr_t)blen) || (!bin)) {
         RETURN_STRING("");
         return 0;
     }
-    INTEGER len = (INTEGER)blen;
+    intptr_t len = (intptr_t)blen;
     if (len) {
-        int right = a_rtrim(bin, len);
-        int left  = 0;
+        intptr_t right = a_rtrim(bin, len);
+        intptr_t left  = 0;
         if (right < 0) {
             RETURN_STRING("");
             return 0;
@@ -793,7 +796,7 @@ CONCEPT_DLL_API CONCEPT_trim CONCEPT_API_PARAMETERS {
         if (left < 0)
             left = 0;
 
-        int f_len = len - left - right;
+        intptr_t f_len = len - left - right;
         if (f_len) {
             RETURN_BUFFER(bin + left, f_len);
         } else {
@@ -813,8 +816,8 @@ CONCEPT_DLL_API CONCEPT_Ext CONCEPT_API_PARAMETERS {
     GET_CHECK_BUFFER(0, bin, blen, "Ext : parameter 1 should be a string (STATIC STRING)");
 
     if (blen) {
-        int        has_ext = 0;
-        for (int i = (int)blen - 1; i >= 0; i--) {
+        intptr_t   has_ext = 0;
+        for (intptr_t i = (intptr_t)blen - 1; i >= 0; i--) {
             if (bin[i] == '.') {
                 if (i != blen - 1)
                     has_ext = i + 1;
@@ -840,21 +843,19 @@ CONCEPT_DLL_API CONCEPT_ToUpper CONCEPT_API_PARAMETERS {
     NUMBER nDummyLen = 0;
     GET_CHECK_BUFFER(0, bin, nDummyLen, "ToUpper : parameter 1 should be a string (STATIC STRING)");
 
-    INTEGER blen = (INTEGER)nDummyLen;
+    intptr_t blen = (intptr_t)nDummyLen;
     if (blen) {
-        char *target = 0;
-        CORE_NEW(blen + 1, target);
-        target[blen] = 0;
-
+        char *target = NewResult(Invoke, blen + 1);
         if (!target) {
             RETURN_STRING("");
             return 0;
         }
+        target[blen] = 0;
 
-        for (int i = 0; i < blen; i++)
+        for (intptr_t i = 0; i < blen; i++)
             target[i] = toupper(bin[i]);
 
-        SetVariable(RESULT, -1, target, blen);
+        SetResult(SetVariable, RESULT, target, blen, blen + 1);
     } else
         RETURN_STRING("");
     return 0;
@@ -868,21 +869,19 @@ CONCEPT_DLL_API CONCEPT_ToLower CONCEPT_API_PARAMETERS {
     NUMBER nDummyLen = 0;
     GET_CHECK_BUFFER(0, bin, nDummyLen, "ToLower : parameter 1 should be a string (STATIC STRING)");
 
-    INTEGER blen = (INTEGER)nDummyLen;
+    intptr_t blen = (intptr_t)nDummyLen;
     if (blen) {
-        char *target = 0;
-        CORE_NEW(blen + 1, target);
-        target[blen] = 0;
-
+        char *target = NewResult(Invoke, blen + 1);
         if (!target) {
             RETURN_STRING("");
             return 0;
         }
+        target[blen] = 0;
 
-        for (int i = 0; i < blen; i++)
+        for (intptr_t i = 0; i < blen; i++)
             target[i] = tolower(bin[i]);
 
-        SetVariable(RESULT, -1, target, blen);
+        SetResult(SetVariable, RESULT, target, blen, blen + 1);
     } else
         RETURN_STRING("");
     return 0;
@@ -897,8 +896,8 @@ CONCEPT_DLL_API CONCEPT_ToHTML CONCEPT_API_PARAMETERS {
     GET_CHECK_BUFFER(0, bin, blen, "ToHTML : parameter 1 should be a string (STATIC STRING)");
 
     if (blen) {
-        AnsiString ext;
-        for (int i = 0; i < blen; i++) {
+        std::string ext;
+        for (intptr_t i = 0; i < (intptr_t)blen; i++) {
             switch (bin[i]) {
                 case ' ':
                     ext += "&nbsp;";
@@ -943,7 +942,7 @@ CONCEPT_DLL_API CONCEPT_Pos CONCEPT_API_PARAMETERS {
                                                             (const unsigned char *)szParam1,
                                                             (size_t)len1
                                                             );
-    int pos;
+    intptr_t pos;
     if (ptr) {
         pos = (uintptr_t)ptr - (uintptr_t)szParam0 + 1;
     } else
@@ -961,9 +960,9 @@ CONCEPT_DLL_API CONCEPT_StrSplit CONCEPT_API_PARAMETERS {
     double put_empty = 0;
 
     GET_CHECK_STRING(0, szParam0, "StrSplit : parameter 1 should be a string (STATIC STRING)");
-    SYS_INT len0 = (INTEGER)nDUMMY_FILL;
+    SYS_INT len0 = (SYS_INT)nDUMMY_FILL;
     GET_CHECK_STRING(1, szParam1, "StrSplit : parameter 2 should be a string (STATIC STRING)");
-    SYS_INT len1 = (INTEGER)nDUMMY_FILL;
+    SYS_INT len1 = (SYS_INT)nDUMMY_FILL;
     if (PARAMETERS_COUNT == 3) {
         GET_CHECK_NUMBER(2, put_empty, "StrSplit : parameter 3 should be a number (STATIC NUMBER)");
     }
@@ -979,7 +978,7 @@ CONCEPT_DLL_API CONCEPT_StrSplit CONCEPT_API_PARAMETERS {
         return 0;
     }
 
-    SYS_INT len_sep = (int)len1;
+    SYS_INT len_sep = len1;
     const char *target = szParam0;
     SYS_INT target_len = len0;
     const char *pos;
@@ -1039,9 +1038,9 @@ CONCEPT_DLL_API CONCEPT_StrNumberSplit CONCEPT_API_PARAMETERS {
     double put_empty = 0;
 
     GET_CHECK_STRING(0, szParam0, "StrNumberSplit : parameter 1 should be a string (STATIC STRING)");
-    SYS_INT len0 = (INTEGER)nDUMMY_FILL;
+    SYS_INT len0 = (SYS_INT)nDUMMY_FILL;
     GET_CHECK_STRING(1, szParam1, "StrNumberSplit : parameter 2 should be a string (STATIC STRING)");
-    SYS_INT len1 = (INTEGER)nDUMMY_FILL;
+    SYS_INT len1 = (SYS_INT)nDUMMY_FILL;
     if (PARAMETERS_COUNT == 3) {
         GET_CHECK_NUMBER(2, put_empty, "StrNumberSplit : parameter 3 should be a number (STATIC NUMBER)");
     }
@@ -1055,7 +1054,7 @@ CONCEPT_DLL_API CONCEPT_StrNumberSplit CONCEPT_API_PARAMETERS {
         return 0;
     }
 
-    SYS_INT len_sep = (int)len1;
+    SYS_INT len_sep = len1;
     const char *target = szParam0;
     SYS_INT target_len = len0;
     const char *pos;
@@ -1118,7 +1117,7 @@ CONCEPT_DLL_API CONCEPT_StrFrom CONCEPT_API_PARAMETERS {
         return 0;
     }
 
-    RETURN_BUFFER(fill_string + (INTEGER)start, mfill_len - start);
+    RETURN_BUFFER(fill_string + (intptr_t)start, mfill_len - start);
     return 0;
 }
 //---------------------------------------------------------------------------
@@ -1147,8 +1146,8 @@ CONCEPT_FUNCTION_IMPL(UTF8ToWide, 1)
         return 0;
     }
 
-    int          len    = PARAM_LEN(0);
-    int          new_sz = len + 1;
+    intptr_t     len    = PARAM_LEN(0);
+    intptr_t     new_sz = len + 1;
     unsigned int *buf   = new unsigned int[new_sz];//size len*4 bytes
     buf[0] = 0;
     new_sz = u8_toucs(buf, new_sz, PARAM(0), len);
@@ -1163,12 +1162,18 @@ CONCEPT_FUNCTION_IMPL(WideToUTF8, 1)
         return 0;
     }
 
-    int  len    = (PARAM_LEN(0)) / sizeof(unsigned int);
-    int  new_sz = len + 1;
-    char *buf   = new char[new_sz];
-    buf[0] = 0;
-    new_sz = u8_toutf8(buf, new_sz, (unsigned int *)PARAM(0), len);
-    RETURN_BUFFER((char *)buf, new_sz * sizeof(unsigned int));
+    intptr_t     len   = (PARAM_LEN(0)) / sizeof(unsigned int);
+    unsigned int *wide = (unsigned int *)PARAM(0);
+    char         *buf  = new char[len * 4 + 1];
+    intptr_t     used  = 0;
+    for (intptr_t i = 0; i < len; i++)
+        used += u8_wc_toutf8(buf + used, wide[i]);
+    buf[used] = 0;
+    if (used) {
+        RETURN_BUFFER(buf, used);
+    } else {
+        RETURN_STRING("");
+    }
     delete[] buf;
 END_IMPL
 //---------------------------------------------------------------------------
@@ -1199,7 +1204,9 @@ CONCEPT_FUNCTION_IMPL(UTF8NextChar, 2)
     T_STRING(UTF8NextChar, 0)
     T_NUMBER(UTF8NextChar, 1)
 
-    int i = PARAM_INT(1);
+    intptr_t i = PARAM_INT(1);
+    if (i < 0)
+        i = 0;
     RETURN_NUMBER(u8_nextchar(PARAM(0), &i, PARAM_LEN(0)));
     SET_NUMBER(1, i);
 END_IMPL
@@ -1208,8 +1215,12 @@ CONCEPT_FUNCTION_IMPL(UTF8Next, 2)
     T_STRING(UTF8Next, 0)
     T_NUMBER(UTF8Next, 1)
 
-    int i = PARAM_INT(1);
-    u8_inc(PARAM(0), &i);
+    intptr_t i = PARAM_INT(1);
+    if (i < 0)
+        i = 0;
+    else
+    if (i < PARAM_LEN(0))
+        u8_inc(PARAM(0), &i);
     RETURN_NUMBER(0);
     SET_NUMBER(1, i);
 END_IMPL
@@ -1218,8 +1229,11 @@ CONCEPT_FUNCTION_IMPL(UTF8Prev, 2)
     T_STRING(UTF8Prev, 0)
     T_NUMBER(UTF8Prev, 1)
 
-    int i = PARAM_INT(1);
-    u8_dec(PARAM(0), &i);
+    intptr_t i = PARAM_INT(1);
+    if (i > PARAM_LEN(0))
+        i = PARAM_LEN(0);
+    if (i > 0)
+        u8_dec(PARAM(0), &i);
     RETURN_NUMBER(0);
     SET_NUMBER(1, i);
 END_IMPL
@@ -1231,10 +1245,10 @@ CONCEPT_FUNCTION_IMPL(UTF8Escape, 1)
         return 0;
     }
 
-    int  sz   = (PARAM_LEN(0)) * 16 + 1; //(max 4 bytes per char, 3 for digit and one for slash
+    intptr_t sz = (PARAM_LEN(0)) * 16 + 1; //(max 4 bytes per char, 3 for digit and one for slash
     char *buf = new char[sz];
     buf[0] = 0;
-    int len = u8_escape(buf, sz, PARAM(0), 0, PARAM_LEN(0));
+    intptr_t len = u8_escape(buf, sz, PARAM(0), 0, PARAM_LEN(0));
     RETURN_BUFFER(buf, len);
     delete[] buf;
 END_IMPL
@@ -1246,10 +1260,10 @@ CONCEPT_FUNCTION_IMPL(UTF8Unescape, 1)
         return 0;
     }
 
-    int  sz   = (PARAM_LEN(0)) * 4 + 1;
+    intptr_t sz = (PARAM_LEN(0)) * 4 + 1;
     char *buf = new char[sz];
     buf[0] = 0;
-    int len = u8_unescape(buf, sz, PARAM(0));
+    intptr_t len = u8_unescape(buf, sz, PARAM(0));
     RETURN_BUFFER(buf, len);
     delete[] buf;
 END_IMPL
@@ -1264,9 +1278,9 @@ CONCEPT_FUNCTION_IMPL(UTF8Length, 1)
     }
 END_IMPL
 //---------------------------------------------------------------------------
-int toLower(char *str, int length, char *out, bool turkic = false) {
-    int offs       = 0;
-    int out_offset = 0;
+intptr_t toLower(char *str, intptr_t length, char *out, bool turkic = false) {
+    intptr_t offs       = 0;
+    intptr_t out_offset = 0;
 
     while (length > 0) {
         short new_char[4] = { -1, -1, -1, -1 };
@@ -8203,7 +8217,7 @@ int toLower(char *str, int length, char *out, bool turkic = false) {
         }
 
         if (!old_char_len) {
-            int pre_offs = offs;
+            intptr_t pre_offs = offs;
             //(isutf(str[++offs]) && (length--)) || (isutf(str[++offs]) && (length--)) || (isutf(str[++offs]) && (length--)) || ((++offs) && (length--));
             (void)(isutf(str[++offs]) || isutf(str[++offs]) ||
                    isutf(str[++offs]) || ++offs);
@@ -8231,9 +8245,9 @@ int toLower(char *str, int length, char *out, bool turkic = false) {
 }
 
 //---------------------------------------------------------------------------
-int toUpper(char *str, int length, char *out, bool turkic = false) {
-    int offs       = 0;
-    int out_offset = 0;
+intptr_t toUpper(char *str, intptr_t length, char *out, bool turkic = false) {
+    intptr_t offs       = 0;
+    intptr_t out_offset = 0;
 
     while (length > 0) {
         short new_char[4] = { -1, -1, -1, -1 };
@@ -15185,7 +15199,7 @@ int toUpper(char *str, int length, char *out, bool turkic = false) {
         }
 
         if (!old_char_len) {
-            int pre_offs = offs;
+            intptr_t pre_offs = offs;
             //(isutf(str[++offs]) && (length--)) || (isutf(str[++offs]) && (length--)) || (isutf(str[++offs]) && (length--)) || ((++offs) && (length--));
             (void)(isutf(str[++offs]) || isutf(str[++offs]) ||
                    isutf(str[++offs]) || ++offs);
@@ -15216,18 +15230,17 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(UTF8ToLower, 1, 2)
         turkic = (bool)PARAM_INT(1);
     }
 
-    INTEGER blen = PARAM_LEN(0);
+    intptr_t blen = PARAM_LEN(0);
     if (blen) {
-        char *target = 0;
-        CORE_NEW(blen * 3 + 1, target);
-        target[blen] = 0;
-
+        intptr_t size = blen * 3 + 1;
+        char *target = NewResult(Invoke, size);
         if (!target) {
             RETURN_STRING("");
             return 0;
         }
-        int len = toLower(PARAM(0), blen, target, turkic);
-        SetVariable(RESULT, -1, target, len);
+        target[blen] = 0;
+        intptr_t len = toLower(PARAM(0), blen, target, turkic);
+        SetResult(SetVariable, RESULT, target, len, size);
     } else
         RETURN_STRING("");
 END_IMPL
@@ -15239,18 +15252,17 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(UTF8ToUpper, 1, 2)
         T_NUMBER(UTF8ToUpper, 1)
         turkic = (bool)PARAM_INT(1);
     }
-    INTEGER blen = PARAM_LEN(0);
+    intptr_t blen = PARAM_LEN(0);
     if (blen) {
-        char *target = 0;
-        CORE_NEW(blen * 3 + 1, target);
-        target[blen] = 0;
-
+        intptr_t size = blen * 3 + 1;
+        char *target = NewResult(Invoke, size);
         if (!target) {
             RETURN_STRING("");
             return 0;
         }
-        int len = toUpper(PARAM(0), blen, target, turkic);
-        SetVariable(RESULT, -1, target, len);
+        target[blen] = 0;
+        intptr_t len = toUpper(PARAM(0), blen, target, turkic);
+        SetResult(SetVariable, RESULT, target, len, size);
     } else
         RETURN_STRING("");
 END_IMPL
@@ -15317,14 +15329,15 @@ void phonetic(char *name, char *metaph, int metalen) {
          *nextLTR  = (char *)"ENNNR";
     char *chrptr, *chrptr1;
 
-    int ii, jj, silent, hard, Lng, lastChr;
+    intptr_t ii, jj, Lng, lastChr;
+    int      silent, hard;
 
     char curLtr, prevLtr, nextLtr, nextLtr2, nextLtr3;
 
     int vowelAfter, vowelBefore, frontvAfter;
 
-    char wname[60];
-    char *ename = wname;
+    std::string wname(strlen(name) + 1, '\0');
+    char        *ename = &wname[0];
 
     jj = 0;
     for (ii = 0; name[ii] != '\0'; ii++) {
@@ -15340,12 +15353,12 @@ void phonetic(char *name, char *metaph, int metalen) {
     /* if ae, gn, kn, pn, wr then drop the first letter */
     if ((chrptr = strchr(excpPAIR, ename[0])) != NULLCHAR) {
         chrptr1 = nextLTR + (chrptr - excpPAIR);
-        if (*chrptr1 == ename[1]) strcpy(ename, &ename[1]);
+        if (*chrptr1 == ename[1]) memmove(ename, &ename[1], strlen(&ename[1]) + 1);
     }
     /* change x to s */
     if (ename[0] == 'X') ename[0] = 'S';
     /* get rid of the "h" in "wh" */
-    if (strncmp(ename, "WH", 2) == 0) strcpy(&ename[1], &ename[2]);
+    if (strncmp(ename, "WH", 2) == 0) memmove(&ename[1], &ename[2], strlen(&ename[2]) + 1);
 
     Lng     = strlen(ename);
     lastChr = Lng - 1;      /* index to last character in string makes code easier*/
@@ -15357,7 +15370,7 @@ void phonetic(char *name, char *metaph, int metalen) {
         lastChr        = Lng - 1;
     }
 
-    for (ii = 0; ((strlen(metaph) < metalen) && (ii < Lng)); ii++) {
+    for (ii = 0; ((strlen(metaph) + 2 < (size_t)metalen) && (ii < Lng)); ii++) {
         curLtr = ename[ii];
 
         vowelBefore = (0);
@@ -15589,7 +15602,7 @@ void DestroyMetaString(metastring *s) {
     META_FREE(s);
 }
 
-void IncreaseBuffer(metastring *s, int chars_needed) {
+void IncreaseBuffer(metastring *s, intptr_t chars_needed) {
     META_REALLOC(s->str, (s->bufsize + chars_needed + 10), char);
     if (!s->str)
         return;
@@ -15604,7 +15617,7 @@ void MakeUpper(metastring *s) {
     }
 }
 
-int IsVowel(metastring *s, int pos) {
+int IsVowel(metastring *s, intptr_t pos) {
     char c;
 
     if ((pos < 0) || (pos >= s->length))
@@ -15631,18 +15644,18 @@ int SlavoGermanic(metastring *s) {
         return 0;
 }
 
-int GetLength(metastring *s) {
+intptr_t GetLength(metastring *s) {
     return s->length;
 }
 
-char GetAt(metastring *s, int pos) {
+char GetAt(metastring *s, intptr_t pos) {
     if ((pos < 0) || (pos >= s->length))
         return '\0';
 
     return (char)*(s->str + pos);
 }
 
-void SetAt(metastring *s, int pos, char c) {
+void SetAt(metastring *s, intptr_t pos, char c) {
     if ((pos < 0) || (pos >= s->length))
         return;
 
@@ -15652,7 +15665,7 @@ void SetAt(metastring *s, int pos, char c) {
 /*
    Caveats: the START value is 0 based
  */
-int StringAt(metastring *s, int start, int length, ...) {
+int StringAt(metastring *s, intptr_t start, int length, ...) {
     char    *test;
     char    *pos;
     va_list ap;
@@ -15689,12 +15702,12 @@ void MetaphAdd(metastring *s, const char *new_str) {
     s->length += add_length;
 }
 
-void DoubleMetaphone(char *str, int length, char **codes) {
+void DoubleMetaphone(char *str, intptr_t length, char **codes) {
     metastring *original;
     metastring *primary;
     metastring *secondary;
-    int        current;
-    int        last;
+    intptr_t   current;
+    intptr_t   last;
 
     current = 0;
     /* we need the real length and last prior to padding */
@@ -16562,9 +16575,9 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(DoubleMetaphone, 1, 2)
     DoubleMetaphone(name, PARAM_LEN(0), codes);
     if (PARAMETERS_COUNT > 1) {
         if (codes[1]) {
-            SET_STRING(2, codes[1]);
+            SET_STRING(1, codes[1]);
         } else {
-            SET_STRING(2, "");
+            SET_STRING(1, "");
         }
     }
     if (codes[0]) {
@@ -16692,7 +16705,7 @@ CONCEPT_FUNCTION_IMPL(StrMove, 3)
     T_STRING(StrMove, 1)
     T_NUMBER(StrMove, 2)
 
-    int from = PARAM_INT(2);
+    intptr_t from = PARAM_INT(2);
     if (from < 0)
         from = 0;
     if (from > PARAM_LEN(1))
@@ -16705,7 +16718,7 @@ CONCEPT_FUNCTION_IMPL(StrMove, 3)
         } else {
             SET_BUFFER(0, PARAM(1), from);
 
-            int len = PARAM_LEN(1) - from; 
+            intptr_t len = PARAM_LEN(1) - from; 
             memmove(PARAM(1), PARAM(1) + from, len);
 
             Invoke(INVOKE_RESIZE_STRING, PARAMETER(1), (intptr_t)len);
@@ -16713,7 +16726,7 @@ CONCEPT_FUNCTION_IMPL(StrMove, 3)
     }
 END_IMPL
 //---------------------------------------------------------------------------
-void setArrayElement(void *RESULT, INVOKE_CALL Invoke, const char *key, int key_len, const char *value, int value_len) {
+void setArrayElement(void *RESULT, INVOKE_CALL Invoke, const char *key, intptr_t key_len, const char *value, intptr_t value_len) {
     const char *no_key = "::";
     const char *empty_value = "";
     char key_buffer[0x100];
@@ -16751,13 +16764,13 @@ void setArrayElement(void *RESULT, INVOKE_CALL Invoke, const char *key, int key_
     if ((key_len <= 0) && (value_len <= 0))
         return;
 
-    if (key_len >= sizeof(key_buffer))
-        key_len = sizeof(key_buffer);
+    if (key_len >= (intptr_t)sizeof(key_buffer))
+        key_len = sizeof(key_buffer) - 1;
 
     if ((!key) || (key_len <= 0)) {
         key = no_key;
     } else {
-        int i;
+        intptr_t i;
         for (i = 0; i < key_len; i ++)
             key_buffer[i] = tolower(key[i]);
         key_buffer[key_len] = 0;
@@ -16780,11 +16793,11 @@ void setArrayElement(void *RESULT, INVOKE_CALL Invoke, const char *key, int key_
     Invoke(INVOKE_GET_VARIABLE, var, &type, &szData, &nData);
 
     char *buf = NULL;
-    int len;
+    intptr_t len;
 
     switch (type) {
         case VARIABLE_STRING:
-            len = (int)nData;
+            len = (intptr_t)nData;
             if (len > 0) {
                 buf = (char *)malloc(len + 1);
                 if (buf) {
@@ -16832,33 +16845,40 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(StrKeyValue, 1, 3)
     CREATE_ARRAY(RESULT);
 
     char *str = PARAM(0);
-    int len = PARAM_LEN(0);
-    int in_key = 0;
-    int in_val = 0;
-    int key_len = 0;
+    intptr_t len = PARAM_LEN(0);
+    intptr_t in_key = 0;
+    intptr_t in_val = 0;
+    intptr_t key_len = 0;
     char *key = str;
     if ((str) && (len > 0)) {
-        int i;
+        intptr_t i;
         for (i = 0; i < len; i ++) {
             char ch = str[i];
             switch (ch) {
                 case '\n':
                     // new line
-                    if (!in_val) {
-                        int line_len = (str - key) + i - 1;
-                        if ((PARAMETERS_COUNT > 2) && (skip_lines)) {
-                            if (line_len > 0) {
-                                if (as_array) {
-                                    Invoke(INVOKE_SET_ARRAY_ELEMENT, PARAMETER(2), (INTEGER)Invoke(INVOKE_GET_ARRAY_COUNT, PARAMETER(2)), (INTEGER)VARIABLE_STRING, (char *)key, (NUMBER)line_len);
-                                } else {
-                                    SET_BUFFER(2, key, line_len);
+                    {
+                        // the line ends before '\n' or "\r\n"
+                        intptr_t end = i;
+                        if ((end > key - str) && (str[end - 1] == '\r'))
+                            end--;
+
+                        if (!in_val) {
+                            intptr_t line_len = end - (key - str);
+                            if (skip_lines) {
+                                if ((PARAMETERS_COUNT > 2) && (line_len > 0)) {
+                                    if (as_array) {
+                                        Invoke(INVOKE_SET_ARRAY_ELEMENT, PARAMETER(2), (INTEGER)Invoke(INVOKE_GET_ARRAY_COUNT, PARAMETER(2)), (INTEGER)VARIABLE_STRING, (char *)key, (NUMBER)line_len);
+                                    } else {
+                                        SET_BUFFER(2, key, line_len);
+                                    }
                                 }
+                            } else {
+                                setArrayElement(RESULT, Invoke, NULL, 0, key, line_len);
                             }
                         } else {
-                            setArrayElement(RESULT, Invoke, NULL, 0, key, key_len);
+                            setArrayElement(RESULT, Invoke, key, key_len, str + in_val, end - in_val);
                         }
-                    } else {
-                        setArrayElement(RESULT, Invoke, key, key_len, str + in_val, i - in_val - 1);
                     }
                     if (skip_lines)
                         skip_lines --;
@@ -16901,11 +16921,11 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(PhraseSplit, 1, 2)
 
     CREATE_ARRAY(RESULT);
     char *str = PARAM(0);
-    int len = PARAM_LEN(0);
-    int start = 0;
+    intptr_t len = PARAM_LEN(0);
+    intptr_t start = 0;
     INTEGER index = 0;
-    int str_len;
-    for (int i = 0; i < len; i ++) {
+    intptr_t str_len;
+    for (intptr_t i = 0; i < len; i ++) {
         switch (str[i]) {
             case '.':
             case '!':
@@ -16947,7 +16967,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(LeftOf, 2, 3)
     }
 
     const char* sep = PARAM(1);
-    INTEGER len_sep = PARAM_LEN(1);
+    intptr_t len_sep = PARAM_LEN(1);
 
     if ((len_sep == 0) || (PARAM_LEN(0) == 0)) {
         RETURN_STRING(default_value);
@@ -16961,7 +16981,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(LeftOf, 2, 3)
         pos = strstr(PARAM(0), sep);
 
     if (pos) {
-        INTEGER buf_len = pos - PARAM(0);
+        intptr_t buf_len = pos - PARAM(0);
         RETURN_BUFFER(PARAM(0), buf_len);
     } else {
         RETURN_STRING(default_value);
@@ -16978,7 +16998,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(RightOf, 2, 3)
     }
 
     const char* sep = PARAM(1);
-    INTEGER len_sep = PARAM_LEN(1);
+    intptr_t len_sep = PARAM_LEN(1);
 
     if ((len_sep == 0) || (PARAM_LEN(0) == 0)) {
         RETURN_STRING(default_value);
@@ -17012,8 +17032,8 @@ CONCEPT_FUNCTION_IMPL(LevenshteinDistance, 2)
     T_STRING(LevenshteinDistance, 0);
     T_STRING(LevenshteinDistance, 1);
 
-    int n = (PARAM(0)) ? u8_strlen(PARAM(0), PARAM_LEN(0)) + 1 : 0;
-    int m = (PARAM(1)) ? u8_strlen(PARAM(1), PARAM_LEN(1)) + 1 : 0;
+    intptr_t n = (PARAM(0)) ? u8_strlen(PARAM(0), PARAM_LEN(0)) + 1 : 0;
+    intptr_t m = (PARAM(1)) ? u8_strlen(PARAM(1), PARAM_LEN(1)) + 1 : 0;
 
     if (n < 2) {
         RETURN_NUMBER(m);
@@ -17038,12 +17058,12 @@ CONCEPT_FUNCTION_IMPL(LevenshteinDistance, 2)
     for (j = 0; j < m; j++)
         d[0][j] = j;
 
-    int idx_0 = 0;
+    intptr_t idx_0 = 0;
     for (i = 1; i < n; i++) {
         // Current char in string s
         int s0 = u8_nextchar(PARAM(0), &idx_0, PARAM_LEN(0));
 
-        int idx_1 = 0;
+        intptr_t idx_1 = 0;
         for (j = 1; j < m; j++) {
             int jm1 = j - 1;
             int im1 = i - 1;
@@ -17068,8 +17088,8 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(StrSlice, 3, 5)
     T_STRING(StrSlice, 1);
     T_NUMBER(StrSlice, 2);
 
-    int len;
-    int start = PARAM_INT(2);
+    intptr_t len;
+    intptr_t start = PARAM_INT(2);
     int link_buffer = 0;
     if (PARAMETERS_COUNT > 3) {
         T_NUMBER(StrSlice, 3);
@@ -17089,8 +17109,8 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(StrSlice, 3, 5)
     if (len < 0)
         len = 0;
 
-    int end      = (int)start + (int)len;
-    int fill_len = (int)PARAM_LEN(1);
+    intptr_t end      = start + len;
+    intptr_t fill_len = PARAM_LEN(1);
 
     if (!fill_len) {
         RETURN_NUMBER(0);
@@ -17100,7 +17120,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(StrSlice, 3, 5)
     if (end > fill_len)
         end = fill_len;
 
-    char *result = PARAM(1) + (INTEGER)start;
+    char *result = PARAM(1) + start;
 
     if (end - start <= 0) {
         SET_STRING(0, "");

@@ -3,6 +3,7 @@
 
 #include <string>
 #include <assert.h>
+#include <stdint.h>
 
 const char HEX2DEC[256] =
 {
@@ -35,7 +36,7 @@ std::string UriDecode(const std::string& sSrc) {
     // for future extension"
 
     const unsigned char        *pSrc        = (const unsigned char *)sSrc.c_str();
-    const int                  SRC_LEN      = sSrc.length();
+    const intptr_t             SRC_LEN      = sSrc.length();
     const unsigned char *const SRC_END      = pSrc + SRC_LEN;
     const unsigned char *const SRC_LAST_DEC = SRC_END - 2;    // last decodable '%'
 
@@ -94,7 +95,7 @@ const char SAFE[256] =
 std::string UriEncode(const std::string& sSrc) {
     const char                 DEC2HEX[16 + 1] = "0123456789ABCDEF";
     const unsigned char        *pSrc           = (const unsigned char *)sSrc.c_str();
-    const int                  SRC_LEN         = sSrc.length();
+    const intptr_t             SRC_LEN         = sSrc.length();
     unsigned char *const       pStart          = new unsigned char[SRC_LEN * 3];
     unsigned char              *pEnd           = pStart;
     const unsigned char *const SRC_END         = pSrc + SRC_LEN;

@@ -53,11 +53,11 @@ int u8_seqlen(char *s) {
    for all the characters.
    if sz = srcsz+1 (i.e. 4*srcsz+4 bytes), there will always be enough space.
  */
-int u8_toucs(utf8_int32_t *dest, int sz, char *src, int srcsz) {
+intptr_t u8_toucs(utf8_int32_t *dest, intptr_t sz, char *src, intptr_t srcsz) {
     utf8_int32_t ch;
     char         *src_end = src + srcsz;
     int          nb;
-    int          i = 0;
+    intptr_t     i = 0;
 
     while (i < sz - 1) {
         nb = trailingBytesForUTF8[(unsigned char)*src];
@@ -106,9 +106,9 @@ done_toucs:
    the NUL as well.
    the destination string will never be bigger than the source string.
  */
-int u8_toutf8(char *dest, int sz, utf8_int32_t *src, int srcsz) {
+intptr_t u8_toutf8(char *dest, intptr_t sz, utf8_int32_t *src, intptr_t srcsz) {
     utf8_int32_t ch;
-    int          i         = 0;
+    intptr_t     i         = 0;
     char         *dest_end = dest + sz;
 
     while (srcsz < 0 ? src[i] != 0 : i < srcsz) {
@@ -170,8 +170,8 @@ int u8_wc_toutf8(char *dest, utf8_int32_t ch) {
 }
 
 /* charnum => byte offset */
-int u8_offset(char *str, int charnum, int max_len) {
-    int offs = 0;
+intptr_t u8_offset(char *str, intptr_t charnum, intptr_t max_len) {
+    intptr_t offs = 0;
 
     if (charnum >= max_len)
         return 0;
@@ -187,8 +187,8 @@ int u8_offset(char *str, int charnum, int max_len) {
 }
 
 /* byte offset => charnum */
-int u8_charnum(char *s, int offset) {
-    int charnum = 0, offs = 0;
+intptr_t u8_charnum(char *s, intptr_t offset) {
+    intptr_t charnum = 0, offs = 0;
 
     while (offs < offset && s[offs]) {
         (void)(isutf(s[++offs]) || isutf(s[++offs]) ||
@@ -199,9 +199,9 @@ int u8_charnum(char *s, int offset) {
 }
 
 /* number of characters */
-int u8_strlen(char *s, int max_len) {
-    int count = 0;
-    int i     = 0;
+intptr_t u8_strlen(char *s, intptr_t max_len) {
+    intptr_t count = 0;
+    intptr_t i     = 0;
 
     while (u8_nextchar(s, &i, max_len) != 0)
         count++;
@@ -210,7 +210,7 @@ int u8_strlen(char *s, int max_len) {
 }
 
 /* reads the next utf-8 sequence out of a string, updating an index */
-utf8_int32_t u8_nextchar(char *s, int *i, int max_len) {
+utf8_int32_t u8_nextchar(char *s, intptr_t *i, intptr_t max_len) {
     utf8_int32_t ch = 0;
     int          sz = 0;
 
@@ -223,19 +223,22 @@ utf8_int32_t u8_nextchar(char *s, int *i, int max_len) {
         if (*i >= max_len)
             break;
     } while (s[*i] && !isutf(s[*i]));
-    ch -= offsetsFromUTF8[sz - 1];
+    ch -= offsetsFromUTF8[(sz > 6) ? 5 : sz - 1];
 
     return ch;
 }
 
-void u8_inc(char *s, int *i) {
+void u8_inc(char *s, intptr_t *i) {
     (void)(isutf(s[++(*i)]) || isutf(s[++(*i)]) ||
            isutf(s[++(*i)]) || ++(*i));
 }
 
-void u8_dec(char *s, int *i) {
-    (void)(isutf(s[--(*i)]) || isutf(s[--(*i)]) ||
-           isutf(s[--(*i)]) || --(*i));
+void u8_dec(char *s, intptr_t *i) {
+    int n;
+
+    (*i)--;
+    for (n = 0; (n < 3) && (*i > 0) && (!isutf(s[*i])); n++)
+        (*i)--;
 }
 
 int octal_digit(char c) {
@@ -303,13 +306,14 @@ int u8_read_escape_sequence(char *str, utf8_int32_t *dest) {
 /* convert a string with literal \uxxxx or \Uxxxxxxxx characters to UTF-8
    example: u8_unescape(mybuf, 256, "hello\\u220e")
    note the double backslash is needed if called on a C string literal */
-int u8_unescape(char *buf, int sz, char *src) {
-    int          c = 0, amt;
+intptr_t u8_unescape(char *buf, intptr_t sz, char *src) {
+    intptr_t     c = 0;
+    int          amt;
     utf8_int32_t ch;
     char         temp[4];
 
     while (*src && c < sz) {
-        if (*src == '\\') {
+        if ((*src == '\\') && (src[1])) {
             src++;
             amt = u8_read_escape_sequence(src, &ch);
         } else {
@@ -355,8 +359,9 @@ int u8_escape_wchar(char *buf, int sz, utf8_int32_t ch) {
     return snprintf(buf, sz, "%c", (char)ch);
 }
 
-int u8_escape(char *buf, int sz, char *src, int escape_quotes, int max_len) {
-    int c = 0, i = 0, amt;
+intptr_t u8_escape(char *buf, intptr_t sz, char *src, int escape_quotes, intptr_t max_len) {
+    intptr_t c = 0, i = 0;
+    int      amt;
 
     while (src[i] && c < sz) {
         if (i >= max_len)
@@ -377,8 +382,8 @@ int u8_escape(char *buf, int sz, char *src, int escape_quotes, int max_len) {
     return c;
 }
 
-char *u8_strchr(char *s, utf8_int32_t ch, int *charn, int max_len) {
-    int          i = 0, lasti = 0;
+char *u8_strchr(char *s, utf8_int32_t ch, int *charn, intptr_t max_len) {
+    intptr_t     i = 0, lasti = 0;
     utf8_int32_t c;
 
     *charn = 0;
@@ -398,7 +403,7 @@ char *u8_strchr(char *s, utf8_int32_t ch, int *charn, int max_len) {
 }
 
 char *u8_memchr(char *s, utf8_int32_t ch, size_t sz, int *charn) {
-    int          i = 0, lasti = 0;
+    size_t       i = 0, lasti = 0;
     utf8_int32_t c;
     int          csz;
 
