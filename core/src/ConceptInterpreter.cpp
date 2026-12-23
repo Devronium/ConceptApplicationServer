@@ -6926,8 +6926,11 @@ void ConceptInterpreter_DestroyGC(struct ConceptInterpreter *self, PIFAlizator *
                     __gc_array.Reference(LOCAL_CONTEXT_i->CLASS_DATA);
                     Array_GO_GARBAGE((struct Array *)LOCAL_CONTEXT_i->CLASS_DATA, PIF, &__gc_obj, &__gc_array, &__gc_vars, -1, fast_array_clean);
                 }
-                LOCAL_CONTEXT_i->TYPE = VARIABLE_NUMBER;
-                LOCAL_CONTEXT_i->NUMBER_DATA = 0;
+                // a string is freed together with its variable, so it must stay a string
+                if (LOCAL_CONTEXT_i->TYPE != VARIABLE_STRING) {
+                    LOCAL_CONTEXT_i->TYPE = VARIABLE_NUMBER;
+                    LOCAL_CONTEXT_i->NUMBER_DATA = 0;
+                }
             }
             __gc_vars.Reference(LOCAL_CONTEXT_i);
         }
@@ -6954,8 +6957,10 @@ void ConceptInterpreter_DestroyGC(struct ConceptInterpreter *self, PIFAlizator *
                     __gc_array.Reference(LOCAL_CONTEXT_i->CLASS_DATA);
                     Array_GO_GARBAGE((struct Array *)LOCAL_CONTEXT_i->CLASS_DATA, PIF, &__gc_obj, &__gc_array, &__gc_vars);
                 }
-                LOCAL_CONTEXT_i->TYPE = VARIABLE_NUMBER;
-                LOCAL_CONTEXT_i->NUMBER_DATA = 0;
+                if (LOCAL_CONTEXT_i->TYPE != VARIABLE_STRING) {
+                    LOCAL_CONTEXT_i->TYPE = VARIABLE_NUMBER;
+                    LOCAL_CONTEXT_i->NUMBER_DATA = 0;
+                }
             }
         }
         POOL = (VARPool *)POOL->NEXT;

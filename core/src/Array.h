@@ -78,6 +78,7 @@ void Array_CleanIndex(struct Array *self, bool forced = false);
 ARRAY_COUNT_TYPE Array_FindKey(struct Array *self, const char *KEY);
 ARRAY_COUNT_TYPE Array_FindIndex(struct Array *self, ARRAY_COUNT_TYPE index);
 ARRAY_COUNT_TYPE Array_Count(struct Array *self);
+void Array_ScanGarbage(struct Array *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects, char main_call, struct PtrStack &work);
 void Array_GO_GARBAGE(struct Array *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects = -1, char main_call = 0);
 void Array_UnlinkObjects(struct Array *self);
 VariableDATA *Array_NewArray(struct Array *self);

@@ -16,6 +16,7 @@ struct CompiledClass {
     signed char reachable;
 };
 
+void Garbage_Drain(struct PtrStack &work, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects);
 void CompiledClass__GO_GARBAGE(struct CompiledClass *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects = -1);
 const ClassCode *CompiledClass_GetClass(const struct CompiledClass *self);
 VariableDATA **CompiledClass_GetContext(const struct CompiledClass *self);

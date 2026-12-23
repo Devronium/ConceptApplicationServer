@@ -1,4 +1,6 @@
 #include "Array.h"
+#include "CompiledClass.h"
+#include "GCStack.h"
 #include "ConceptInterpreter.h"
 #include <string.h>
 
@@ -840,7 +842,8 @@ void Array_EnsureSize(struct Array *self, ARRAY_COUNT_TYPE size, VariableDATA *d
     }
 }
 
-void Array_GO_GARBAGE(struct Array *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects, char main_call) {
+// Handles one array of a garbage graph. Nested objects and arrays are added to 'work'.
+void Array_ScanGarbage(struct Array *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects, char main_call, struct PtrStack &work) {
     if (self->LINKS < 0)
         return;
 
@@ -879,7 +882,7 @@ void Array_GO_GARBAGE(struct Array *self, void *PIF, GarbageCollector *__gc_obj,
                         if ((check_objects == -1) || ((((struct CompiledClass *)CLASS_DATA)->reachable & check_objects) != check_objects)) {
                             if (!__gc_obj->IsReferenced(CLASS_DATA)) {
                                 __gc_obj->Reference(CLASS_DATA);
-                                CompiledClass__GO_GARBAGE((struct CompiledClass *)CLASS_DATA, PIF, __gc_obj, __gc_array, __gc_vars, check_objects);
+                                work.Push((uintptr_t)CLASS_DATA);
                                 Var->TYPE = VARIABLE_NUMBER;
                                 Var->NUMBER_DATA = 0;
                             }
@@ -891,7 +894,7 @@ void Array_GO_GARBAGE(struct Array *self, void *PIF, GarbageCollector *__gc_obj,
                         if ((check_objects == -1) || ((((struct Array *)Var->CLASS_DATA)->reachable & check_objects) != check_objects)) {
                             if (!__gc_array->IsReferenced(Var->CLASS_DATA)) {
                                 __gc_array->Reference(Var->CLASS_DATA);
-                                Array_GO_GARBAGE((struct Array *)Var->CLASS_DATA, PIF, __gc_obj, __gc_array, __gc_vars, check_objects);
+                                work.Push((uintptr_t)Var->CLASS_DATA | GC_ITEM_ARRAY);
                                 Var->TYPE = VARIABLE_NUMBER;
                                 Var->NUMBER_DATA = 0;
                             }
@@ -904,6 +907,12 @@ void Array_GO_GARBAGE(struct Array *self, void *PIF, GarbageCollector *__gc_obj,
         }
         CURRENT = CURRENT->NEXT;
     }
+}
+
+void Array_GO_GARBAGE(struct Array *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects, char main_call) {
+    PtrStack work;
+    Array_ScanGarbage(self, PIF, __gc_obj, __gc_array, __gc_vars, check_objects, main_call, work);
+    Garbage_Drain(work, PIF, __gc_obj, __gc_array, __gc_vars, check_objects);
 }
 
 VariableDATA *Array_NewArray(struct Array *self) {
@@ -1036,7 +1045,7 @@ void Array_UnlinkObjects(struct Array *self) {
     self->NODE_COUNT = 0;
 }
 
-void delete_Array(struct Array *self) {
+static void Array_Release(struct Array *self) {
     bool delete_var = true;
 
     if (self->LINKS < 0)
@@ -1074,6 +1083,13 @@ void delete_Array(struct Array *self) {
         FAST_FREE(PIF, self->Keys);
     }
     FreeArray(self);
+}
+
+void delete_Array(struct Array *self) {
+    if (!Release_Enter((uintptr_t)self | GC_ITEM_ARRAY, self->LINKS, &self->reachable))
+        return;
+    Array_Release(self);
+    Release_Leave();
 }
 
 struct Array *Array_SortArrayElementsByKey(struct Array *self) {

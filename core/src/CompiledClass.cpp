@@ -1,6 +1,7 @@
 #include "CompiledClass.h"
 #include "ClassMember.h"
 #include "ConceptInterpreter.h"
+#include "GCStack.h"
 
 POOLED_IMPLEMENTATION(CompiledClass)
 
@@ -70,6 +71,99 @@ const char *CompiledClass_GetClassName(const struct CompiledClass *self) {
     return NULL_STRING;
 }
 
+// Handles one object of a garbage graph. Nested objects and arrays are added to 'work'.
+static void CompiledClass_ScanGarbage(struct CompiledClass *CC, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects, PtrStack &work) {
+    if (CC->LINKS < 0)
+        return;
+
+    const bool all = (check_objects == -1);
+
+    CC->LINKS++;
+
+    // more efficient than calling CallAllDestructors, but it crashes with some cyclic object references
+    // if (CC->_Class->DESTRUCTOR)
+    //    CompiledClass_Destroy(CC, (PIFAlizator *)PIF);
+
+    // CC->LINKS = -1;
+
+    VariableDATA **ctx = CC->_CONTEXT;
+    if (!ctx)
+        return;
+
+    const int count = CC->_Class->DataMembersCount;
+    for (int i = 0; i < count; i++) {
+        VariableDATA *Var = ctx[i];
+        if (!Var)
+            continue;
+
+        if (all) {
+            Var->LINKS++;
+            __gc_vars->Reference(Var);
+        } else {
+            if (Var->LINKS <= 1)
+                __gc_vars->Reference(Var);
+            else
+                Var->LINKS--;
+        }
+
+        void *VD_DATA = Var->CLASS_DATA;
+        if (!VD_DATA)
+            continue;
+
+        const int vtype = Var->TYPE;
+        if ((vtype == VARIABLE_CLASS) || (vtype == VARIABLE_DELEGATE)) {
+            void *CLASS_DATA = VD_DATA;
+            if (vtype == VARIABLE_DELEGATE) {
+                CLASS_DATA = delegate_Class(VD_DATA);
+                free_Delegate(VD_DATA);
+                Var->CLASS_DATA = NULL;
+            }
+            CompiledClass *CC2 = (struct CompiledClass *)CLASS_DATA;
+            if (CC2->LINKS >= 0) {
+                if (all || ((CC2->reachable & check_objects) != check_objects)) {
+                    if (!all)
+                        CC2->reachable = check_objects;
+                    if (!__gc_obj->IsReferenced(CC2)) {
+                        __gc_obj->Reference(CC2);
+                        if (CC2->_CONTEXT)
+                            work.Push((uintptr_t)CC2);
+                    }
+                } else {
+                    RESET_VARIABLE(Var, NULL);
+                }
+            }
+            Var->NUMBER_DATA = 0;
+            Var->TYPE = VARIABLE_NUMBER;
+        } else
+        if (vtype == VARIABLE_ARRAY) {
+            struct Array *arr = (struct Array *)VD_DATA;
+            if (all || ((arr->reachable & check_objects) != check_objects)) {
+                if (!all)
+                    arr->reachable = check_objects;
+                if (!__gc_array->IsReferenced(VD_DATA)) {
+                    __gc_array->Reference(VD_DATA);
+                    work.Push((uintptr_t)arr | GC_ITEM_ARRAY);
+                    // ensure never visited again
+                    Var->NUMBER_DATA = 0;
+                    Var->TYPE = VARIABLE_NUMBER;
+                }
+            } else {
+                RESET_VARIABLE(Var, NULL);
+            }
+        }
+    }
+}
+
+void Garbage_Drain(PtrStack &work, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects) {
+    while (work.count) {
+        uintptr_t item = work.Pop();
+        if (item & GC_ITEM_ARRAY)
+            Array_ScanGarbage((struct Array *)(item & ~(uintptr_t)GC_ITEM_ARRAY), PIF, __gc_obj, __gc_array, __gc_vars, check_objects, 0, work);
+        else
+            CompiledClass_ScanGarbage((struct CompiledClass *)item, __gc_obj, __gc_array, __gc_vars, check_objects, work);
+    }
+}
+
 void CompiledClass__GO_GARBAGE(struct CompiledClass *self, void *PIF, GarbageCollector *__gc_obj, GarbageCollector *__gc_array, GarbageCollector *__gc_vars, signed char check_objects) {
     if (self->LINKS < 0)
         return;
@@ -77,155 +171,9 @@ void CompiledClass__GO_GARBAGE(struct CompiledClass *self, void *PIF, GarbageCol
     // ensure is not deleted
     self->LINKS++;
 
-#ifdef USE_RECURSIVE_MARKINGS
-    if (self->_Class->DESTRUCTOR)
-        CompiledClass_Destroy(self, (PIFAlizator *)PIF);
-
-    if (!self->_CONTEXT) {
-        self->LINKS = -1;
-        return;
-    }
-
-    VariableDATA **r_CONTEXT = self->_CONTEXT;
-    self->_CONTEXT = NULL;
-
-    INTEGER Count = _Class->DataMembersCount;
-
-    for (INTEGER i = 0; i < Count; i++) {
-        if (r_CONTEXT [i]) {
-            // ensure is not deleted
-            r_CONTEXT [i]->LINKS++;
-            __gc_vars->Reference(r_CONTEXT[i]);
-            void *orig_data = r_CONTEXT [i]->CLASS_DATA;
-            if (orig_data) {
-                if ((r_CONTEXT [i]->TYPE == VARIABLE_CLASS) || (r_CONTEXT [i]->TYPE == VARIABLE_DELEGATE)) {
-                    if (orig_data != self) {
-                        __gc_obj->Reference(orig_data);
-                        void *CLASS_DATA = Var->CLASS_DATA;
-                        if (Var->TYPE == VARIABLE_DELEGATE) {
-                            CLASS_DATA = delegate_Class(CLASS_DATA);
-                            free_Delegate(Var->CLASS_DATA);
-                            Var->CLASS_DATA = NULL;
-                        }
-                        ((struct CompiledClass *)CLASS_DATA)->__GO_GARBAGE(PIF, __gc_obj, __gc_array, __gc_vars);
-                    }
-                    orig_data = 0;
-                } else
-                if (r_CONTEXT [i]->TYPE == VARIABLE_ARRAY) {
-                    __gc_array->Reference(orig_data);
-                    ((struct Array *)orig_data)->__GO_GARBAGE(PIF, __gc_obj, __gc_array, __gc_vars);
-                    orig_data = 0;
-                }
-            }
-        }
-    }
-    FAST_FREE(r_CONTEXT);
-    self->LINKS = -1;
-#else
-    // Work list lives on the stack; only spills to the heap for big object graphs.
-    struct CompiledClass *stackInspect[0x100];
-    struct CompiledClass **toInspect = stackInspect;
-    int inspectSize = 0x100;
-    int inspectPos  = 1;
-    toInspect[0] = self;
-
-    const bool all = (check_objects == -1);
-
-    for (int j = 0; j < inspectPos; j++) {
-        struct CompiledClass *CC = toInspect[j];
-        if (CC->LINKS < 0)
-            continue;
-
-        CC->LINKS++;
-
-        // more efficient than calling CallAllDestructors, but it crashes with some cyclic object references
-        // if (CC->_Class->DESTRUCTOR)
-        //    CompiledClass_Destroy(CC, (PIFAlizator *)PIF);
-
-        // CC->LINKS = -1;
-
-        VariableDATA **ctx = CC->_CONTEXT;
-        if (!ctx)
-            continue;
-
-        const int count = CC->_Class->DataMembersCount;
-        for (int i = 0; i < count; i++) {
-            VariableDATA *Var = ctx[i];
-            if (!Var)
-                continue;
-
-            if (all) {
-                Var->LINKS++;
-                __gc_vars->Reference(Var);
-            } else {
-                if (Var->LINKS <= 1)
-                    __gc_vars->Reference(Var);
-                else
-                    Var->LINKS--;
-            }
-
-            void *VD_DATA = Var->CLASS_DATA;
-            if (!VD_DATA)
-                continue;
-
-            const int vtype = Var->TYPE;
-            if ((vtype == VARIABLE_CLASS) || (vtype == VARIABLE_DELEGATE)) {
-                void *CLASS_DATA = VD_DATA;
-                if (vtype == VARIABLE_DELEGATE) {
-                    CLASS_DATA = delegate_Class(VD_DATA);
-                    free_Delegate(VD_DATA);
-                    Var->CLASS_DATA = NULL;
-                }
-                CompiledClass *CC2 = (struct CompiledClass *)CLASS_DATA;
-                if (CC2->LINKS >= 0) {
-                    if (all || ((CC2->reachable & check_objects) != check_objects)) {
-                        if (!all)
-                            CC2->reachable = check_objects;
-                        if (!__gc_obj->IsReferenced(CC2)) {
-                            __gc_obj->Reference(CC2);
-                            if (CC2->_CONTEXT) {
-                                if (inspectPos >= inspectSize) {
-                                    if (inspectSize > 1024 * 1024)
-                                        inspectSize += 1024 * 1024;
-                                    else
-                                        inspectSize *= 2;
-                                    if (toInspect == stackInspect) {
-                                        toInspect = (struct CompiledClass **)malloc(sizeof(struct CompiledClass *) * inspectSize);
-                                        memcpy(toInspect, stackInspect, sizeof(stackInspect));
-                                    } else
-                                        toInspect = (struct CompiledClass **)realloc(toInspect, sizeof(struct CompiledClass *) * inspectSize);
-                                }
-                                toInspect[inspectPos++] = CC2;
-                            }
-                        }
-                    } else {
-                        RESET_VARIABLE(Var, NULL);
-                    }
-                }
-                Var->NUMBER_DATA = 0;
-                Var->TYPE = VARIABLE_NUMBER;
-            } else
-            if (vtype == VARIABLE_ARRAY) {
-                struct Array *arr = (struct Array *)VD_DATA;
-                if (all || ((arr->reachable & check_objects) != check_objects)) {
-                    if (!all)
-                        arr->reachable = check_objects;
-                    if (!__gc_array->IsReferenced(VD_DATA)) {
-                        __gc_array->Reference(VD_DATA);
-                        Array_GO_GARBAGE(arr, PIF, __gc_obj, __gc_array, __gc_vars, check_objects);
-                        // ensure never visited again
-                        Var->NUMBER_DATA = 0;
-                        Var->TYPE = VARIABLE_NUMBER;
-                    }
-                } else {
-                    RESET_VARIABLE(Var, NULL);
-                }
-            }
-        }
-    }
-    if (toInspect != stackInspect)
-        free(toInspect);
-#endif
+    PtrStack work;
+    CompiledClass_ScanGarbage(self, __gc_obj, __gc_array, __gc_vars, check_objects, work);
+    Garbage_Drain(work, PIF, __gc_obj, __gc_array, __gc_vars, check_objects);
 }
 
 const ClassCode *CompiledClass_GetClass(const struct CompiledClass *self) {
@@ -309,7 +257,7 @@ void CompiledClass_UnlinkObjects(struct CompiledClass *self) {
     self->_CONTEXT = 0;
 }
 
-void delete_CompiledClass(struct CompiledClass *self, SCStack *STACK_TRACE) {
+static void CompiledClass_Release(struct CompiledClass *self, SCStack *STACK_TRACE) {
     if (self->LINKS < 0) {
         FreeClassObject(self);
         return;
@@ -449,4 +397,59 @@ void delete_CompiledClass(struct CompiledClass *self, SCStack *STACK_TRACE) {
     }
 #endif
     FreeClassObject(self);
+}
+
+#ifdef _MSC_VER
+ #define RELEASE_TLS    __declspec(thread)
+#else
+ #define RELEASE_TLS    __thread
+#endif
+
+static RELEASE_TLS int      release_depth  = 0;
+static RELEASE_TLS PtrStack *release_queue = NULL;
+
+bool Release_Enter(uintptr_t item, intptr_t links, signed char *reachable) {
+    // links < 0: the garbage collector is freeing it, which does not recurse
+    if ((release_depth >= MAX_RELEASE_DEPTH) && (links >= 0)) {
+        if (!release_queue)
+            release_queue = new PtrStack();
+        // lock it, so that a collection triggered meanwhile leaves it alone
+        *reachable |= 0x1C;
+        release_queue->Push(item);
+        return false;
+    }
+    release_depth++;
+    return true;
+}
+
+void Release_Leave() {
+    if ((release_depth == 1) && (release_queue)) {
+        // queued containers are released from here, a shallow point of the C stack
+        while (release_queue->count) {
+            uintptr_t item = release_queue->Pop();
+            if (item & GC_ITEM_ARRAY) {
+                struct Array *arr = (struct Array *)(item & ~(uintptr_t)GC_ITEM_ARRAY);
+                arr->reachable &= ~0x1C;
+                delete_Array(arr);
+            } else {
+                struct CompiledClass *CC = (struct CompiledClass *)item;
+                CC->reachable &= ~0x1C;
+                delete_CompiledClass(CC);
+            }
+        }
+        delete release_queue;
+        release_queue = NULL;
+    }
+    release_depth--;
+}
+
+bool Release_Active() {
+    return release_depth > 0;
+}
+
+void delete_CompiledClass(struct CompiledClass *self, SCStack *STACK_TRACE) {
+    if (!Release_Enter((uintptr_t)self, self->LINKS, &self->reachable))
+        return;
+    CompiledClass_Release(self, STACK_TRACE);
+    Release_Leave();
 }

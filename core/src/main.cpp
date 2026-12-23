@@ -11,6 +11,7 @@
 #include "Debugger.h"
 #include "ConceptTypes.h"
 #include "ConceptInterpreter.h"
+#include "GCStack.h"
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -46,7 +47,6 @@ POOLED_IMPLEMENTATION(tsParamList)
 THREADED_FLAG NOTIFY_PARENT RemoteNotifyParent = 0;
 THREADED_FLAG void *cache_buffer = 0;
 
-int MarkRecursive(void *PIF, struct Array *arr, signed char reach_id_flag, signed char forced_flag);
 
 struct Container {
     void *R1;
@@ -451,6 +451,10 @@ void *AllocVAR(void *PIF) {
 
 int ModuleCheckReachability(void *PIF) {
 #ifndef SIMPLE_MULTI_THREADING
+    // Called from a finalizer while containers are being released: they are already
+    // unreachable, so collecting now would free them a second time.
+    if (Release_Active())
+        return 0;
     char skip_reachability = ((PIFAlizator *)PIF)->skip_reachability;
     ((PIFAlizator *)PIF)->skip_reachability = 0;
     if (CheckReachability(PIF) > 0) {
@@ -790,168 +794,104 @@ void FreeArray(void *refObject) {
     ALLOC_UNLOCK
 }
 
-int MarkRecursiveClass(void *PIF, struct CompiledClass *CC, signed char reach_id_flag, signed char forced_flag) {
+// Reachability marking. The graph is walked with a work list, not by recursion.
+#define GC_ITEM_FORCED    2
+
+static inline void MarkClass(PtrStack &work, struct CompiledClass *CC, signed char reach_id_flag, signed char forced_flag) {
+    if ((CC->reachable & 0x03) != reach_id_flag) {
+        signed char own_flag = CC->reachable & 0x1C;
+        // marked when queued, so it is queued only once
+        CC->reachable = own_flag | reach_id_flag;
+        if (CC->_CONTEXT)
+            work.Push((uintptr_t)CC | ((forced_flag | own_flag) ? GC_ITEM_FORCED : 0));
+    }
+    CC->reachable |= forced_flag;
+}
+
+static inline void MarkArray(PtrStack &work, struct Array *arr, signed char reach_id_flag, signed char forced_flag) {
+    if ((arr->reachable & 0x03) != reach_id_flag) {
+        signed char own_flag = arr->reachable & 0x1C;
+        arr->reachable = own_flag | reach_id_flag;
+        work.Push((uintptr_t)arr | GC_ITEM_ARRAY | ((forced_flag | own_flag) ? GC_ITEM_FORCED : 0));
+    }
+    arr->reachable |= forced_flag;
+}
+
+static inline void MarkVariable(PtrStack &work, VariableDATA *Var, signed char reach_id_flag, signed char forced_flag, PtrStack *found, int CLSID) {
+    if ((Var) && (Var->CLASS_DATA)) {
+        if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
+            struct CompiledClass *CC = (struct CompiledClass *)DYNAMIC_DATA(Var);
+            if ((found) && (CompiledClass_GetClass(CC)->GetCLSID() == CLSID))
+                found->Push((uintptr_t)Var);
+            MarkClass(work, CC, reach_id_flag, forced_flag);
+        } else
+        if (Var->TYPE == VARIABLE_ARRAY)
+            MarkArray(work, (struct Array *)Var->CLASS_DATA, reach_id_flag, forced_flag);
+    }
+}
+
+// With 'found', also collects the variables that hold instances of class CLSID.
+// Nothing is released while the graph is being walked.
+static void MarkDrain(PtrStack &work, signed char reach_id_flag, PtrStack *found, int CLSID) {
+    while (work.count) {
+        uintptr_t   item        = work.Pop();
+        signed char forced_flag = (item & GC_ITEM_FORCED) ? 0x1C : 0;
+        void        *data       = (void *)(item & ~(uintptr_t)(GC_ITEM_ARRAY | GC_ITEM_FORCED));
+        if (item & GC_ITEM_ARRAY) {
+            struct Array *arr     = (struct Array *)data;
+            NODE         *CURRENT = arr->FIRST;
+            for (intptr_t i = 0; i < arr->NODE_COUNT; i++) {
+                for (intptr_t j = 0; j < CURRENT->COUNT; j++)
+                    MarkVariable(work, CURRENT->ELEMENTS[j], reach_id_flag, forced_flag, found, CLSID);
+                CURRENT = CURRENT->NEXT;
+            }
+        } else {
+            struct CompiledClass *CC    = (struct CompiledClass *)data;
+            const int            count = CC->_Class->DataMembersCount;
+            for (int i = 0; i < count; i++)
+                MarkVariable(work, CC->_CONTEXT[i], reach_id_flag, forced_flag, found, CLSID);
+        }
+    }
+}
+
+static void MarkRecursiveClass(void *PIF, struct CompiledClass *CC, signed char reach_id_flag, signed char forced_flag, PtrStack *found = NULL, int CLSID = 0) {
     CC->reachable = (CC->reachable & 0x1C) | reach_id_flag;
-    const ClassCode *base = CC->_Class;
-    int       res   = 1;
     if (!CC->_CONTEXT)
-        return res;
+        return;
 
-#ifdef USE_RECURSIVE_MARKINGS
-    for (int i = 0; i < base->DataMembersCount; i++) {
-        VariableDATA *Var = CC->_CONTEXT[i];
-        if ((Var) && (Var->CLASS_DATA)) {
-            if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
-                CompiledClass *CC2 = (struct CompiledClass *)DYNAMIC_DATA(Var);
-                if ((CC2->reachable & 0x03) != reach_id_flag)
-                    res += MarkRecursiveClass(PIF, CC2, reach_id_flag, forced_flag ? forced_flag : CC2->reachable & 0x1C);
-                CC2->reachable |= forced_flag;
-            } else
-            if (Var->TYPE == VARIABLE_ARRAY) {
-                Array *ARR2 = (struct Array *)Var->CLASS_DATA;
-                if ((ARR2->reachable & 0x03) != reach_id_flag)
-                    res += MarkRecursive(PIF, ARR2, reach_id_flag, forced_flag ? forced_flag : ARR2->reachable & 0x1C);
-                ARR2->reachable |= forced_flag;
-            }
-        }
-    }
-#else
-    int           inspectSize = INITIAL_INSPECT_SIZE;
-    CompiledClass **toInspect = (CompiledClass **)realloc(NULL, sizeof(struct CompiledClass *) * inspectSize);
-    toInspect[0] = CC;
-    int inspectPos = 1;
-    for (int j = 0; j < inspectPos; j++) {
-        CC   = toInspect[j];
-        base = CC->_Class;
-        for (int i = 0; i < base->DataMembersCount; i++) {
-            VariableDATA *Var = CC->_CONTEXT[i];
-            if ((Var) && (Var->CLASS_DATA)) {
-                if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
-                    CompiledClass *CC2 = (struct CompiledClass *)DYNAMIC_DATA(Var);
-                    if ((CC2->reachable & 0x03) != reach_id_flag) {
-                        if (CC2->_CONTEXT) {
-                            if (inspectPos < inspectSize)
-                                toInspect[inspectPos++] = CC2;
-                            else {
-                                inspectSize            += INSPECT_INCREMENT;
-                                toInspect               = (CompiledClass **)realloc(toInspect, sizeof(struct CompiledClass *) * inspectSize);
-                                toInspect[inspectPos++] = CC2;
-                            }
-                        }
-                        CC2->reachable = (CC2->reachable & 0x1C) | reach_id_flag;
-                        if ((!forced_flag) && (CC2->reachable & 0x1C))
-                            res += MarkRecursiveClass(PIF, CC2, reach_id_flag, 0x1C);
-                    }
-                    CC2->reachable |= forced_flag;
-                } else
-                if (Var->TYPE == VARIABLE_ARRAY) {
-                    Array *ARR2 = (struct Array *)Var->CLASS_DATA;
-                    if ((ARR2->reachable & 0x03) != reach_id_flag)
-                        res += MarkRecursive(PIF, ARR2, reach_id_flag, forced_flag ? forced_flag : ARR2->reachable & 0x1C);
-                    ARR2->reachable |= forced_flag;
-                }
-            }
-        }
-    }
-    free(toInspect);
-#endif
-    return res;
+    PtrStack work;
+    work.Push((uintptr_t)CC | (forced_flag ? GC_ITEM_FORCED : 0));
+    MarkDrain(work, reach_id_flag, found, CLSID);
 }
 
-int MarkRecursive(void *PIF, struct Array *arr, signed char reach_id_flag, signed char forced_flag) {
+static void MarkRecursive(void *PIF, struct Array *arr, signed char reach_id_flag, signed char forced_flag, PtrStack *found = NULL, int CLSID = 0) {
     arr->reachable = (arr->reachable & 0x1C) | reach_id_flag;
-    int      res      = 1;
-    NODE     *CURRENT = arr->FIRST;
-    for (intptr_t i = 0; i < arr->NODE_COUNT; i++) {
-        for (intptr_t j = 0; j < CURRENT->COUNT; j++) {
-            VariableDATA *Var = CURRENT->ELEMENTS [j];
-            if ((Var) && (Var->CLASS_DATA)) {
-                if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
-                    CompiledClass *CC2 = (struct CompiledClass *)DYNAMIC_DATA(Var);
-                    if ((CC2->reachable & 0x03) != reach_id_flag)
-                        res += MarkRecursiveClass(PIF, CC2, reach_id_flag, forced_flag ? forced_flag : CC2->reachable & 0x1C);
-                    CC2->reachable |= forced_flag;
-                } else
-                if (Var->TYPE == VARIABLE_ARRAY) {
-                    Array *ARR2 = (struct Array *)Var->CLASS_DATA;
-                    if ((ARR2->reachable & 0x03) != reach_id_flag)
-                        res += MarkRecursive(PIF, ARR2, reach_id_flag, forced_flag ? forced_flag : ARR2->reachable & 0x1C);
-                    ARR2->reachable |= forced_flag;
-                }
-            }
-        }
-        NODE *NEXT = CURRENT->NEXT;
-        CURRENT = NEXT;
-    }
-    return res;
+
+    PtrStack work;
+    work.Push((uintptr_t)arr | GC_ITEM_ARRAY | (forced_flag ? GC_ITEM_FORCED : 0));
+    MarkDrain(work, reach_id_flag, found, CLSID);
 }
 
-int ClearRecursive(void *PIF, struct CompiledClass *CC, int CLSID, signed char reach_id_flag, signed char forced_flag) {
-    const ClassCode *base = CC->_Class;
-    CC->reachable = (CC->reachable & 0x1C) | reach_id_flag;
-    int       res   = 1;
-    if (!CC->_CONTEXT)
-        return res;
-
-    for (int i = 0; i < base->DataMembersCount; i++) {
-        VariableDATA *Var = CC->_CONTEXT[i];
-        if ((Var) && (Var->CLASS_DATA)) {
-            if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
-                CompiledClass *CC2 = (struct CompiledClass *)DYNAMIC_DATA(Var);
-                if ((CC2->reachable & 0x03) != reach_id_flag) {
-                    if (CC2->_Class->GetCLSID() == CLSID) {
-                        CLASS_CHECK(Var, NULL);
-                        Var->TYPE = VARIABLE_NUMBER;
-                        Var->NUMBER_DATA = 0;
-                    } else {
-                        ClearRecursive(PIF, CC2, CLSID, reach_id_flag, forced_flag);
-                        CC2->reachable |= forced_flag;
-                    }
-                }
-            } else
-            if (Var->TYPE == VARIABLE_ARRAY) {
-                Array *ARR2 = (struct Array *)Var->CLASS_DATA;
-                if ((ARR2->reachable & 0x03) != reach_id_flag) {
-                    // ClearRecursive(PIF, ARR2, CLSID, reach_id_flag, forced_flag);
-                    ARR2->reachable |= forced_flag;
-                }
-            }
+// Empties the variables collected in 'found', then drops the references they held.
+static void ClearFound(PtrStack &found) {
+    PtrStack release;
+    while (found.count) {
+        VariableDATA *Var = (VariableDATA *)found.Pop();
+        if ((Var->CLASS_DATA) && ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE))) {
+            release.Push((uintptr_t)Var->CLASS_DATA | ((Var->TYPE == VARIABLE_DELEGATE) ? 1 : 0));
+            Var->TYPE        = VARIABLE_NUMBER;
+            Var->NUMBER_DATA = 0;
         }
     }
-    return res;
-}
-
-int ClearRecursive(void *PIF, Array *arr, int CLSID, signed char reach_id_flag, signed char forced_flag) {
-    arr->reachable = (arr->reachable & 0x1C) | reach_id_flag;
-    int      res      = 1;
-    NODE     *CURRENT = arr->FIRST;
-    for (intptr_t i = 0; i < arr->NODE_COUNT; i++) {
-        for (intptr_t j = 0; j < CURRENT->COUNT; j++) {
-            VariableDATA *Var = CURRENT->ELEMENTS [j];
-            if ((Var) && (Var->CLASS_DATA)) {
-                if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
-                    CompiledClass *CC2 = (struct CompiledClass *)DYNAMIC_DATA(Var);
-                    if ((CC2->reachable & 0x03) != reach_id_flag)
-                        res += ClearRecursive(PIF, CC2, CLSID, reach_id_flag, forced_flag ? forced_flag : CC2->reachable & 0x1C);
-                    CC2->reachable |= forced_flag;
-                    if (CompiledClass_GetClass(CC2)->GetCLSID() == CLSID) {
-                        CLASS_CHECK(Var, NULL);
-                        Var->TYPE = VARIABLE_NUMBER;
-                        Var->NUMBER_DATA = 0;
-                    }
-                } else
-                if (Var->TYPE == VARIABLE_ARRAY) {
-                    Array *ARR2 = (struct Array *)Var->CLASS_DATA;
-                    if ((ARR2->reachable & 0x03) != reach_id_flag)
-                        res += ClearRecursive(PIF, ARR2, CLSID, reach_id_flag, forced_flag ? forced_flag : ARR2->reachable & 0x1C);
-                    ARR2->reachable |= forced_flag;
-                }
-            }
-        }
-        NODE *NEXT = CURRENT->NEXT;
-        CURRENT = NEXT;
+    while (release.count) {
+        uintptr_t item  = release.Pop();
+        void      *data = (void *)(item & ~(uintptr_t)1);
+        if (item & 1)
+            delete_Delegate(data);
+        else
+        if (!--((struct CompiledClass *)data)->LINKS)
+            delete_CompiledClass((struct CompiledClass *)data);
     }
-    return res;
 }
 
 int ClearVariablesByCLSID(void *PIF, int CLSID) {
@@ -989,10 +929,11 @@ int ClearVariablesByCLSID(void *PIF, int CLSID) {
     else
         reach_id_flag = 1;
 
-    ClearRecursive(PIF, CC_ROOT, CLSID, reach_id_flag, 0);
+    PtrStack found;
+    MarkRecursiveClass(PIF, CC_ROOT, reach_id_flag, 0, &found, CLSID);
 
     if (((PIFAlizator *)PIF)->var_globals)
-        ClearRecursive(PIF, (struct Array *)((PIFAlizator *)PIF)->var_globals, CLSID, reach_id_flag, 0);
+        MarkRecursive(PIF, (struct Array *)((PIFAlizator *)PIF)->var_globals, reach_id_flag, 0, &found, CLSID);
 
     root = ((PIFAlizator *)PIF)->GCROOT;
     while (root) {
@@ -1009,17 +950,14 @@ int ClearVariablesByCLSID(void *PIF, int CLSID) {
                         if ((Var->TYPE == VARIABLE_CLASS) || (Var->TYPE == VARIABLE_DELEGATE)) {
                             CompiledClass *CC2 = (struct CompiledClass *)DYNAMIC_DATA(Var);
                             if ((CC2->reachable & 0x03) != reach_id_flag)
-                                ClearRecursive(PIF, CC2, CLSID, reach_id_flag, CC2->reachable & 0x1C);
-                            if (CompiledClass_GetClass(CC2)->GetCLSID() == CLSID) {
-                                CLASS_CHECK(Var, NULL);
-                                Var->TYPE = VARIABLE_NUMBER;
-                                Var->NUMBER_DATA = 0;
-                            }
+                                MarkRecursiveClass(PIF, CC2, reach_id_flag, CC2->reachable & 0x1C, &found, CLSID);
+                            if (CompiledClass_GetClass(CC2)->GetCLSID() == CLSID)
+                                found.Push((uintptr_t)Var);
                         } else
                         if (Var->TYPE == VARIABLE_ARRAY) {
                             Array *ARR2 = (struct Array *)Var->CLASS_DATA;
                             if ((ARR2->reachable & 0x03) != reach_id_flag)
-                                ClearRecursive(PIF, ARR2, CLSID, reach_id_flag, ARR2->reachable & 0x1C);
+                                MarkRecursive(PIF, ARR2, reach_id_flag, ARR2->reachable & 0x1C, &found, CLSID);
                         }
                     }
                 }
@@ -1028,6 +966,8 @@ int ClearVariablesByCLSID(void *PIF, int CLSID) {
         }
         root = (GCRoot *)root->NEXT;
     }
+    // released before the pool scan, so deleted instances are no longer in the pools
+    ClearFound(found);
     // =================================== //
     ArrayPool *ARRAYPOOL = (ArrayPool *)((PIFAlizator *)PIF)->ARRAYPOOL;
     while (ARRAYPOOL) {
@@ -1036,7 +976,7 @@ int ClearVariablesByCLSID(void *PIF, int CLSID) {
                 Array *ARR = &ARRAYPOOL->POOL[i];
                 if ((ARR->flags >= 0) && (ARR->reachable >= 0x1C)) {
                     if ((ARR->reachable & 0x03) != reach_id_flag)
-                        ClearRecursive(PIF, ARR, CLSID, reach_id_flag, ARR->reachable & 0x1C);
+                        MarkRecursive(PIF, ARR, reach_id_flag, ARR->reachable & 0x1C, &found, CLSID);
                 }
             }
         }
@@ -1051,12 +991,13 @@ int ClearVariablesByCLSID(void *PIF, int CLSID) {
                     if (CompiledClass_GetClass(CC)->GetCLSID() == CLSID)
                         cleared = 0;
                     if ((CC->reachable & 0x03) != reach_id_flag)
-                        ClearRecursive(PIF, CC, CLSID, reach_id_flag, CC->reachable & 0x1C);
+                        MarkRecursiveClass(PIF, CC, reach_id_flag, CC->reachable & 0x1C, &found, CLSID);
                 }
             }
         }
         POOL = (ClassPool *)POOL->NEXT;
     }
+    ClearFound(found);
     // =================================== //
     ((PIFAlizator *)PIF)->in_gc = 0;
     return cleared;
