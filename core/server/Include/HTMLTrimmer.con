@@ -19,6 +19,17 @@ class HTMLTrimmer {
 		}
 	}
 
+	// the parser returns decoded text, so it must be encoded again on output
+	private function EscapeText(data) {
+		var str=StrReplace("" + data, "&", "&amp;");
+		str=StrReplace(str, "<", "&lt;");
+		return StrReplace(str, ">", "&gt;");
+	}
+
+	private function EscapeAttribute(data) {
+		return StrReplace(this.EscapeText(data), "\"", "&quot;");
+	}
+
 	private function Recursive(node) {
 		var result_text="";
 		if (!node)
@@ -53,7 +64,7 @@ class HTMLTrimmer {
 					for (var i1=0;i1<plen1;i1++) {
 						var prop_name1=properties1[i1];
 						if (prop_name1)
-							prop_string1+=" $prop_name1=\"${node.GetProperty(prop_name1)}\"";
+							prop_string1+=" $prop_name1=\"${this.EscapeAttribute(node.GetProperty(prop_name1))}\"";
 					}
 					result_text+="<$name$prop_string1>";
 					result_text+=trim(this.Recursive(node.Child));
@@ -75,7 +86,7 @@ class HTMLTrimmer {
 						for (var i=0;i<plen;i++) {
 							var prop_name=properties[i];
 							if (prop_name)
-								prop_string+=" $prop_name=\"${node.GetProperty(prop_name)}\"";
+								prop_string+=" $prop_name=\"${this.EscapeAttribute(node.GetProperty(prop_name))}\"";
 						}
 						result_text+="<$name$prop_string>";
 					}
@@ -91,14 +102,14 @@ class HTMLTrimmer {
 						out=true;
 					}
 				} else
-				if (name!="text") {
+				if ((name) && (name!="text")) {
 					prop_string="";
 					properties=node.Properties;
 					plen=length properties;
 					for (i=0;i<plen;i++) {
 						prop_name=properties[i];
 						if (prop_name)
-							prop_string+=" $prop_name=\"${node.GetProperty(prop_name)}\"";
+							prop_string+=" $prop_name=\"${this.EscapeAttribute(node.GetProperty(prop_name))}\"";
 					}
 					result_text+="<$name$prop_string />";
 				}
@@ -123,7 +134,7 @@ class HTMLTrimmer {
 						this.LenLeft=len_left;
 					}
 
-					result_text+=" "+internal;
+					result_text+=" "+this.EscapeText(internal);
 				}
 			}
 

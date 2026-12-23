@@ -158,10 +158,21 @@ class SQL {
 			}
 		}
 
-		if (!Error)
-			DBFirst(stmt);		
+		// binding one of the parameters failed
+		if (Error)
+			return false;
 
-		return true;
+		return this.Step();
+	}
+
+	// runs the prepared statement, returns false if it failed
+	private function Step() {
+		if (DBFirst(stmt))
+			return true;
+
+		// codes from 100 up (row, done) are not errors
+		var code=DBErrorCode(db);
+		return (!code) || (code>=100);
 	}
 
 	public function Free() {
@@ -181,8 +192,9 @@ class SQL {
 		if (!stmt)
 			throw "Error creating statement: "+this.Error;
 
-		DBQuery(stmt,"BEGIN;");
-		DBFirst(stmt);
+		if (DBQuery(stmt,"BEGIN;"))
+			return false;
+		return this.Step();
 	}
 
 	public function Commit() {
@@ -192,8 +204,9 @@ class SQL {
 		if (!stmt)
 			throw "Error creating statement: "+this.Error;
 
-		DBQuery(stmt,"COMMIT;");
-		DBFirst(stmt);
+		if (DBQuery(stmt,"COMMIT;"))
+			return false;
+		return this.Step();
 	}
 
 	public function Rollback() {
@@ -203,8 +216,9 @@ class SQL {
 		if (!stmt)
 			throw "Error creating statement: "+this.Error;
 
-		DBQuery(stmt,"ROLLBACK;");
-		DBFirst(stmt);
+		if (DBQuery(stmt,"ROLLBACK;"))
+			return false;
+		return this.Step();
 	}
 
 	public function BLOBWrite(number index, number rowid, string buffer, number offset) {
@@ -285,7 +299,7 @@ class SQL {
 		if (!stmt)
 			throw "No result set available";
 
-		return DBFirst(stmt)!=-1;
+		return DBFirst(stmt);
 	}
 
 	public function Next() {

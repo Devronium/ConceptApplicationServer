@@ -66,7 +66,16 @@ class U2F {
 		return der_bytes;
 	}
 
-	static verify(str, data, appid = "") {
+	/*
+	 * str       - the authentication response sent by the client
+	 * data      - the registration data saved when the key was enrolled
+	 * challenge - the challenge issued for this login (the raw bytes).
+	 *
+	 * Always pass "challenge" when you issued it yourself. When it is empty,
+	 * the signed challenge is only compared with str["clientDataJSON"], which
+	 * prevents replay only if the caller has already validated that copy.
+	 */
+	static verify(str, data, appid = "", challenge = "") {
 		if ((!str) || (!data))
 			return false;
 
@@ -90,9 +99,32 @@ class U2F {
 			return false;
 		if (!data["clientDataJSON"])
 			return false;
-		var challenge = JWT::frombase64(data["clientDataJSON"]["challenge"]);
-		if (!challenge)
+
+		// the challenge must be read from the bytes covered by the signature
+		if (!str["rawClientDataJSON"])
 			return false;
+		var raw_client_data = "" + mime_decode(str["rawClientDataJSON"]);
+		var signed_data = JSONDeserialize(raw_client_data);
+		if ((!signed_data) || (typeof signed_data != "array") || (!signed_data["challenge"]))
+			return false;
+		if ((IsSet(signed_data, "type")) && (signed_data["type"] != "webauthn.get"))
+			return false;
+		var signed_challenge = "" + JWT::frombase64(signed_data["challenge"]);
+		if (!signed_challenge)
+			return false;
+
+		var expected_challenge = "" + challenge;
+		if (!expected_challenge) {
+			var client_data = str["clientDataJSON"];
+			if (typeof client_data == "string")
+				client_data = JSONDeserialize(client_data);
+			if ((!client_data) || (!client_data["challenge"]))
+				return false;
+			expected_challenge = "" + JWT::frombase64(client_data["challenge"]);
+		}
+		if (signed_challenge != expected_challenge)
+			return false;
+
 		var pubkey = data["attestationObject"]["pubKey"];
 		if (!pubkey)
 			return false;
@@ -103,7 +135,7 @@ class U2F {
 		var signature = mime_decode(str["signature"]);
 		// same thing as next line
 		// var to_verify = SubStr(mime_decode(str["authenticatorData"]), 0, 37) + HexToString(sha256(mime_decode(str["rawClientDataJSON"])));
-		var to_verify = HexToString(appid_hash) + pack("U8U32", authData["flags"], authData["counter"]) + HexToString(sha256(mime_decode(str["rawClientDataJSON"])));
+		var to_verify = HexToString(appid_hash) + pack("U8U32", authData["flags"], authData["counter"]) + HexToString(sha256(raw_client_data));
 		if (ECDSAVerify(signature, HexToString(sha256(to_verify)), U2F::formatkey(pubkey)) == true)
 			return true;
 		return false;

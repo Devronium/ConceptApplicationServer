@@ -188,6 +188,9 @@ class FBDataSet {
 	protected var _columns=0;
 	protected var tran;
 	protected var transaction;
+	// error of the last failed ExecuteNonQuery, kept because the rollback
+	// clears the error of the connection
+	protected var last_error="";
 
 	var[] parameters;
 
@@ -335,6 +338,7 @@ class FBDataSet {
 		this->old_rowindex=-1;
 		var params=this.parameters;
 
+		last_error="";
 		delete _columns;
 
 		var conection_target=this->_CONNECTION->Connection;
@@ -379,28 +383,38 @@ class FBDataSet {
 			tr_created=true;
 		}
 
-		var res=0;		
-		res=FBQuery(this->_COMMANDTEXT, conection_target, transaction, parameters);
-		var fres=(FBErrorCode(this.Connection.Connection)!=0);
+		var res=0;
+		if (transaction)
+			res=FBQuery(this->_COMMANDTEXT, conection_target, transaction, parameters);
+
+		var ok=false;
 		if (res) {
-			FBFreeResult(stmt);
+			ok=true;
+			FBFreeResult(res);
+		} else
+			last_error=FBError(conection_target);
 
-			if ((tr_created) && (transaction))
-				FBCommit(transaction, this.Connection.Connection, false);
-
-			stmt=0;
-			return fres;
+		if ((tr_created) && (transaction)) {
+			if (ok) {
+				// FBCommit returns 0 on success
+				if (FBCommit(transaction, conection_target, false)) {
+					ok=false;
+					last_error=FBError(conection_target);
+					FBRollback(transaction, conection_target, false);
+				}
+			} else
+				FBRollback(transaction, conection_target, false);
 		}
-		if ((tr_created) && (transaction))
-			FBCommit(transaction, this.Connection.Connection, false);
 
-		return fres;
+		stmt=0;
+		return ok;
 	}
 
 	function ExecuteQuery(number client_processing=true) {
 		this->rowindex=-1;
 		delete _columns;
 		var params=this.parameters;
+		last_error="";
 
 		this.CloseRead(false);
 
@@ -590,6 +604,8 @@ class FBDataSet {
 	}
 
 	function LastError() {
+		if (last_error)
+			return last_error;
 		return FBError(this.Connection.Connection);
 	}
 }

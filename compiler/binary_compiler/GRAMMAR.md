@@ -163,7 +163,11 @@ Precedence, from loosest to tightest:
 ```
 expression        ::= assignment { "," assignment }            /* comma operator */
 
-assignment        ::= binary [ assign_op assignment ]          /* right associative */
+assignment        ::= conditional
+                    | binary [ assign_op assignment ]          /* right associative */
+conditional       ::= binary [ "?" assignment ":" assignment ]
+                      /* the last part runs to the end of the expression, so it may be an assignment
+                         or another ?: ; the result of ?: cannot be assigned to */
 assign_op         ::= "=" | "=&" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "^=" | "|=" | "<<=" | ">>="
                       /* the left side must be: a name, a member (a.b, A::b), an index a[i],
                          or a call f(x) (an object with operator= / operator+= ... is assigned) */
@@ -188,7 +192,7 @@ unary             ::= ( "!" | "-" | "+" | "~" | "++" | "--" ) unary
                     | postfix
 word_op           ::= "value" | "typeof" | "classof" | "length" | "delete" | "await"
                       /* a word_op is an operator only when an operand follows; when followed by
-                         "=", ".", ";", ")" or "," it is an ordinary name */
+                         "=", ".", ";", ")", ",", "?" or ":" it is an ordinary name */
 
 postfix           ::= primary { "." ID | "->" ID | "::" ID | "[" expression "]"
                               | "(" [ arguments ] ")" | "++" | "--" }
@@ -218,7 +222,8 @@ anonymous_function::= "function" "(" [ parameters ] ")" block   /* only inside a
 
 Notes on the expression grammar:
 
-* There is no `?:` conditional operator.
+* In `c ? a : b` the condition is the whole `binary` before the `?` (so `a ?? b ? x : y` tests `a ?? b`), and only the
+  chosen side is evaluated. `[c ? 1 : 2 : v]` is a key and a value.
 * `a.b`, `a->b` and `A::b` are the member access forms; `.` and `->` are interchangeable.
 * `super(...)` calls the constructor of the first parent class.
 * A call argument may be the special word `LOG_THIS`, which stands for two arguments, the file name

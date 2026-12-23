@@ -44,7 +44,7 @@ When the output is a terminal, every `echo` is flushed at once.
   the program starts at the constructor of class `Main`
 * numbers, strings (escapes, `$name` and `${expr}` interpolation), arrays (`[a, b, "k" => v]`, indexing, `+`, `length`,
   `delete a[i]`)
-* all Concept operators from `+ - * / %` to `?? && || << >> & ^ | ~ !`, the compound assignments, `++ --`, `value`, `typeof`,
+* all Concept operators from `+ - * / %` to `?? && || << >> & ^ | ~ !`, `c ? a : b` (only the chosen side is evaluated), the compound assignments, `++ --`, `value`, `typeof`,
   `classof`, with the operand rules of the interpreter (`1 + "2"` is 3, `"1" + 2` is "12")
 * delegates: `var a = obj.method;` (also `this.method`) binds a method to an object and `a(...)` calls it. Delegates can be
   stored in variables, members and arrays, compared with `==`, and called as `obj.member(...)` or `array[i](...)`.

@@ -141,7 +141,7 @@
 // binary operators : boolean
 #define KEY_BAN                 0x97 // &&
 #define KEY_BOR                 0x98 // ||
-#define KEY_CND_1               0x99 // ?
+#define KEY_CND_1               0xA7 // ?  (parser only, never reaches the compiled code)
 #define KEY_CND_NULL            0x99 // ??
 
 #define OPERATOR_LEVEL_SET_7    0x99

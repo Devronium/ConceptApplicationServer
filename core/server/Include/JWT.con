@@ -84,9 +84,15 @@ class JWT {
 		return str;
 	}
 
-	static validate(token, key = "", verify_expiration = true) {
+	// An empty key is an error, unless allow_unsigned is set explicitly.
+	// allow_unsigned returns the payload of an unsigned token without any check
+	// of its origin, so never use it for authentication.
+	static validate(token, key = "", verify_expiration = true, allow_unsigned = false) {
 		var arr = StrSplit(token, ".");
 		if (length arr < 2)
+			return null;
+
+		if ((!key) && (!allow_unsigned))
 			return null;
 
 		// no key present

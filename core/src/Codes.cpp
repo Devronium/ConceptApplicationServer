@@ -67,6 +67,7 @@ INTEGER GetOperatorType(INTEGER ID) {
         case KEY_AOR:
         case KEY_ASL:
         case KEY_CND_NULL:
+        case KEY_CND_1:
         case KEY_ASR:
             return OPERATOR_BINARY;
 
@@ -311,6 +312,9 @@ const char *GetKeyWord(INTEGER ID) {
         case KEY_BOR:
             return BOR;
 
+        case KEY_CND_1:
+            return CND_1;
+
         case KEY_CND_2:
             return CND_2;
 
@@ -536,6 +540,9 @@ INTEGER GetID(AnsiString& KeyWord) {
                 }
                 if (c == CND_2[0]) {
                     return KEY_CND_2;
+                }
+                if (c == CND_1[0]) {
+                    return KEY_CND_1;
                 }
             }
             break;

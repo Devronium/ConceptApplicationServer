@@ -99,15 +99,21 @@ class SLConnection {
 
 	private function _internalQuery(string query) {
 		if (this->connection) {
-			var stmt=DBNewStmt(db);
+			var stmt=DBNewStmt(this->connection);
 
 			if (!stmt)
 				throw "Error creating statement: "+DBError(this->connection);
 
-			DBQuery(stmt,query);
-			DBFirst(stmt);
+			var res=!DBQuery(stmt,query);
+			if (res) {
+				DBFirst(stmt);
+				// codes from 100 up (row, done) are not errors
+				var code=DBErrorCode(this->connection);
+				if ((code) && (code<100))
+					res=false;
+			}
 			DBFree(stmt);
-			return true;
+			return res;
 		}
 		return false;
 	}
@@ -411,7 +417,13 @@ class SLDataSet {
 				DBBind(stmt,i+1,params[i]);
 			}
 		}
-		res=!DBFirst(stmt);
+		res=true;
+		if (!DBFirst(stmt)) {
+			// no row returned: either the statement is done or it failed
+			var code=DBErrorCode(conection_target);
+			if ((code) && (code<100))
+				res=false;
+		}
 		this.CloseRead();
 		return res;
 	}

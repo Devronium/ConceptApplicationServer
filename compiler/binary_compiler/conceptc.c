@@ -751,6 +751,7 @@ enum {
     N_PAIR,
     N_COMMA,
     N_FUNC,
+    N_COND, /* a ? b : c */
     S_VAR,
     S_EXPR,
     S_IF,
@@ -781,12 +782,12 @@ struct Node {
 typedef struct {
     Node base;
     Node *c, *d;
-} NodeX; /* if (c: else) and for (c: step, d: body) have two more children; the other nodes are smaller */
-#define NC(n) (((n)->k == S_IF || (n)->k == S_FOR) ? ((NodeX *)(n))->c : (Node *)0)
+} NodeX; /* if (c: else), ?: (a: condition, b: if true, c: if false) and for (c: step, d: body) have more children */
+#define NC(n) (((n)->k == S_IF || (n)->k == S_FOR || (n)->k == N_COND) ? ((NodeX *)(n))->c : (Node *)0)
 #define ND(n) (((n)->k == S_IF || (n)->k == S_FOR) ? ((NodeX *)(n))->d : (Node *)0)
 /* Allocates a syntax tree node from the arena (S_IF and S_FOR get the larger NodeX with two extra children). */
 static Node *new_node(int k, int line) {
-    Node *n = (Node *)arena_alloc(k == S_IF || k == S_FOR ? sizeof(NodeX) : sizeof(Node));
+    Node *n = (Node *)arena_alloc(k == S_IF || k == S_FOR || k == N_COND ? sizeof(NodeX) : sizeof(Node));
     n->k = k;
     n->line = line;
     return n;
@@ -1255,7 +1256,7 @@ static Node *parse_unary(Parser *P) {
         /* only a unary operator when an operand follows, not when used as a plain name */
         Tok *nx = tok_peek(P, 1);
         if (!(nx->k == K_OP &&
-              (!strcmp(nx->s, "=") || !strcmp(nx->s, ".") || !strcmp(nx->s, ";") || !strcmp(nx->s, ")") || !strcmp(nx->s, ",")))) {
+              (!strcmp(nx->s, "=") || !strcmp(nx->s, ".") || !strcmp(nx->s, ";") || !strcmp(nx->s, ")") || !strcmp(nx->s, ",") || !strcmp(nx->s, "?") || !strcmp(nx->s, ":")))) {
             P->T->p++;
             n = new_node(N_UN, t->line);
             n->s = t->s;
@@ -1321,10 +1322,21 @@ static int is_assign_op(const char *s) {
             return 1;
     return 0;
 }
-/* Assignment is right associative: target op= value. The target must be a name, member, index or call. */
+/* Assignment is right associative: target op= value. The target must be a name, member, index or call.
+   c ? a : b sits between the two levels, as in the interpreter: the condition goes back to the last assignment or comma,
+   the last part runs to the end of the expression (so it may be an assignment or another ?:). */
 static Node *parse_assign(Parser *P) {
     Node *l = parse_bin(P, 1);
     Tok *t = tok_cur(P);
+    if (at_op(P, "?")) {
+        Node *n = new_node(N_COND, t->line);
+        P->T->p++;
+        n->a = l;
+        n->b = parse_assign(P);
+        expect_op(P, ":");
+        ((NodeX *)n)->c = parse_assign(P);
+        return n;
+    }
     if (t->k == K_OP && is_assign_op(t->s)) {
         Node *n;
         if (l->k != N_ID && l->k != N_MEMBER && l->k != N_INDEX && l->k != N_CALL)
@@ -2895,6 +2907,8 @@ static CExpr lvalue_load(MethodGen *g, LValue *l);
 static LValue gen_lvalue(MethodGen *g, Node *n) {
     LValue l;
     memset(&l, 0, sizeof l);
+    if (n->k == N_COND) /* (c ? a : b)++ : the change would be lost */
+        compile_error(n->line, "the result of ?: cannot be changed");
     if (n->k == N_ID) {
         if (is_local(g, n->s)) {
             l.kind = LV_LOC;
@@ -3287,6 +3301,12 @@ static int expr_num_type(MethodGen *g, Node *n) {
                 !strcmp(op, "&&") || !strcmp(op, "||"))
                 return 'I';
             return 0;
+        case N_COND:
+            ta = expr_num_type(g, n->b);
+            tb = expr_num_type(g, NC(n));
+            if (!ta || !tb)
+                return 0;
+            return (ta == 'I' && tb == 'I') ? 'I' : 'D';
         case N_ASG:
             if (n->a->k == N_ID && is_local(g, n->a->s) && strcmp(n->s, "=&") && expr_num_type(g, n->b))
                 return local_num_type(g, n->a->s);
@@ -3312,6 +3332,8 @@ static int is_native_numeric_expr(MethodGen *g, Node *n) {
             return is_native_numeric_expr(g, n->a);
         case N_BIN:
             return is_native_numeric_expr(g, n->a) && is_native_numeric_expr(g, n->b);
+        case N_COND:
+            return is_native_numeric_expr(g, n->a) && is_native_numeric_expr(g, n->b) && is_native_numeric_expr(g, NC(n));
         default:
             return 0;
     }
@@ -3366,6 +3388,10 @@ static char *gen_numeric_expr(MethodGen *g, Node *n) {
             if (!strcmp(op, "~")) /* unsigned 32-bit, as the interpreter */
                 return format_alloc("((long long)~%s)", expr_num_type(g, n->a) == 'I' ? format_alloc("(unsigned int)(%s)", a) : format_alloc("u32(%s)", a));
             return format_alloc("((long long)!(%s))", a);
+        case N_COND: /* C evaluates only the chosen side */
+            a = gen_numeric_expr(g, n->a);
+            b = gen_numeric_expr(g, n->b);
+            return format_alloc("((%s) != 0 ? (%s) : (%s))", a, b, gen_numeric_expr(g, NC(n)));
         default:
             break;
     }
@@ -3436,6 +3462,22 @@ static void ti_add_def(TDefs *D, int x, Node *rhs, const char *bop) {
     D->d[D->n].bop = bop;
     D->n++;
 }
+/* 'x = c ? a : b' is two definitions of x, as with if / else */
+static void ti_add_value(TDefs *D, int x, Node *rhs, const char *bop) {
+    if (rhs && rhs->k == N_COND) {
+        ti_add_value(D, x, rhs->b, bop);
+        ti_add_value(D, x, NC(rhs), bop);
+    } else
+        ti_add_def(D, x, rhs, bop);
+}
+/* =& also touches its source: each side of a ?: */
+static void ti_disqualify_source(MethodGen *g, Node *n) {
+    if (n && n->k == N_COND) {
+        ti_disqualify_source(g, n->b);
+        ti_disqualify_source(g, NC(n));
+    } else
+        ti_disqualify_target(g, n);
+}
 /* Type inference: walks a statement tree collecting every assignment to a local; anything that is not
    a plain number operation removes the local from the candidates. */
 static void ti_collect_defs(MethodGen *g, Node *n, TDefs *D) {
@@ -3468,7 +3510,7 @@ static void ti_collect_defs(MethodGen *g, Node *n, TDefs *D) {
         case N_ASG:
             if (n->s && !strcmp(n->s, "=&")) {
                 ti_disqualify_target(g, n->a);
-                ti_disqualify_target(g, n->b);
+                ti_disqualify_source(g, n->b);
             } else if (n->a->k == N_ID && local_index(g, n->a->s) >= 0) {
                 const char *bop = 0;
                 char *op = 0;
@@ -3486,7 +3528,7 @@ static void ti_collect_defs(MethodGen *g, Node *n, TDefs *D) {
                 if (bad)
                     ti_disqualify_target(g, n->a);
                 else
-                    ti_add_def(D, local_index(g, n->a->s), n->b, bop);
+                    ti_add_value(D, local_index(g, n->a->s), n->b, bop);
             }
             break;
         case N_PRE:
@@ -3497,7 +3539,7 @@ static void ti_collect_defs(MethodGen *g, Node *n, TDefs *D) {
         case S_VAR:
             for (i = 0; i < n->nl; i++)
                 if (n->list[i]->a)
-                    ti_add_def(D, local_index(g, n->list[i]->s), n->list[i]->a, 0);
+                    ti_add_value(D, local_index(g, n->list[i]->s), n->list[i]->a, 0);
             break;
         case S_TRY: {
             int j = local_index(g, n->s);
@@ -4244,6 +4286,33 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
             }
             return make_result(t, 1);
         }
+        /* c ? a : b : an if / else around the two sides; only the chosen one is evaluated */
+        case N_COND: {
+            Node *side[2];
+            char *c;
+            if (want && is_native_numeric_expr(g, n)) {
+                t = new_temp(g);
+                emit_line(g, "%s = nk(%s);", t, gen_numeric_expr(g, n));
+                return make_result(t, 0);
+            }
+            side[0] = n->b;
+            side[1] = NC(n);
+            c = gen_condition(g, n->a);
+            t = want ? new_temp(g) : 0;
+            emit_line(g, "if (%s) {", c);
+            for (i = 0; i < 2; i++) {
+                CExpr r;
+                g->ind++;
+                r = gen_expr(g, side[i], want);
+                if (want)
+                    emit_line(g, "%s = %s;", t, make_owned(g, r));
+                else
+                    release_result(g, r);
+                g->ind--;
+                emit_line(g, i ? "}" : "} else {");
+            }
+            return want ? make_result(t, 1) : make_result(0, 0);
+        }
         /* a, b : evaluate a, release it, result is b */
         case N_COMMA: {
             CExpr a = gen_expr(g, n->a, 0);
@@ -4517,6 +4586,16 @@ static void gen_stmt(MethodGen *g, Node *n) {
         }
         /* return: release the locals (var parameters are handed back to the caller), leave the try frames, return the value */
         case S_RET:
+            if (n->a && n->a->k == N_COND) { /* return c ? a : b; is two returns (operator [] hands out the place itself) */
+                Node *s = new_node(S_IF, n->line), *yes = new_node(S_RET, n->line), *no = new_node(S_RET, n->line);
+                yes->a = n->a->b;
+                no->a = NC(n->a);
+                s->a = n->a->a;
+                s->b = yes;
+                ((NodeX *)s)->c = no;
+                gen_stmt(g, s);
+                break;
+            }
             if (n->a) {
                 char *v;
                 if (g->meth && !strcmp(g->meth->name, "__op_IDX") && is_lvalue(g, n->a) && !(n->a->k == N_ID && is_local(g, n->a->s))) {

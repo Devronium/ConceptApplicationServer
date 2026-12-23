@@ -314,19 +314,35 @@ class _webrequest {
 	}
 
 
+	// Returns true if the request may come from another site.
+	// The sender is taken from Origin, then from Referer. A request with neither
+	// is accepted only if the browser marks it with Sec-Fetch-Site same-origin
+	// (or none, for an address typed by the user). The request's own Host is
+	// not proof of anything, because a forged cross-site request has it too.
 	csrf(webhost) {
 		if (this.headers) {
 			var host = "";
-			if ((IsSet(this.headers, "referer")) && (this.headers["referer"])) {
+			var source = "";
+			if ((IsSet(this.headers, "origin")) && (this.headers["origin"] != "null"))
+				source = this.headers["origin"];
+			if ((!source) && (IsSet(this.headers, "referer")))
+				source = this.headers["referer"];
+
+			if (source) {
 				var re = /^((\w+):)?(\/\/((\w+)?(:(\w+))?@)?([^\/\?:]+)(:(\d+))?)?(\/?([^\/\?#][^\?#]*)?)?(\?([^#]+))?(#(\w*))?/;
-				var arr = re.exec(this.headers["referer"]) ?? [ ];
+				var arr = re.exec(source) ?? [ ];
 				host = arr[8] ?? "";
 			} else
-			if (IsSet(this.headers, ":authority"))
-				host = this.headers[":authority"];
-			else
-			if (IsSet(this.headers, "host"))
-				host = this.headers["host"];
+			if (IsSet(this.headers, "sec-fetch-site")) {
+				var fetch_site = this.headers["sec-fetch-site"];
+				if ((fetch_site == "same-origin") || (fetch_site == "none")) {
+					if (IsSet(this.headers, ":authority"))
+						host = this.headers[":authority"];
+					else
+					if (IsSet(this.headers, "host"))
+						host = this.headers["host"];
+				}
+			}
 
 			// is a possible forgery?
 			if ((host) && (webhost)) {

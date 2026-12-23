@@ -39,7 +39,6 @@ class MyDataRecord {
 			case MYSQL_TYPE_FLOAT:
 			case MYSQL_TYPE_DOUBLE:
 			case MYSQL_TYPE_NULL:
-			case MYSQL_TYPE_TIMESTAMP:
 			case MYSQL_TYPE_LONGLONG:
 			case MYSQL_TYPE_INT24:
 			case MYSQL_TYPE_NEWDECIMAL:

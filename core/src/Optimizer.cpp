@@ -562,6 +562,7 @@ struct OptimizerHelper *new_OptimizerHelper() {
     self->JUNK = 0;
     self->has_references = 0;
     self->has_loops = 0;
+    self->LAZY = 0;
 
     return self;
 }
@@ -900,12 +901,211 @@ INTEGER Optimizer_GetFirstOperator(DoubleList *LST, INTEGER start, INTEGER end) 
     return FIRST_POSITION;
 }
 
+// values of AnalizerElement::_INFO_OPTIMIZED for elements that still hold code to be emitted
+// (-12 is a method together with its parameters)
+#define INFO_TERNARY        ((signed char)-13)  // _HASH_DATA is a TernaryInfo
+#define INFO_DEFERRED_CODE  ((signed char)-14)  // _HASH_DATA is a list of instructions
+
+// condition ? when_true : when_false, parsed but not yet emitted
+struct TernaryInfo {
+    AnalizerElement *condition;
+    AnalizerElement *when_true;
+    AnalizerElement *when_false;
+    // instructions emitted while the branch was parsed (array literals), to be placed inside the branch
+    AnsiList        *true_code;
+    AnsiList        *false_code;
+};
+
+static bool Optimizer_IsJump(OptimizedElement *OE) {
+    return (OE->Operator.TYPE == TYPE_OPTIMIZED_KEYWORD) &&
+           ((OE->Operator.ID == KEY_OPTIMIZED_IF) || (OE->Operator.ID == KEY_OPTIMIZED_GOTO));
+}
+
+// removes the instructions starting at "start", making their jump targets relative to it
+static AnsiList *Optimizer_CutCode(struct OptimizerHelper *helper, INTEGER start) {
+    INTEGER count = helper->OptimizedPIF->Count();
+    if (count <= start)
+        return NULL;
+
+    AnsiList *code = new AnsiList(0);
+    for (INTEGER i = start; i < count; i++) {
+        OptimizedElement *OE = (OptimizedElement *)helper->OptimizedPIF->Remove(start);
+        if (Optimizer_IsJump(OE))
+            OE->OperandReserved.ID -= start;
+        code->Add(OE, DATA_OPTIMIZED_ELEMENT);
+    }
+    return code;
+}
+
+// appends instructions removed by Optimizer_CutCode
+static void Optimizer_PasteCode(struct OptimizerHelper *helper, AnsiList *code) {
+    if (!code)
+        return;
+
+    INTEGER base  = helper->OptimizedPIF->Count();
+    INTEGER count = code->Count();
+    for (INTEGER i = 0; i < count; i++) {
+        OptimizedElement *OE = (OptimizedElement *)code->Item(i);
+        if (Optimizer_IsJump(OE))
+            OE->OperandReserved.ID += base;
+    }
+    helper->OptimizedPIF->GetFromList(code);
+    delete code;
+}
+
+static OptimizedElement *Optimizer_NewJump(INTEGER keyword, unsigned short line) {
+    OptimizedElement *OE = new OptimizedElement;
+    OE->Operator._DEBUG_INFO_LINE = line;
+    OE->Operator.TYPE = TYPE_OPTIMIZED_KEYWORD;
+    OE->Operator.ID   = keyword;
+    MAKE_NULL(OE->OperandLeft);
+    MAKE_NULL(OE->OperandRight);
+    OE->OperandReserved.ID   = 0;
+    OE->OperandReserved.TYPE = TYPE_OPTIMIZED_JUMP_ADR;
+    OE->Result_ID = 0;
+    return OE;
+}
+
+// an assignment of a ?: to a plain variable
+static bool Optimizer_IsDirectTernary(OptimizedElement *OE) {
+    return (OE) && (OE->Operator.TYPE == TYPE_OPERATOR) && (GetPriority(OE->Operator.ID) == OPERATOR_LEVEL_8) &&
+           (OE->OperandRight._INFO_OPTIMIZED == INFO_TERNARY) && (OE->OperandRight._HASH_DATA) &&
+           (OE->OperandLeft.TYPE != TYPE_CLASS) && (!OE->OperandLeft._HASH_DATA);
+}
+
+// marks an instruction whose result is never read, as for a complete statement
+static void Optimizer_IgnoreResult(OptimizedElement *OE) {
+    if ((!OE) || (OE->Operator.TYPE != TYPE_OPERATOR))
+        return;
+
+    switch (OE->Operator.ID) {
+        case KEY_SUM:
+        case KEY_DIF:
+        case KEY_LES:
+        case KEY_LEQ:
+        case KEY_GRE:
+        case KEY_GEQ:
+        case KEY_EQU:
+        case KEY_NEQ:
+        case KEY_BAN:
+        case KEY_BOR:
+        case KEY_CND_NULL:
+        case KEY_INDEX_OPEN:
+        case KEY_AND:
+        case KEY_XOR:
+        case KEY_OR:
+        case KEY_NOT:
+        case KEY_COM:
+            break;
+        default:
+            OE->OperandLeft.TYPE = MAY_IGNORE_RESULT;
+    }
+}
+
+// Emits IF / when_true / GOTO / when_false. "consumer" is the instruction that uses the value (NULL if the
+// value is not used): each branch ends with it, taking the value of that branch as right operand. The last
+// branch adds "consumer" itself and the others add copies, so the caller must not delete it: the pointers
+// kept to it (LAST_OP, LAST_OP_2) stay valid.
+static void Optimizer_EmitTernary(struct Optimizer *self, OptimizerHelper *helper, AnalizerElement *Element, OptimizedElement *consumer, bool consumer_returns, bool last_use) {
+    TernaryInfo    *T    = (TernaryInfo *)Element->_HASH_DATA;
+    unsigned short line  = Element->_DEBUG_INFO_LINE;
+
+    Element->_HASH_DATA      = 0;
+    Element->_INFO_OPTIMIZED = 1;
+
+    Optimizer_Require(self, helper, T->condition);
+
+    OptimizedElement *ifOE = Optimizer_NewJump(KEY_OPTIMIZED_IF, line);
+    Optimizer_CopyElementAA(T->condition, &ifOE->OperandRight);
+    helper->OptimizedPIF->Add(ifOE, DATA_OPTIMIZED_ELEMENT);
+
+    OptimizedElement *gotoOE = 0;
+    for (int branch = 0; branch < 2; branch++) {
+        AnalizerElement *value = branch ? T->when_false : T->when_true;
+
+        if (branch)
+            ifOE->OperandReserved.ID = helper->OptimizedPIF->Count();
+
+        Optimizer_PasteCode(helper, branch ? T->false_code : T->true_code);
+
+        if ((value->_INFO_OPTIMIZED == INFO_TERNARY) && (value->_HASH_DATA)) {
+            // chained ?: - hand the value over directly
+            Optimizer_EmitTernary(self, helper, value, consumer, consumer_returns, (last_use) && (branch == 1));
+        } else {
+            if ((!consumer) && (value->_INFO_OPTIMIZED != INFO_DEFERRED_CODE) && (value->_INFO_OPTIMIZED != -12))
+                Optimizer_IgnoreResult((OptimizedElement *)value->_HASH_DATA);
+            Optimizer_Require(self, helper, value);
+            if (consumer) {
+                OptimizedElement *OE = consumer;
+                if ((!last_use) || (branch != 1)) {
+                    OE = new OptimizedElement;
+                    Optimizer_CopyElementAA(&consumer->OperandLeft, &OE->OperandLeft);
+                    OE->Operator.ID               = consumer->Operator.ID;
+                    OE->Operator.TYPE             = consumer->Operator.TYPE;
+                    OE->Operator._DEBUG_INFO_LINE = consumer->Operator._DEBUG_INFO_LINE;
+                    OE->OperandReserved.ID        = consumer->OperandReserved.ID;
+                    OE->OperandReserved.TYPE      = consumer->OperandReserved.TYPE;
+                    OE->Result_ID                 = consumer->Result_ID;
+                }
+                Optimizer_CopyElementAA(value, &OE->OperandRight);
+                helper->OptimizedPIF->Add(OE, DATA_OPTIMIZED_ELEMENT);
+            }
+        }
+
+        // nothing to skip after a return
+        if ((!branch) && (!consumer_returns)) {
+            gotoOE = Optimizer_NewJump(KEY_OPTIMIZED_GOTO, line);
+            helper->OptimizedPIF->Add(gotoOE, DATA_OPTIMIZED_ELEMENT);
+        }
+    }
+    if (gotoOE)
+        gotoOE->OperandReserved.ID = helper->OptimizedPIF->Count();
+
+    delete T->condition;
+    delete T->when_true;
+    delete T->when_false;
+    delete T;
+}
+
 INTEGER Optimizer_Require(struct Optimizer *self, OptimizerHelper *helper, AnalizerElement *Element) {
     INTEGER          dislocation = 0;
     OptimizedElement *OE         = 0;
 
     if (Element) {
         //===============================================================//
+        if ((Element->_INFO_OPTIMIZED == INFO_DEFERRED_CODE) && (Element->_HASH_DATA)) {
+            AnsiList *code = (AnsiList *)Element->_HASH_DATA;
+            Element->_HASH_DATA      = 0;
+            Element->_INFO_OPTIMIZED = 1;
+            dislocation = code->Count();
+            Optimizer_PasteCode(helper, code);
+            return dislocation;
+        }
+        if ((Element->_INFO_OPTIMIZED == INFO_TERNARY) && (Element->_HASH_DATA)) {
+            // the value is used by a later instruction: put it in a temporary, by reference
+            INTEGER start = helper->OptimizedPIF->Count();
+
+            OptimizedElement *by_ref = new OptimizedElement;
+            by_ref->Operator._DEBUG_INFO_LINE = Element->_DEBUG_INFO_LINE;
+            by_ref->Operator.TYPE = TYPE_OPERATOR;
+            by_ref->Operator.ID   = KEY_BY_REF;
+            Optimizer_CopyElementAA(Element, &by_ref->OperandLeft);
+            by_ref->OperandLeft._HASH_DATA      = 0;
+            by_ref->OperandLeft._INFO_OPTIMIZED = 1;
+            MAKE_NULL(by_ref->OperandRight);
+            MAKE_NULL(by_ref->OperandReserved);
+
+            VariableDESCRIPTOR *VD = new VariableDESCRIPTOR;
+            VD->USED   = -1;
+            VD->nValue = 0;
+            VD->BY_REF = 0;
+            VD->TYPE   = VARIABLE_NUMBER;
+            helper->VDList->Add(VD, DATA_VAR_DESCRIPTOR);
+            by_ref->Result_ID = helper->VDList->Count();
+
+            Optimizer_EmitTernary(self, helper, Element, by_ref, false, true);
+            return helper->OptimizedPIF->Count() - start;
+        }
         if ((Element->_INFO_OPTIMIZED == (signed char)-12) && (Element->_HASH_DATA)) {
             int index           = 0;
             AnalizerElement *AE = 0;
@@ -933,6 +1133,13 @@ INTEGER Optimizer_Require(struct Optimizer *self, OptimizerHelper *helper, Anali
             }
 
             Element->_HASH_DATA = 0;
+
+            if (Optimizer_IsDirectTernary(OE)) {
+                // x = c ? a : b - assign inside each branch
+                INTEGER start = helper->OptimizedPIF->Count();
+                Optimizer_EmitTernary(self, helper, &OE->OperandRight, OE, false, true);
+                return helper->OptimizedPIF->Count() - start;
+            }
 
             dislocation++;
             dislocation += Optimizer_Require(self, helper, &OE->OperandLeft);
@@ -996,6 +1203,7 @@ INTEGER Optimizer_Require(struct Optimizer *self, OptimizerHelper *helper, Anali
 
 INTEGER Optimizer_OptimizeArray(struct Optimizer *self, struct OptimizerHelper *helper, TempVariableManager *TVM) {
     AnalizerElement *newAE = new AnalizerElement;
+    INTEGER code_start = helper->OptimizedPIF->Count();
 
     AnalizerElement *BASE_AE = (AnalizerElement *)helper->PIFList->Remove(--helper->PIF_POSITION);
 
@@ -1162,6 +1370,13 @@ INTEGER Optimizer_OptimizeArray(struct Optimizer *self, struct OptimizerHelper *
     if ((helper->_clean_condition) && (iteratii != 1)) {
         helper->PIFOwner->Errors.Add(new AnsiException(ERR1100, BASE_AE ? BASE_AE->_DEBUG_INFO_LINE : 0, 1100, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
     }
+    if (helper->LAZY > 0) {
+        AnsiList *code = Optimizer_CutCode(helper, code_start);
+        if (code) {
+            newAE->_INFO_OPTIMIZED = INFO_DEFERRED_CODE;
+            newAE->_HASH_DATA      = code;
+        }
+    }
     helper->PIFList->Insert(newAE, ++helper->PIF_POSITION, DATA_ANALIZER_ELEMENT);
     if (BASE_AE) {
         delete BASE_AE;
@@ -1169,232 +1384,16 @@ INTEGER Optimizer_OptimizeArray(struct Optimizer *self, struct OptimizerHelper *
     return 0;
 }
 
-INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHelper *helper, TempVariableManager *TVM, INTEGER ID, INTEGER TYPE, INTEGER IS_PARAM_LIST, INTEGER FIRST_CALL, INTEGER FLAGS, AnalizerElement *PREC_METHOD, signed char may_skip_result) {
-    INTEGER         result         = 0;
-    INTEGER         START_POSITION = helper->PIF_POSITION;
-    INTEGER         PREC_TYPE      = -1;
-    INTEGER         PREC_ID        = -1;
-    INTEGER         VALID          = 0;
-    AnalizerElement *AE            = 0;
-    AnalizerElement *PREC_AE       = 0;
-    INTEGER         ITERATII       = 0;
-    INTEGER         LAST_LINE      = -1;
-    INTEGER         PREC_PREC_TYPE = -1;
-    INTEGER         PREC_PREC_ID   = -1;
-    AnalizerElement *MARKER        = 0;
-    OptimizedElement *LAST_OP_2    = NULL;
-    OptimizedElement *LAST_OP      = NULL;
-    int         minp, maxp;
-    ClassMember *targetCM = 0;
-    INTEGER         NO_JUNK        = 0;
+static int Optimizer_TernaryError(struct OptimizerHelper *helper, INTEGER line) {
+    helper->PIFOwner->Errors.Add(new AnsiException(ERR490, line, 490, "?:", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+    return -1;
+}
 
-#ifdef OPTIONAL_SEPARATOR
-    INTEGER         VALID_EXPR     = 1;
-#endif
-    helper->_clean_condition = 0;
-    INTEGER start = helper->PIF_POSITION;
-    char is_array   = (FLAGS == KEY_INDEX_CLOSE) ? 1 : 0;
-    char is_for_exp = (FLAGS == KEY_COMMA) ? 1 : 0;
-
-    while (helper->PIF_POSITION < helper->PIFList->Count()) {
-        AE = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION++);
-        if (!AE)
-            continue;
-#ifdef OPTIONAL_SEPARATOR
-        if (!helper->PIFOwner->STRICT_MODE) {
-            if ((!FLAGS) && (TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP)) {
-                if ((PREC_AE) && (AE->TYPE != TYPE_SEPARATOR)) {
-                    if ((LAST_LINE >= 0) && (LAST_LINE != AE->_DEBUG_INFO_LINE)) {
-                        // line changed
-                        if (PREC_AE->TYPE == TYPE_OPERATOR) {
-                            int loop_exit = 0;
-                            switch (GetOperatorType(PREC_AE->ID)) {
-                                case OPERATOR_BINARY:
-                                    if (AE->TYPE == TYPE_OPERATOR) {
-                                        int type = GetOperatorType(AE->ID);
-                                        if (type != OPERATOR_UNARY) {
-                                            VALID_EXPR = 0;
-                                            loop_exit = 1;
-                                        }
-                                    }
-                                    break;
-                                case OPERATOR_UNARY:
-                                case OPERATOR_UNARY_LEFT:
-                                    loop_exit = 1;
-                                    break;
-                                case OPERATOR_RESOLUTION:
-                                    break;
-                            }
-                            if (loop_exit)
-                                break;
-                        } else
-                        if (AE->TYPE != TYPE_OPERATOR)
-                            break;
-                    }
-                }
-            }
-        }
-#endif
-        LAST_LINE = AE->_DEBUG_INFO_LINE;
-
-        if (is_array) {
-            if (AE->TYPE == TYPE_OPERATOR) {
-                if (AE->ID == KEY_INDEX_CLOSE) {
-                    AE = 0;
-                    if (ITERATII) {
-                        VALID = 1;
-                    }
-                    helper->PIF_POSITION--;
-                    break;
-                } else
-                if ((AE->ID == KEY_ARR_KEY) || (AE->ID == KEY_CND_2)) {
-                    helper->_clean_condition = 1;
-                    helper->PIF_POSITION--;
-                    MARKER = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
-                    AE     = 0;
-                    VALID  = 1;
-                    break;
-                }
-            }
-        }
-
-        if ((AE->ID == ID) && (AE->TYPE == TYPE)) {
-            helper->_clean_condition = 1;
-            helper->PIFList->Delete(--helper->PIF_POSITION);
-            MARKER = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
-            AE     = 0;
-            VALID  = 1;
-            break;
-        }
-        ITERATII++;
-
-        if (((AE->TYPE == TYPE_OPERATOR) && (AE->ID == KEY_ASG)) && ((TYPE == TYPE_OPERATOR) && ((ID == KEY_P_CLOSE) || (ID == KEY_INDEX_CLOSE)))) {
-            if (!helper->NO_WARNING_ATTR) {
-                helper->PIFOwner->Warning(WRN10001, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 10001, "", helper->_DEBUG_INFO_FILENAME);
-            }
-        }
-
-        if (((AE->TYPE == TYPE_SEPARATOR) && (AE->ID == KEY_SEP)) || (AE->TYPE == TYPE_KEYWORD)) {
-            if (!VALID) {
-                if (is_for_exp) {
-                    helper->_clean_condition = 1;
-                    helper->PIFList->Delete(--helper->PIF_POSITION);
-                    AE     = 0;
-                    VALID  = 1;
-                    result = -KEY_COMMA;
-                }
-            }
-            break;
-        }
-
-        if (AE->TYPE == TYPE_OPERATOR) {
-            if (AE->ID == KEY_P_OPEN) {
-                PUSH_CHAR(helper->_clean_condition);
-                helper->PIFList->Delete(--helper->PIF_POSITION);
-
-                TempVariableLevelManager saved_level;
-                TVM->save_level(&saved_level);
-                int is_param_list = Optimizer_OptimizeExpression(self, helper, TVM, KEY_P_CLOSE,
-                                                       TYPE_OPERATOR,
-                                                       ((PREC_TYPE == TYPE_METHOD) || (PREC_TYPE == TYPE_CLASS)) ||
-                                                       ((PREC_TYPE == TYPE_VARIABLE) && (PREC_PREC_ID == KEY_DLL_CALL)),
-                                                       0,
-                                                       //===========//
-                                                       0, PREC_AE
-                                                       //===========//
-                                                       );
-                TVM->restore_level(&saved_level);
-
-                LAST_OP = NULL;
-                LAST_OP_2 = NULL;
-                POP_CHAR(helper->_clean_condition);
-                continue;
-            } else
-            if ((AE->ID == KEY_P_CLOSE) && (is_for_exp)) {
-                helper->_clean_condition = 1;
-                helper->PIFList->Delete(--helper->PIF_POSITION);
-                AE     = 0;
-                VALID  = 1;
-                result = -KEY_COMMA;
-                break;
-            } else
-            if (AE->ID == KEY_INDEX_OPEN) {
-                TempVariableLevelManager saved_level;
-                TVM->save_level(&saved_level);
-                if ((PREC_TYPE == TYPE_KEYWORD) ||
-                    (PREC_TYPE == TYPE_OPERATOR) ||
-                    (PREC_TYPE == TYPE_SEPARATOR) ||
-                    (PREC_TYPE == -1)) {
-                    Optimizer_OptimizeArray(self, helper, TVM);
-                    if (is_array) {
-                        helper->_clean_condition = 0;
-                    }
-                } else {
-                    Optimizer_OptimizeExpression(self, helper, TVM, KEY_INDEX_CLOSE, TYPE_OPERATOR, 0, 0);
-                    if (is_array) {
-                        helper->_clean_condition = 0;
-                    }
-                }
-                TVM->restore_level(&saved_level);
-
-                LAST_OP = NULL;
-                LAST_OP_2 = NULL;
-                continue;
-            }
-        }
-        PREC_PREC_TYPE = PREC_TYPE;
-        PREC_PREC_ID   = PREC_ID;
-        PREC_TYPE      = AE->TYPE;
-        PREC_ID        = AE->ID;
-
-        PREC_AE = AE;
-    }
-
-#ifdef OPTIONAL_SEPARATOR
-    if ((!helper->PIFOwner->STRICT_MODE) && (!VALID) && (VALID_EXPR)) {
-        if ((AE) && (TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP) && (!MARKER)) {
-            helper->_clean_condition = 1;
-            helper->PIF_POSITION--;
-            MARKER = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
-            AE     = 0;
-            VALID  = 1;
-        }
-    }
-#endif
-    if (!VALID) {
-        AE = 0;
-        if ((TYPE == TYPE_OPERATOR) && (ID == KEY_P_CLOSE)) {
-            helper->PIFOwner->Errors.Add(new AnsiException(ERR500, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 500, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
-        } else
-        if ((TYPE == TYPE_OPERATOR) && (ID == KEY_INDEX_CLOSE)) {
-            helper->PIFOwner->Errors.Add(new AnsiException(ERR510, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 510, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
-        } else
-        if ((TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP)) {
-            helper->PIFOwner->Errors.Add(new AnsiException(ERR520, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 520, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
-        } else {
-            helper->PIFOwner->Errors.Add(new AnsiException(ERR490, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 490, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
-        }
-        return -1;
-    } else {
-        AE = 0;
-        if ((FLAGS == KEY_FOR) && (!ITERATII)) {
-            VariableDESCRIPTOR *VD = new VariableDESCRIPTOR;
-            VD->value  = NULL_STRING;
-            VD->USED   = 1;
-            VD->nValue = 1;
-            VD->TYPE   = VARIABLE_NUMBER;
-            VD->BY_REF = 0;
-            helper->VDList->Add(VD, DATA_VAR_DESCRIPTOR);
-            return helper->VDList->Count();
-        }
-
-        if ((!ITERATII) && (!IS_PARAM_LIST) && ((TYPE == TYPE_OPERATOR) && (ID == KEY_P_CLOSE))) {
-            helper->PIFOwner->Errors.Add(new AnsiException(ERR610, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 610, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
-            return -1;
-            //}
-        }
-    }
-    FLAGS = 0;
+// turns the operators found between START_POSITION and PIF_POSITION into instructions, by priority
+static int Optimizer_Reduce(struct Optimizer *self, struct OptimizerHelper *helper, TempVariableManager *TVM, INTEGER START_POSITION, INTEGER IS_PARAM_LIST, AnalizerElement *MARKER, INTEGER LAST_LINE, OptimizedElement *&LAST_OP, OptimizedElement *&LAST_OP_2, INTEGER &NO_JUNK) {
+    AnalizerElement *AE = 0;
+    int             minp, maxp;
+    ClassMember     *targetCM = 0;
 
     INTEGER FIRST_OPERATOR;
     do {
@@ -1444,6 +1443,9 @@ INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHel
             if ((Optimizer_Check(helper, Left, AE)) || (Optimizer_Check(helper, Right, AE))) {
                 continue;
             }
+
+            if ((Left->_INFO_OPTIMIZED == INFO_TERNARY) && (GetPriority(AE_ID) == OPERATOR_LEVEL_8))
+                Optimizer_TernaryError(helper, AE->_DEBUG_INFO_LINE);
 
             // or, and and null comparator are evaluated partially
             // this is important because the optimizer will consider that a variable is accesible and set
@@ -1663,6 +1665,9 @@ nooptimizations:
                 return -1;
             }
 
+            if ((Target->_INFO_OPTIMIZED == INFO_TERNARY) && ((AE_ID == KEY_INC) || (AE_ID == KEY_DEC) || (AE_ID == KEY_INC_LEFT) || (AE_ID == KEY_DEC_LEFT)))
+                Optimizer_TernaryError(helper, AE->_DEBUG_INFO_LINE);
+
             // int tmp_index = TVM->GetVar2();
 
             VariableDESCRIPTOR *VD = new VariableDESCRIPTOR;
@@ -1721,6 +1726,387 @@ nooptimizations:
             LAST_OP_2 = NULL;
         }
     } while (FIRST_OPERATOR > -1);
+    return 0;
+}
+
+static bool Optimizer_EndsTernaryCondition(AnalizerElement *AE) {
+    if ((AE->TYPE != TYPE_OPERATOR) || (AE->_INFO_OPTIMIZED))
+        return false;
+    return (AE->ID == KEY_COMMA) || (GetPriority(AE->ID) == OPERATOR_LEVEL_8);
+}
+
+// condition ? when_true : when_false. PIF_POSITION is just after the '?', and START_POSITION is where the
+// enclosing expression begins. On success the whole construct is replaced by one element.
+static int Optimizer_OptimizeTernary(struct Optimizer *self, struct OptimizerHelper *helper, TempVariableManager *TVM, INTEGER ID, INTEGER TYPE, INTEGER FLAGS, INTEGER START_POSITION) {
+    INTEGER         question = helper->PIF_POSITION - 1;
+    AnalizerElement *Q       = (AnalizerElement *)helper->PIFList->Item(question);
+    INTEGER         line     = Q->_DEBUG_INFO_LINE;
+
+    // the condition is everything back to the last assignment or comma
+    INTEGER condition = question;
+    while ((condition > START_POSITION) && (!Optimizer_EndsTernaryCondition((AnalizerElement *)helper->PIFList->Item(condition - 1))))
+        condition--;
+    if (condition == question)
+        return Optimizer_TernaryError(helper, line);
+
+    TempVariableLevelManager saved_level;
+    TVM->save_level(&saved_level);
+
+    OptimizedElement *LAST_OP   = NULL;
+    OptimizedElement *LAST_OP_2 = NULL;
+    INTEGER          NO_JUNK    = 0;
+    helper->PIF_POSITION = question;
+    if (Optimizer_Reduce(self, helper, TVM, condition, 0, NULL, line, LAST_OP, LAST_OP_2, NO_JUNK))
+        return -1;
+    if (helper->PIF_POSITION != condition + 1)
+        return Optimizer_TernaryError(helper, line);
+    helper->PIFList->Delete(helper->PIF_POSITION);
+
+    char     clean_condition = helper->_clean_condition;
+    AnsiList *true_code      = NULL;
+    AnsiList *false_code     = NULL;
+    // whatever a branch reads or assigns cannot be relied on outside of it
+    {
+        TempVariableLevelManager level;
+        TVM->push_level(&level);
+        INTEGER code_start = helper->OptimizedPIF->Count();
+        int     result     = Optimizer_OptimizeExpression(self, helper, TVM, KEY_CND_2, TYPE_OPERATOR, 0, 0);
+        TVM->pop_level();
+        if (result == -1)
+            return -1;
+        true_code = Optimizer_CutCode(helper, code_start);
+    }
+    if (helper->PIF_POSITION != condition + 2)
+        return Optimizer_TernaryError(helper, line);
+    {
+        TempVariableLevelManager level;
+        TVM->push_level(&level);
+        INTEGER code_start = helper->OptimizedPIF->Count();
+        // the last branch runs up to wherever the enclosing expression ends
+        bool    new_line_ends = (!FLAGS) && (TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP);
+        int     result        = Optimizer_OptimizeExpression(self, helper, TVM,
+                                    ((new_line_ends) || (TYPE == TYPE_OPERATOR)) ? ID : KEY_COMMA,
+                                    ((new_line_ends) || (TYPE == TYPE_OPERATOR)) ? TYPE : TYPE_OPERATOR,
+                                    0, 0, 0, NULL, 0, 1);
+        TVM->pop_level();
+        if (result == -1)
+            return -1;
+        false_code = Optimizer_CutCode(helper, code_start);
+    }
+    if (helper->PIF_POSITION != condition + 3)
+        return Optimizer_TernaryError(helper, line);
+
+    TVM->restore_level(&saved_level);
+    TVM->reset_level();
+    helper->_clean_condition = clean_condition;
+
+    TernaryInfo *T = new TernaryInfo;
+    T->condition  = (AnalizerElement *)helper->PIFList->Remove(condition);
+    T->when_true  = (AnalizerElement *)helper->PIFList->Remove(condition);
+    T->when_false = (AnalizerElement *)helper->PIFList->Remove(condition);
+    T->true_code  = true_code;
+    T->false_code = false_code;
+
+    // only used if the value cannot be handed over directly
+    VariableDESCRIPTOR *VD = new VariableDESCRIPTOR;
+    VD->BY_REF = 0;
+    VD->value  = NULL_STRING;
+    VD->nValue = 0;
+    VD->USED   = -2;
+    VD->TYPE   = VARIABLE_NUMBER;
+    helper->VDList->Add(VD, DATA_VAR_DESCRIPTOR);
+
+    AnalizerElement *newAE = new AnalizerElement;
+    newAE->ID               = helper->VDList->Count();
+    newAE->TYPE             = TYPE_VARIABLE;
+    newAE->_DEBUG_INFO_LINE = line;
+    newAE->_INFO_OPTIMIZED  = INFO_TERNARY;
+    newAE->_HASH_DATA       = T;
+    helper->PIFList->Insert(newAE, condition, DATA_ANALIZER_ELEMENT);
+    helper->PIF_POSITION = condition + 1;
+    return 0;
+}
+
+// keeps helper->LAZY raised from a ||, && or ?? up to the end of its right operand
+struct LazyOperand {
+    struct OptimizerHelper *helper;
+    bool active;
+
+    LazyOperand(struct OptimizerHelper *h) : helper(h), active(false) { }
+
+    void Set(bool value) {
+        if (value != active) {
+            active = value;
+            helper->LAZY += value ? 1 : -1;
+        }
+    }
+
+    ~LazyOperand() {
+        Set(false);
+    }
+};
+
+INTEGER Optimizer_OptimizeExpression(struct Optimizer *self, struct OptimizerHelper *helper, TempVariableManager *TVM, INTEGER ID, INTEGER TYPE, INTEGER IS_PARAM_LIST, INTEGER FIRST_CALL, INTEGER FLAGS, AnalizerElement *PREC_METHOD, signed char may_skip_result, signed char OPEN_END) {
+    INTEGER         result         = 0;
+    INTEGER         START_POSITION = helper->PIF_POSITION;
+    INTEGER         PREC_TYPE      = -1;
+    INTEGER         PREC_ID        = -1;
+    INTEGER         VALID          = 0;
+    AnalizerElement *AE            = 0;
+    AnalizerElement *PREC_AE       = 0;
+    INTEGER         ITERATII       = 0;
+    INTEGER         LAST_LINE      = -1;
+    INTEGER         PREC_PREC_TYPE = -1;
+    INTEGER         PREC_PREC_ID   = -1;
+    AnalizerElement *MARKER        = 0;
+    OptimizedElement *LAST_OP_2    = NULL;
+    OptimizedElement *LAST_OP      = NULL;
+    INTEGER         NO_JUNK        = 0;
+    LazyOperand     lazy(helper);
+
+#ifdef OPTIONAL_SEPARATOR
+    INTEGER         VALID_EXPR     = 1;
+#endif
+    helper->_clean_condition = 0;
+    INTEGER start = helper->PIF_POSITION;
+    char is_array   = (FLAGS == KEY_INDEX_CLOSE) ? 1 : 0;
+    char is_for_exp = (FLAGS == KEY_COMMA) ? 1 : 0;
+
+    while (helper->PIF_POSITION < helper->PIFList->Count()) {
+        AE = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION++);
+        if (!AE)
+            continue;
+#ifdef OPTIONAL_SEPARATOR
+        if (!helper->PIFOwner->STRICT_MODE) {
+            if ((!FLAGS) && (TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP)) {
+                if ((PREC_AE) && (AE->TYPE != TYPE_SEPARATOR)) {
+                    if ((LAST_LINE >= 0) && (LAST_LINE != AE->_DEBUG_INFO_LINE)) {
+                        // line changed
+                        if (PREC_AE->TYPE == TYPE_OPERATOR) {
+                            int loop_exit = 0;
+                            switch (GetOperatorType(PREC_AE->ID)) {
+                                case OPERATOR_BINARY:
+                                    if (AE->TYPE == TYPE_OPERATOR) {
+                                        int type = GetOperatorType(AE->ID);
+                                        if (type != OPERATOR_UNARY) {
+                                            VALID_EXPR = 0;
+                                            loop_exit = 1;
+                                        }
+                                    }
+                                    break;
+                                case OPERATOR_UNARY:
+                                case OPERATOR_UNARY_LEFT:
+                                    loop_exit = 1;
+                                    break;
+                                case OPERATOR_RESOLUTION:
+                                    break;
+                            }
+                            if (loop_exit)
+                                break;
+                        } else
+                        if (AE->TYPE != TYPE_OPERATOR)
+                            break;
+                    }
+                }
+            }
+        }
+#endif
+        LAST_LINE = AE->_DEBUG_INFO_LINE;
+
+        if (OPEN_END) {
+            if ((AE->TYPE == TYPE_SEPARATOR) || (AE->TYPE == TYPE_KEYWORD) || ((AE->ID == ID) && (AE->TYPE == TYPE)) ||
+                ((AE->TYPE == TYPE_OPERATOR) && ((AE->ID == KEY_COMMA) || (AE->ID == KEY_P_CLOSE) || (AE->ID == KEY_INDEX_CLOSE) ||
+                                                 (AE->ID == KEY_CND_2) || (AE->ID == KEY_ARR_KEY)))) {
+                helper->PIF_POSITION--;
+                MARKER = AE;
+                AE     = 0;
+                VALID  = 1;
+                break;
+            }
+        }
+
+        if (is_array) {
+            if (AE->TYPE == TYPE_OPERATOR) {
+                if (AE->ID == KEY_INDEX_CLOSE) {
+                    AE = 0;
+                    if (ITERATII) {
+                        VALID = 1;
+                    }
+                    helper->PIF_POSITION--;
+                    break;
+                } else
+                if ((AE->ID == KEY_ARR_KEY) || (AE->ID == KEY_CND_2)) {
+                    helper->_clean_condition = 1;
+                    helper->PIF_POSITION--;
+                    MARKER = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
+                    AE     = 0;
+                    VALID  = 1;
+                    break;
+                }
+            }
+        }
+
+        if ((AE->ID == ID) && (AE->TYPE == TYPE)) {
+            helper->_clean_condition = 1;
+            helper->PIFList->Delete(--helper->PIF_POSITION);
+            MARKER = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
+            AE     = 0;
+            VALID  = 1;
+            break;
+        }
+        ITERATII++;
+
+        if (((AE->TYPE == TYPE_OPERATOR) && (AE->ID == KEY_ASG)) && ((TYPE == TYPE_OPERATOR) && ((ID == KEY_P_CLOSE) || (ID == KEY_INDEX_CLOSE)))) {
+            if (!helper->NO_WARNING_ATTR) {
+                helper->PIFOwner->Warning(WRN10001, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 10001, "", helper->_DEBUG_INFO_FILENAME);
+            }
+        }
+
+        if (((AE->TYPE == TYPE_SEPARATOR) && (AE->ID == KEY_SEP)) || (AE->TYPE == TYPE_KEYWORD)) {
+            if (!VALID) {
+                if (is_for_exp) {
+                    helper->_clean_condition = 1;
+                    helper->PIFList->Delete(--helper->PIF_POSITION);
+                    AE     = 0;
+                    VALID  = 1;
+                    result = -KEY_COMMA;
+                }
+            }
+            break;
+        }
+
+        if (AE->TYPE == TYPE_OPERATOR) {
+            if ((AE->ID == KEY_BOR) || (AE->ID == KEY_BAN) || (AE->ID == KEY_CND_NULL))
+                lazy.Set(true);
+            else
+            if (Optimizer_EndsTernaryCondition(AE))
+                lazy.Set(false);
+
+            if (AE->ID == KEY_CND_1) {
+                lazy.Set(false);
+                if (Optimizer_OptimizeTernary(self, helper, TVM, ID, TYPE, FLAGS, START_POSITION))
+                    return -1;
+                PREC_AE        = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION - 1);
+                PREC_PREC_TYPE = PREC_TYPE;
+                PREC_PREC_ID   = PREC_ID;
+                PREC_TYPE      = PREC_AE->TYPE;
+                PREC_ID        = PREC_AE->ID;
+                LAST_OP        = NULL;
+                LAST_OP_2      = NULL;
+                continue;
+            } else
+            if (AE->ID == KEY_P_OPEN) {
+                PUSH_CHAR(helper->_clean_condition);
+                helper->PIFList->Delete(--helper->PIF_POSITION);
+
+                TempVariableLevelManager saved_level;
+                TVM->save_level(&saved_level);
+                int is_param_list = Optimizer_OptimizeExpression(self, helper, TVM, KEY_P_CLOSE,
+                                                       TYPE_OPERATOR,
+                                                       ((PREC_TYPE == TYPE_METHOD) || (PREC_TYPE == TYPE_CLASS)) ||
+                                                       ((PREC_TYPE == TYPE_VARIABLE) && (PREC_PREC_ID == KEY_DLL_CALL)),
+                                                       0,
+                                                       //===========//
+                                                       0, PREC_AE
+                                                       //===========//
+                                                       );
+                TVM->restore_level(&saved_level);
+
+                LAST_OP = NULL;
+                LAST_OP_2 = NULL;
+                POP_CHAR(helper->_clean_condition);
+                continue;
+            } else
+            if ((AE->ID == KEY_P_CLOSE) && (is_for_exp)) {
+                helper->_clean_condition = 1;
+                helper->PIFList->Delete(--helper->PIF_POSITION);
+                AE     = 0;
+                VALID  = 1;
+                result = -KEY_COMMA;
+                break;
+            } else
+            if (AE->ID == KEY_INDEX_OPEN) {
+                TempVariableLevelManager saved_level;
+                TVM->save_level(&saved_level);
+                if ((PREC_TYPE == TYPE_KEYWORD) ||
+                    (PREC_TYPE == TYPE_OPERATOR) ||
+                    (PREC_TYPE == TYPE_SEPARATOR) ||
+                    (PREC_TYPE == -1)) {
+                    Optimizer_OptimizeArray(self, helper, TVM);
+                    if (is_array) {
+                        helper->_clean_condition = 0;
+                    }
+                } else {
+                    Optimizer_OptimizeExpression(self, helper, TVM, KEY_INDEX_CLOSE, TYPE_OPERATOR, 0, 0);
+                    if (is_array) {
+                        helper->_clean_condition = 0;
+                    }
+                }
+                TVM->restore_level(&saved_level);
+
+                LAST_OP = NULL;
+                LAST_OP_2 = NULL;
+                continue;
+            }
+        }
+        PREC_PREC_TYPE = PREC_TYPE;
+        PREC_PREC_ID   = PREC_ID;
+        PREC_TYPE      = AE->TYPE;
+        PREC_ID        = AE->ID;
+
+        PREC_AE = AE;
+    }
+
+#ifdef OPTIONAL_SEPARATOR
+    if ((!helper->PIFOwner->STRICT_MODE) && (!VALID) && (VALID_EXPR)) {
+        if ((AE) && (TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP) && (!MARKER)) {
+            helper->_clean_condition = 1;
+            helper->PIF_POSITION--;
+            MARKER = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION);
+            AE     = 0;
+            VALID  = 1;
+        }
+    }
+#endif
+    if (OPEN_END)
+        VALID = 1;
+    if (!VALID) {
+        AE = 0;
+        if ((TYPE == TYPE_OPERATOR) && (ID == KEY_P_CLOSE)) {
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR500, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 500, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+        } else
+        if ((TYPE == TYPE_OPERATOR) && (ID == KEY_INDEX_CLOSE)) {
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR510, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 510, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+        } else
+        if ((TYPE == TYPE_SEPARATOR) && (ID == KEY_SEP)) {
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR520, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 520, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+        } else {
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR490, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 490, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+        }
+        return -1;
+    } else {
+        AE = 0;
+        if ((FLAGS == KEY_FOR) && (!ITERATII)) {
+            VariableDESCRIPTOR *VD = new VariableDESCRIPTOR;
+            VD->value  = NULL_STRING;
+            VD->USED   = 1;
+            VD->nValue = 1;
+            VD->TYPE   = VARIABLE_NUMBER;
+            VD->BY_REF = 0;
+            helper->VDList->Add(VD, DATA_VAR_DESCRIPTOR);
+            return helper->VDList->Count();
+        }
+
+        if ((!ITERATII) && (!IS_PARAM_LIST) && ((TYPE == TYPE_OPERATOR) && (ID == KEY_P_CLOSE))) {
+            helper->PIFOwner->Errors.Add(new AnsiException(ERR610, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 610, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
+            return -1;
+            //}
+        }
+    }
+    FLAGS = 0;
+
+    if (Optimizer_Reduce(self, helper, TVM, START_POSITION, IS_PARAM_LIST, MARKER, LAST_LINE, LAST_OP, LAST_OP_2, NO_JUNK))
+        return -1;
 
     if ((helper->PIF_POSITION > START_POSITION + 1) && (!IS_PARAM_LIST) ) {
         helper->PIFOwner->Errors.Add(new AnsiException(ERR490, AE ? AE->_DEBUG_INFO_LINE : LAST_LINE, 490, "", helper->_DEBUG_INFO_FILENAME, helper->_CLASS->NAME, helper->_MEMBER->NAME), DATA_EXCEPTION);
@@ -1728,7 +2114,19 @@ nooptimizations:
 
     if (FIRST_CALL) {
         AnalizerElement *AE = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION - 1);
-        Optimizer_Require(self, helper, AE);
+        if ((AE) && (AE->_INFO_OPTIMIZED == INFO_TERNARY) && (may_skip_result) && (AE->_HASH_DATA)) {
+            // c ? f() : g(); - the value is not used
+            Optimizer_EmitTernary(self, helper, AE, NULL, false, false);
+            LAST_OP = NULL;
+        } else {
+            if ((AE) && (AE->_HASH_DATA) && (LAST_OP) && (AE->_HASH_DATA == LAST_OP) && (Optimizer_IsDirectTernary(LAST_OP))) {
+                // the assignment will be copied into both branches, so it must not be changed afterwards
+                if (may_skip_result)
+                    LAST_OP->OperandLeft.TYPE = MAY_IGNORE_RESULT;
+                LAST_OP = NULL;
+            }
+            Optimizer_Require(self, helper, AE);
+        }
     }
 
     if (IS_PARAM_LIST) {
@@ -2062,8 +2460,18 @@ INTEGER Optimizer_OptimizeKeyWord(struct Optimizer *self, struct OptimizerHelper
                 Optimizer_CopyElementAA((AnalizerElement *)NULL, &OE->OperandRight);
                 helper->NO_WARNING_EMPTY = 1;
             } else {
-                Optimizer_OptimizeExpression(self, helper, TVM, ID, TYPE);
-                Optimizer_CopyElementAA((AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION - 1), &OE->OperandRight);
+                Optimizer_OptimizeExpression(self, helper, TVM, ID, TYPE, 0, 0);
+                tempAE = (AnalizerElement *)helper->PIFList->Item(helper->PIF_POSITION - 1);
+                if ((tempAE) && (tempAE->_INFO_OPTIMIZED == INFO_TERNARY) && (tempAE->_HASH_DATA)) {
+                    // return c ? a : b - a return in each branch
+                    OE->Result_ID = 0;
+                    MAKE_NULL(OE->OperandRight);
+                    MAKE_NULL(OE->OperandReserved);
+                    Optimizer_EmitTernary(self, helper, tempAE, OE, true, true);
+                    break;
+                }
+                Optimizer_Require(self, helper, tempAE);
+                Optimizer_CopyElementAA(tempAE, &OE->OperandRight);
             }
 
             OE->Result_ID = 0;

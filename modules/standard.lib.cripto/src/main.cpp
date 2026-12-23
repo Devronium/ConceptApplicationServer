@@ -354,43 +354,13 @@ void hmac_sha256_get(uint8_t digest[32],
 /******************************************************************************
  * Input/output.
  */
-int do_hmac_sha256(char *key_gc, int key_len, const uint8_t *data, int data_len, char *out) {
-    hmac_sha256   hmac;
-    sha256        sha;
-    unsigned char key[64];
-    unsigned char block[1024];
-    int           i, d;
+int do_hmac_sha256(const char *key, int key_len, const uint8_t *data, int data_len, char *out) {
+    hmac_sha256 hmac;
 
-    /* Parse and verify arguments. */
-    //int hexadecimals = (argc == 2 && strcmp(argv[1], "-x") == 0);
-    /* Read the key, hashing it if necessary. */
-    sha256_initialize(&sha);
-    for (i = 0; i < key_len; i++) {
-        if ((i > 0) && (i % 64 == 0))
-            sha256_update(&sha, key, 64);
-        key[i % 64] = key_gc[i];
-    }
-
-    /* Initialize the HMAC-SHA256 digest with the key or its hash. */
-    if (i <= 64) {
-        hmac_sha256_initialize(&hmac, key, i);
-    } else {
-        sha256_finalize(&sha, key, i % 64);
-        hmac_sha256_initialize(&hmac, sha.hash, 64);
-    }
-    i = 0;
-    int len = 1024;
-    do {
-        if (data_len < len)
-            len = data_len;
-        if (len > 0) {
-            hmac_sha256_update(&hmac, data + i, len);
-            i   += 1024;
-            len -= 1024;
-        }
-    } while (len > 0);
-    /* Finalize the HMAC-SHA256 digest and output its value. */
-    hmac_sha256_finalize(&hmac, NULL, 0);
+    /* hmac_sha256_initialize hashes keys longer than 64 bytes, and finalize
+       authenticates the whole message, whatever its length. */
+    hmac_sha256_initialize(&hmac, (const uint8_t *)key, key_len);
+    hmac_sha256_finalize(&hmac, data, data_len);
     memcpy(out, hmac.digest, 32);
     return 0;
 }
@@ -1199,7 +1169,7 @@ CONCEPT_FUNCTION_IMPL(hmac_md5, 3)
     if (PARAM_LEN(0) % 2)
         FAIL_ERROR("hmac_md5: key length must be multiple of 2");
 
-    char key_len = PARAM_LEN(0) / 2;
+    int key_len  = PARAM_LEN(0) / 2;
     char *key    = new char[key_len + 1];
     key[0] = 0;
 
@@ -1246,7 +1216,7 @@ CONCEPT_FUNCTION_IMPL(hmac_sha1, 3)
     if (PARAM_LEN(0) % 2)
         FAIL_ERROR("hmac_sha1: key length must be multiple of 2");
 
-    char key_len = PARAM_LEN(0) / 2;
+    int key_len  = PARAM_LEN(0) / 2;
     char *key    = new char[key_len + 1];
     key[0] = 0;
 
@@ -1298,7 +1268,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(hmac_sha256, 3, 4)
     if (PARAM_LEN(0) % 2)
         FAIL_ERROR("hmac_sha256: key length must be multiple of 2");
 
-    char key_len = PARAM_LEN(0) / 2;
+    int key_len  = PARAM_LEN(0) / 2;
     char *key    = new char[key_len + 1];
     key[0] = 0;
 

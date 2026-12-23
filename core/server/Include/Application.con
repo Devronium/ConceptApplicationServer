@@ -284,8 +284,14 @@ class CApplication {
 			throw Value;
 
 		var data = JSONDeserialize(Value);
-		if ((!data) || (!data["clientDataJSON"]))
+		if ((!data) || (!data["clientDataJSON"]) || (!data["rawClientDataJSON"]))
 			throw "Invalid JSON data";
+		// check the bytes that are signed, not the parsed copy sent next to them
+		var signed_data = JSONDeserialize("" + mime_decode(data["rawClientDataJSON"]));
+		if ((!signed_data) || (typeof signed_data != "array") || (!signed_data["challenge"]))
+			throw "Invalid JSON data";
+		if (CApplication::__url_b64(signed_data["challenge"]) != challenge)
+			throw "Invalid challenge data";
 		if (CApplication::__url_b64(data["clientDataJSON"]["challenge"]) != challenge)
 			throw "Invalid challenge data";
 		return data;

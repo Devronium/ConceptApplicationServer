@@ -17,16 +17,24 @@ class Db {
 	static query(object Connection, string q, params = null, discard_result = false) {
 		var type = classof Connection;
 		var prefix = type[0] + type[1];
-		if (prefix == "Da")
+		if ((prefix == "Da") || (prefix == "AD"))
 			prefix = "ADO";
 		else
 		if (prefix == "Nu")
 			prefix = "Nuo";
+		else
+		if (prefix == "Ti")
+			prefix = "Tin";
+		else
+		if (prefix == "Mo")
+			prefix = "Mongo";
 
 		var dataset_name = prefix + "DataSet";
 		var dataset = CreateObject2(dataset_name, Connection);
 		if (!dataset)
 			throw @class + "." + @member + ": Unsupported dataset";
+		// some drivers still report the error of the previous, failed query here
+		var previous_err = dataset.LastError();
 		if ((params) && (length params)) {
 			dataset.PreparedQuery = q;
 			for (var i = 0; i < length params; i++)
@@ -34,7 +42,7 @@ class Db {
 		} else
 			dataset.CommandText = q;
 		var err = dataset.LastError();
-		if (err)
+		if ((err) && (err != previous_err))
 			throw @class + "." + @member + ": query prepare error $q\nerror: $err";
 		if (discard_result)
 			dataset.ExecuteNonQuery();

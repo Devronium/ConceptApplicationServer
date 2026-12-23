@@ -1421,9 +1421,9 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBCommit, 2, 3)
     DBHandle *handle = (DBHandle *)(SYS_INT)PARAM(1);
 
     int retaining = 0;
-    if (PARAMETERS_COUNT > 1) {
-        T_NUMBER(FBCommit, 1);
-        retaining = PARAM_INT(1);
+    if (PARAMETERS_COUNT > 2) {
+        T_NUMBER(FBCommit, 2);
+        retaining = PARAM_INT(2);
     }
     if ((tr_handle) && (handle)) {
         ISC_STATUS res;
@@ -1437,7 +1437,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBCommit, 2, 3)
     }
 END_IMPL
 //------------------------------------------------------------------------
-CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBRollback, 1, 2)
+CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBRollback, 2, 3)
     T_NUMBER(FBRollback, 0)
     T_HANDLE(FBRollback, 1)
 
@@ -1445,9 +1445,9 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBRollback, 1, 2)
     DBHandle *handle = (DBHandle *)(SYS_INT)PARAM(1);
 
     int retaining = 0;
-    if (PARAMETERS_COUNT > 1) {
-        T_NUMBER(FBRollback, 1);
-        retaining = PARAM_INT(1);
+    if (PARAMETERS_COUNT > 2) {
+        T_NUMBER(FBRollback, 2);
+        retaining = PARAM_INT(2);
     }
     if ((tr_handle) && (handle)) {
         ISC_STATUS res;
@@ -1668,7 +1668,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBQuery, 3, 4)
     isc_dsql_prepare(handle->status_vector, &tr_handle, &stmt, PARAM_LEN(0), PARAM(0), 3, NULL);
     if ((handle->status_vector[0] == 1) && handle->status_vector[1]) {
         ISC_STATUS status_vector2[20];
-        isc_dsql_free_statement(status_vector2, &stmt, DSQL_close);
+        isc_dsql_free_statement(status_vector2, &stmt, DSQL_drop);
         free(result);
         RETURN_NUMBER(0);
         return 0;
@@ -1683,7 +1683,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBQuery, 3, 4)
         isc_dsql_describe(handle->status_vector, &stmt, 1, result);
         if ((handle->status_vector[0] == 1) && handle->status_vector[1]) {
             ISC_STATUS status_vector2[20];
-            isc_dsql_free_statement(status_vector2, &stmt, DSQL_close);
+            isc_dsql_free_statement(status_vector2, &stmt, DSQL_drop);
             free(result);
             RETURN_NUMBER(0);
             return 0;
@@ -1780,7 +1780,7 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(FBQuery, 3, 4)
 
     if ((handle->status_vector[0] == 1) && handle->status_vector[1]) {
         ISC_STATUS status_vector2[20];
-        isc_dsql_free_statement(status_vector2, &stmt, DSQL_close);
+        isc_dsql_free_statement(status_vector2, &stmt, DSQL_drop);
 
         for (i = 0, var = result->sqlvar; i < result->sqld; i++, var++) {
             if (var->sqldata)
@@ -1806,7 +1806,7 @@ CONCEPT_FUNCTION_IMPL(FBFreeResult, 1)
     QUERY * q = (QUERY *)PARAM_INT(0);
     if (q) {
         SET_NUMBER(0, 0);
-        isc_dsql_free_statement(q->db_handle->status_vector, &q->stmt, DSQL_close);
+        isc_dsql_free_statement(q->db_handle->status_vector, &q->stmt, DSQL_drop);
 
         int     i;
         XSQLVAR *var;

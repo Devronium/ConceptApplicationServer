@@ -130,6 +130,10 @@ class PQDataRecord {
 	}
 
 	public function Value() {
+		// NULL and empty values are returned as they are
+		if (this.DATA=="")
+			return this.DATA;
+
 		switch (this.TYPE) {
 			case BOOLOID:
 			case INT8OID:
@@ -266,9 +270,11 @@ class PQConnection {
 	function LastError() {
 		var err=PQError(this->connection);
 		if (_LASTERR) {
-			if (err)
-				err+="\n";
-			err+=_LASTERR;
+			if (_LASTERR!=err) {
+				if (err)
+					err+="\n";
+				err+=_LASTERR;
+			}
 			_LASTERR="";
 		}
 		return err;
@@ -501,7 +507,11 @@ class PQDataSet {
 			var res=PQQueryParams(prepared_query,parameters,conection_target);
 			var err=PQQueryError(res);
 			if ((!res) || (err)) {
+				if (!err)
+					err=PQError(conection_target);
 				this->_CONNECTION->_LASTERR=err;
+				if (res)
+					PQFreeResult(res);
 				return false;
 			}
 			PQFreeResult(res);
@@ -509,7 +519,13 @@ class PQDataSet {
 			return true;
 		} else {
 			res=PQQuery(this->_COMMANDTEXT,conection_target);
-			if ((!res) || (PQQueryError(res))) {
+			err=PQQueryError(res);
+			if ((!res) || (err)) {
+				if (!err)
+					err=PQError(conection_target);
+				this->_CONNECTION->_LASTERR=err;
+				if (res)
+					PQFreeResult(res);
 				return false;
 			}
 			PQFreeResult(res);
@@ -586,7 +602,7 @@ class PQDataSet {
 
 			//this->data_array->Add(0,name);
 			if (!this->data_array[name])
-				this->data_array[name]=new PQDataRecord(i,this->_CONNECTION);
+				this->data_array[name]=new PQDataRecord(i,this->_CONNECTION,data_type);
 			else {
 				var tmp_index=2;
 				var temp_name="$name($tmp_index)";
@@ -594,7 +610,7 @@ class PQDataSet {
 					temp_name="$name($tmp_index)";
 					tmp_index++;
 				}
-				this->data_array[temp_name]=new PQDataRecord(i,this->_CONNECTION);
+				this->data_array[temp_name]=new PQDataRecord(i,this->_CONNECTION,data_type);
 				_columns[i]=temp_name;
 			}
 		}
@@ -651,7 +667,7 @@ class PQDataSet {
 
 			//this->data_array->Add(0,name);
 			if (!this->data_array[name])
-				this->data_array[name]=new PQDataRecord(i,this->_CONNECTION);
+				this->data_array[name]=new PQDataRecord(i,this->_CONNECTION,data_type);
 			else {
 				var tmp_index=2;
 				var temp_name="$name($tmp_index)";
@@ -659,7 +675,7 @@ class PQDataSet {
 					temp_name="$name($tmp_index)";
 					tmp_index++;
 				}
-				this->data_array[temp_name]=new PQDataRecord(i,this->_CONNECTION);
+				this->data_array[temp_name]=new PQDataRecord(i,this->_CONNECTION,data_type);
 				_columns[i]=temp_name;
 			}
 		}
@@ -737,12 +753,24 @@ class PQDataSet {
 	public function FetchRow() {
 		var[] res;
 		if ((this.result) && (this->rowindex>-1)) {
-			var cols=PQCountColumns(this.result);
+			var result=this.result;
+			var cols=PQCountColumns(result);
 			for (var i=0;i<cols;i++) {
-				res[cols]=PQGetValue(this->rowindex,i,this->result);
+				PQDescribeCol(i+1,
+							var name,
+							var data_type,
+							var column_size,
+							result
+				);
+				var data=PQGetValue(this->rowindex,i,result);
+				if (name)
+					res[name]=""+data;
+				else
+					res[length res]=""+data;
 			}
 		} else
 			throw "No results to fetch rows from";
+		return res;
 	}
 
 	public function FetchForward() {
@@ -792,9 +820,11 @@ class PQDataSet {
 	}
 
 	function LastError() {
-		this->_CONNECTION->_LASTERR="";
-		if (result)
+		if (result) {
+			this->_CONNECTION->_LASTERR="";
 			return PQQueryError(result);
+		}
+		// the connection returns the pending error and then clears it
 		return this._CONNECTION.LastError();
 	}
 }

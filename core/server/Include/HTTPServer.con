@@ -154,6 +154,7 @@ class ClientThread {
 				// jump one directory
 				i--;
 			} else
+			if (d!=".")
 				arr2[length arr2]=d;
 		}
 		len=length arr2;
@@ -167,6 +168,14 @@ class ClientThread {
 			}
 		}
 		return res;
+	}
+
+	// no file or folder starting with a dot is served (.git, .env, .manifest),
+	// except for /.well-known/, used for certificate validation
+	private IsHidden(string path) {
+		if (Pos(path, "/.well-known/") == 1)
+			path = SubStr(path, 12, length path - 12);
+		return Pos(path, "/.") > 0;
 	}
 
 	private CGI(cgihandler, filename, path, protocol, headers, method, params, uri) {
@@ -355,7 +364,7 @@ class ClientThread {
 			filename=SubStr(filename, 0, pparam - 1);
 		}
 		filename=NormalizeFilename(filename, var directory);
-		if ((filename[0] == ".") || (filename[0] + filename[1] == "/."))
+		if (IsHidden(directory + filename))
 			return 403;
 
 		serverroot+=directory;

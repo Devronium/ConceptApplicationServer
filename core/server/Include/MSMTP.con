@@ -70,6 +70,9 @@ class MSMTP extends CLWrap {
 	protected var _PASS_set=false;
 	public property Password { get _PASS, set SetPassword }
 
+	// a command that prints the password, used when Password is not set
+	public var PasswordCommand="";
+
 	protected var _TLS=null;
 	protected var _TLS_set=false;
 	public property Tls { get _TLS, set SetTls }
@@ -183,11 +186,14 @@ class MSMTP extends CLWrap {
 		if (this._USER_set)
 			params['--user']='--user'+'='+this._USER;
 		if (this._PASS_set)
-			params['--passwordeval']='--passwordeval'+'='+this._PASS;
+			params['--passwordeval']='--passwordeval'+'='+this.EchoCommand(""+this._PASS);
+		else
+		if (this.PasswordCommand)
+			params['--passwordeval']='--passwordeval'+'='+this.PasswordCommand;
 		if (this._TLS_set)
 			params['--tls']='--tls'+'='+this._TLS;
 		if (this._TLSSTRATTLS_set)
-			params['--tls-strattls']='--tls-strattls'+'='+this._TLSSTRATTLS;
+			params['--tls-starttls']='--tls-starttls'+'='+this._TLSSTRATTLS;
 		if (this._TLSTRUSTFILE_set)
 			params['--tls-trust-file']='--tls-trust-file'+'='+this._TLSTRUSTFILE;
 		if (this._TLSFINGERPRINT_set)
@@ -224,9 +230,65 @@ class MSMTP extends CLWrap {
 			params['--read-recipients']='--read-recipients';
 		if (this._READENVELOPE_set)
 			params['--read-envelope']='--read-envelope';
-		if (this.To)
-			params["%DIRECTQUERY%"]=this.To;
-		return this.Run("msmtp", params, this._last_result, input_stream);
+
+		// every value is quoted, so the shell passes it to msmtp as it is
+		var cmdline="";
+		var params_len=length params;
+		for (var i=0;i<params_len;i++) {
+			var val=""+params[i];
+			if (val) {
+				if (cmdline)
+					cmdline+=" ";
+				cmdline+=this.ShellQuote(val);
+			}
+		}
+		// after "--" a recipient starting with "-" is not read as an option
+		// (To is an address, or an array of addresses)
+		if (this.To) {
+			cmdline+=" --";
+			if (typeof this.To == "array") {
+				var to_len=length this.To;
+				for (i=0;i<to_len;i++)
+					cmdline+=" " + this.ShellQuote("" + this.To[i]);
+			} else
+				cmdline+=" " + this.ShellQuote("" + this.To);
+		}
+		return this.Run("msmtp", cmdline, this._last_result, input_stream);
+	}
+
+	protected function IsWindows() {
+		if (Env::Get("COMSPEC"))
+			return true;
+		return false;
+	}
+
+	protected function ShellQuote(string val) {
+		if (this.IsWindows()) {
+			// cmd.exe expands %VAR% even inside quotes, and has no escape for a quote
+			if ((Pos(val, "\"")>0) || (Pos(val, "%")>0))
+				throw "MSMTP: quotes and percent signs cannot be passed on Windows";
+			var i=length val - 1;
+			var tail="";
+			while ((i>=0) && (val[i]=="\\")) {
+				tail+="\\";
+				i--;
+			}
+			return "\"" + val + tail + "\"";
+		}
+		return "'" + StrReplace(val, "'", "'\\''") + "'";
+	}
+
+	// msmtp runs the --passwordeval value as a command and reads its output
+	protected function EchoCommand(string val) {
+		if (this.IsWindows()) {
+			var special="\"%&|<>^()\r\n";
+			for (var i=0;i<length special;i++) {
+				if (Pos(val, special[i])>0)
+					throw "MSMTP: this password cannot be passed on Windows, use PasswordCommand";
+			}
+			return "echo " + val;
+		}
+		return "printf %s " + this.ShellQuote(val);
 	}
 
 	public function SetVersion(val) {

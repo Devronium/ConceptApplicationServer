@@ -284,15 +284,13 @@ class TLSESocket extends TCPSocket {
 			throw "Broken socket (Accept)";
 
 		var tls_sock = new TLSESocket(socket, null, _ipv6);
-		if (RequestCertificate) {
+		// there is no TLS context yet: AcceptTLS/PrepareAcceptTLS apply
+		// RequestCertificate and OnVerify to it
+		if (RequestCertificate)
 			tls_sock.RequestCertificate = true;
-			TLSERequestClientCertificate(tls_sock.tls);
-		}
 		tls_sock.parent_tls = tls;
-		if (OnVerify) {
+		if (OnVerify)
 			tls_sock.OnVerify = OnVerify;
-			TLSESetVerify(tls_sock.tls, tls_sock.OnVerify);
-		}
 		return tls_sock;
 	}
 
@@ -307,11 +305,16 @@ class TLSESocket extends TCPSocket {
 			if (RequestCertificate)
 				TLSERequestClientCertificate(child_tls);
 
+			if (OnVerify)
+				TLSESetVerify(child_tls, __Verify);
+
 			if (this.tls)
 				TLSEDone(this.tls);
 			this.tls = child_tls;
-			if (this.__Handshake(this.Socket, this.tls, handshake_timeout_ms) != 1)
+			if (this.__Handshake(this.Socket, this.tls, handshake_timeout_ms) != 1) {
 				this.Close(true);
+				return false;
+			}
 			return true;
 		}
 		return false;
@@ -327,6 +330,9 @@ class TLSESocket extends TCPSocket {
 		if (child_tls) {
 			if (RequestCertificate)
 				TLSERequestClientCertificate(child_tls);
+
+			if (OnVerify)
+				TLSESetVerify(child_tls, __Verify);
 
 			if (this.tls)
 				TLSEDone(this.tls);
