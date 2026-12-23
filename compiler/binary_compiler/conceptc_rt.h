@@ -90,7 +90,8 @@ static CC_COLD void rt_trace(void) {
     }
 }
 /* exceptions: a stack of try handlers (setjmp); a runtime error inside a try is thrown as a string */
-typedef struct TryF { jmp_buf jb; struct TryF *prev; int sp; } TryF;
+typedef struct TryF { jmp_buf jb; struct TryF *prev; int sp, rd; } TryF;
+GV(TLS int g_rdepth, ); /* finalize() calls of released objects that are running (see rt_free) */
 GV(TLS TryF *g_try, ); GV(TLS V g_exc, ); GV(TLS int g_inraise, ); GV(int g_fid_msg, = -1);
 static CC_COLD void rt_raise(const char *m);
 static CC_COLD void rt_err(const char *m) {
@@ -586,28 +587,119 @@ static V rt_clarg(void) {
     return mkp(T_A, a);
 }
 
-static void rt_free(V v) {
+/* ---- releasing a value whose last reference is gone ----
+   A container releases the values that it holds by recursion, up to RT_MAXNEST levels (the fast way); below that with an explicit stack,
+   so that a long list or a deep tree cannot overflow the C stack. Both walk depth first, so the finalize() calls keep one order. Releases
+   can also nest through a finalize() that drops references itself: beyond RT_MAXREL nested ones, the next object with a finalize() waits
+   in a queue until the outermost one is done (it stays registered with a count of 0, so the cycle collector treats it as live). */
+#define RT_MAXNEST 100
+#define RT_MAXREL 200
+GV(TLS V *g_relq, ); GV(TLS long g_relqn, ); GV(TLS long g_relqcap, );
+/* an object with a finalize(). 0: it is not released now (finalize() stored it somewhere, or it is queued) */
+static int rel_finalize(V v) {
+    Obj *o = (Obj *)v.u.p; V a[1]; V r;
+    if (g_rdepth >= RT_MAXREL) {
+        if (g_relqn == g_relqcap) {
+            long cap = g_relqcap ? g_relqcap * 2 : 64; V *q = (V *)realloc(g_relq, (size_t)cap * sizeof(V));
+            if (q) { g_relq = q; g_relqcap = cap; }
+        }
+        if (g_relqn < g_relqcap) { g_relq[g_relqn++] = v; return 0; }
+    }
+    o->rc = 1; g_rdepth++; r = o->cls->fin(v, 0, a); dec(r); g_rdepth--; /* the destructor runs while the object is still alive */
+    return --o->rc <= 0; /* else it stored itself somewhere: it lives on */
+}
+/* what happens to a container before its values are released; 0: nothing more to do */
+static inline int rel_begin(V v) {
+    if (v.t == T_O) { Obj *o = (Obj *)v.u.p; if (o->cls->fin && !(o->gx & 1) && !rel_finalize(v)) return 0; }
+    gc_unreg(v);
+    return 1;
+}
+/* drops one reference held by a container that is being released: a container that loses its last one is returned in *c */
+static inline void rel_drop(V x, V *c) {
+    if (x.t && *(int *)x.u.p < RC_IMMORTAL && --*(int *)x.u.p == 0) { if (x.t == T_S) free(x.u.p); else *c = x; }
+}
+typedef struct { V v; long i; } RelF; /* a container and the position of the next value to release */
+/* releases the container v and all that only it holds, without recursion */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void rel_deep(V v) {
+    RelF local[16], *st = local; long n = 0, cap = 16, i = 0;
+    if (!rel_begin(v)) return;
+    for (;;) {
+        V c = mk(0); /* stays a number until a container has to be released first */
+        if (v.t == T_A) {
+            Arr *a = (Arr *)v.u.p;
+            if (!a->num) while (i < a->n && !c.t) {
+                Str *k = a->k[i];
+                if (k && k->rc < RC_IMMORTAL && --k->rc == 0) free(k);
+                rel_drop(a->v[i++], &c);
+            }
+            if (!c.t) {
+                free(a->hb);
+                if (a->num) free(a->nv); else { free(a->v); free(a->k); }
+                pool_free(a, sizeof(Arr));
+            }
+        } else if (v.t == T_O) {
+            Obj *o = (Obj *)v.u.p;
+            while (i < o->cls->nf && !c.t) rel_drop(o->f[i++], &c);
+            if (!c.t) pool_free(o, offsetof(Obj, f) + (size_t)o->cls->nf * sizeof(V));
+        } else {
+            Del *d = (Del *)v.u.p;
+            if (!i) { i = 1; rel_drop(d->self, &c); }
+            if (!c.t) free(d);
+        }
+        if (c.t) { /* release c, then go on with v */
+            if (n == cap) {
+                RelF *g = (RelF *)malloc((size_t)cap * 2 * sizeof(RelF));
+                if (!g) { rel_deep(c); continue; }
+                memcpy(g, st, (size_t)n * sizeof(RelF));
+                if (st != local) free(st);
+                st = g; cap *= 2;
+            }
+            if (rel_begin(c)) { st[n].v = v; st[n].i = i; n++; v = c; i = 0; }
+            continue;
+        }
+        if (!n) break;
+        n--; v = st[n].v; i = st[n].i;
+    }
+    if (st != local) free(st);
+}
+static void rel_rec(V v, int nest);
+static inline void rel_dec(V v, int nest) {
+    if (v.t && *(int *)v.u.p < RC_IMMORTAL && --*(int *)v.u.p == 0) {
+        if (v.t == T_S) free(v.u.p); else if (nest < RT_MAXNEST) rel_rec(v, nest + 1); else rel_deep(v);
+    }
+}
+static void rel_rec(V v, int nest) {
     switch (v.t) {
-    case T_S: if (((Str *)v.u.p)->rc < RC_IMMORTAL) free(v.u.p); break;
     case T_A: {
         Arr *a = (Arr *)v.u.p; long i;
         gc_unreg(v);
         free(a->hb);
         if (a->num) { free(a->nv); pool_free(a, sizeof(Arr)); break; }
-        for (i = 0; i < a->n; i++) { dec(a->v[i]); if (a->k[i] && a->k[i]->rc < RC_IMMORTAL && --a->k[i]->rc == 0) free(a->k[i]); }
+        for (i = 0; i < a->n; i++) { rel_dec(a->v[i], nest); if (a->k[i] && a->k[i]->rc < RC_IMMORTAL && --a->k[i]->rc == 0) free(a->k[i]); }
         free(a->v); free(a->k); pool_free(a, sizeof(Arr)); break;
     }
     case T_O: {
         Obj *o = (Obj *)v.u.p; int i;
-        if (o->cls->fin && !(o->gx & 1)) { /* the destructor: finalize() runs while the object is still alive */
-            V a[1]; V r; o->rc = 1; r = o->cls->fin(v, 0, a); dec(r);
-            if (--o->rc > 0) break; /* it stored itself somewhere: it lives on */
-        }
+        if (o->cls->fin && !(o->gx & 1) && !rel_finalize(v)) break;
         gc_unreg(v);
-        for (i = 0; i < o->cls->nf; i++) dec(o->f[i]);
+        for (i = 0; i < o->cls->nf; i++) rel_dec(o->f[i], nest);
         pool_free(o, offsetof(Obj, f) + (size_t)o->cls->nf * sizeof(V)); break;
     }
-    case T_D: { Del *d = (Del *)v.u.p; gc_unreg(v); dec(d->self); free(d); break; }
+    case T_D: { Del *d = (Del *)v.u.p; gc_unreg(v); rel_dec(d->self, nest); free(d); break; }
+    }
+}
+#if defined(__GNUC__)
+__attribute__((noinline)) /* else it is inlined in dec(), which then is not inlined itself */
+#endif
+static void rt_free(V v) {
+    if (v.t == T_S) { if (((Str *)v.u.p)->rc < RC_IMMORTAL) free(v.u.p); return; }
+    rel_rec(v, 0);
+    if (g_relqn && !g_rdepth) {
+        while (g_relqn) rel_deep(g_relq[--g_relqn]);
+        free(g_relq); g_relq = NULL; g_relqcap = 0;
     }
 }
 
@@ -820,7 +912,7 @@ static void mset(V o, int fid, V val) { /* val owned, moved in */
     old = ((Obj *)o.u.p)->f[i]; ((Obj *)o.u.p)->f[i] = val; dec(old);
 }
 static CC_COLD void rt_throw(V v) { /* v is owned and moves into the handler */
-    if (g_try) { g_exc = v; g_inraise = 0; longjmp(g_try->jb, 1); }
+    if (g_try) { g_exc = v; g_inraise = 0; g_rdepth = g_try->rd; longjmp(g_try->jb, 1); }
     fflush(stdout);
     if (v.t == T_S) fprintf(stderr, "Runtime error: Uncaught exception: %s\n", ((Str *)v.u.p)->d);
     else if (v.t == T_O) {

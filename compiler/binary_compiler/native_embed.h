@@ -234,7 +234,7 @@ static const char *NATIVE_LINES[] = {
 "/* calls a delegate; a thrown value is returned in *exc */\n",
 "static V n_calldel(V d, int argc, V *argv, V *exc, int *thrown) {\n",
 "    TryF tf; V r = mk(0);\n",
-"    tf.prev = g_try; tf.sp = g_sp; g_try = &tf; *thrown = 0;\n",
+"    tf.prev = g_try; tf.sp = g_sp; tf.rd = g_rdepth; g_try = &tf; *thrown = 0;\n",
 "    if (!setjmp(tf.jb)) { r = rt_dcall(d, argc, argv); g_try = tf.prev; }\n",
 "    else { g_try = tf.prev; g_sp = tf.sp; *exc = g_exc; g_exc = mk(0.0); *thrown = 1; r = mk(0); }\n",
 "    return r;\n",

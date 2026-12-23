@@ -232,7 +232,7 @@ static const NMPar *n_parinfo(Fn f) { int i; for (i = 0; i < n_nmpar; i++) if (n
 /* calls a delegate; a thrown value is returned in *exc */
 static V n_calldel(V d, int argc, V *argv, V *exc, int *thrown) {
     TryF tf; V r = mk(0);
-    tf.prev = g_try; tf.sp = g_sp; g_try = &tf; *thrown = 0;
+    tf.prev = g_try; tf.sp = g_sp; tf.rd = g_rdepth; g_try = &tf; *thrown = 0;
     if (!setjmp(tf.jb)) { r = rt_dcall(d, argc, argv); g_try = tf.prev; }
     else { g_try = tf.prev; g_sp = tf.sp; *exc = g_exc; g_exc = mk(0.0); *thrown = 1; r = mk(0); }
     return r;

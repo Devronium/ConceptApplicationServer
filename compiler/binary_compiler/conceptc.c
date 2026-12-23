@@ -4659,7 +4659,7 @@ static void gen_stmt(MethodGen *g, Node *n) {
         /* try/catch with setjmp/longjmp: a frame (tf<N>) is pushed on g_try; throw longjmps back and stores the exception in the catch variable */
         case S_TRY: {
             int id = ++g->nlab;
-            emit_line(g, "{ TryF tf%d; tf%d.prev = g_try; tf%d.sp = g_sp; g_try = &tf%d;", id, id, id, id);
+            emit_line(g, "{ TryF tf%d; tf%d.prev = g_try; tf%d.sp = g_sp; tf%d.rd = g_rdepth; g_try = &tf%d;", id, id, id, id, id);
             g->ind++;
             emit_line(g, "if (!setjmp(tf%d.jb)) {", id);
             g->ind++;

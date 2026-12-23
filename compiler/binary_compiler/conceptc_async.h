@@ -86,7 +86,7 @@ static void co_switch_out(Co *c) {
 }
 
 static void co_body(Co *c) {
-    TryF tf; tf.prev = NULL; tf.sp = g_sp; g_try = &tf;
+    TryF tf; tf.prev = NULL; tf.sp = g_sp; tf.rd = g_rdepth; g_try = &tf;
     if (!setjmp(tf.jb)) { c->result = c->fn(c->self, c->argc, c->argv); }
     else { c->failed = 1; c->exc = g_exc; g_exc = mk(0.0); }
     g_try = NULL;
