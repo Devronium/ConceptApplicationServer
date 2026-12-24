@@ -120,6 +120,7 @@ private:
     {
         // Call reset before each audio start
         std::memset(_state.data(), 0.0f, _state.size() * sizeof(float));
+        _context.assign(context_samples, 0.0f);
         triggered = false;
         temp_end = 0;
         current_sample = 0;
@@ -134,7 +135,10 @@ private:
     {
         // Infer
         // Create ort tensors
-        input.assign(data.begin(), data.end());
+        // Silero v5 expects the last samples of the previous window before the new one
+        input.assign(_context.begin(), _context.end());
+        input.insert(input.end(), data.begin(), data.end());
+        _context.assign(data.end() - context_samples, data.end());
         Ort::Value input_ort = Ort::Value::CreateTensor<float>(
             memory_info, input.data(), input.size(), input_node_dims, 2);
         Ort::Value state_ort = Ort::Value::CreateTensor<float>(
@@ -373,6 +377,8 @@ private:
     std::vector<float> input;
     unsigned int size_state = 2 * 1 * 128; // It's FIXED.
     std::vector<float> _state;
+    int context_samples = 0;  // 32 at 8k, 64 at 16k
+    std::vector<float> _context;
     std::vector<int64_t> sr;
 
     int64_t input_node_dims[2] = {};
@@ -417,9 +423,12 @@ public:
         min_silence_samples = sr_per_ms * min_silence_duration_ms;
         min_silence_samples_at_max_speech = sr_per_ms * 98;
 
-        input.resize(window_size_samples);
+        context_samples = (sample_rate == 8000) ? 32 : 64;
+        _context.assign(context_samples, 0.0f);
+
+        input.resize(context_samples + window_size_samples);
         input_node_dims[0] = 1;
-        input_node_dims[1] = window_size_samples;
+        input_node_dims[1] = context_samples + window_size_samples;
 
         _state.resize(size_state);
         sr.resize(1);
