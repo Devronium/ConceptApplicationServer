@@ -1,0 +1,31 @@
+#ifndef __LIBRARY_H
+#define __LIBRARY_H
+
+#include "stdlibrary.h"
+
+extern "C" {
+    CONCEPT_DLL_API ON_CREATE_CONTEXT  MANAGEMENT_PARAMETERS;
+    CONCEPT_DLL_API ON_DESTROY_CONTEXT MANAGEMENT_PARAMETERS;
+
+    CONCEPT_FUNCTION(SherpaASRCreate)
+    CONCEPT_FUNCTION(SherpaASRIsStreaming)
+    CONCEPT_FUNCTION(SherpaASR)
+    CONCEPT_FUNCTION(SherpaASRDone)
+    CONCEPT_FUNCTION(SherpaASRShare)
+    CONCEPT_FUNCTION(SherpaASRAttach)
+    CONCEPT_FUNCTION(SherpaASRUnshare)
+
+    CONCEPT_FUNCTION(SherpaStreamCreate)
+    CONCEPT_FUNCTION(SherpaStreamAdd)
+    CONCEPT_FUNCTION(SherpaStreamFinish)
+    CONCEPT_FUNCTION(SherpaStreamDone)
+
+    CONCEPT_FUNCTION(SherpaTTSCreate)
+    CONCEPT_FUNCTION(SherpaTTSSampleRate)
+    CONCEPT_FUNCTION(SherpaTTS)
+    CONCEPT_FUNCTION(SherpaTTSDone)
+    CONCEPT_FUNCTION(SherpaTTSShare)
+    CONCEPT_FUNCTION(SherpaTTSAttach)
+    CONCEPT_FUNCTION(SherpaTTSUnshare)
+}
+#endif // __LIBRARY_H

@@ -40,6 +40,8 @@ define READ_VBUF_SIZE		4096
 define COMPOSITE_FIELD_SEPARATOR "\x1E"
 
 define INDEX_REFRESH_TIMEOUT	30
+// Worker shared storage: one entry per collection, see Changed
+define COLLECTION_GENERATION_KEY	"!gen"
 
 class TinQueryParser {
 	var min;
@@ -1597,6 +1599,8 @@ class BinFile extends File {
 	public var Debug = false;
 	public var[] __debug_block_info;
 	protected var index_refresh_time;
+	// changes when an index or the whole collection is dropped by any worker
+	protected var generation = "";
 	protected var _prec_bulk_op;
 	public var DebugPath;
 	public var Journal;
@@ -1669,6 +1673,7 @@ class BinFile extends File {
 		this.RefreshIndexes();
 		_Index.ResetCache();
 		_Index.DropIndex(idxname);
+		this.Changed();
 		return true;
 	}
 
@@ -1692,6 +1697,34 @@ class BinFile extends File {
 
 	EndBulkOp() {
 		_Index.CacheRoot = _prec_bulk_op;
+	}
+
+	// tells the other workers that what they have open is out of date (called
+	// while this worker holds the write lock of the collection)
+	protected Changed() {
+		generation = "" + time() + "." + microseconds();
+		try {
+			WorkerSharedSet(COLLECTION_GENERATION_KEY, this.name, generation);
+		} catch (var exc) {
+			// not running in a worker, there is nobody to tell
+		}
+	}
+
+	// called with the collection locked: after an index or the collection was
+	// dropped by another worker, the open files must not be used any more
+	protected CheckChanged() {
+		var current = WorkerSharedGet(COLLECTION_GENERATION_KEY, this.name);
+		if (current != generation) {
+			generation = current;
+			// the data file may have been removed, and another one created
+			this.Open();
+			cache = new [];
+			if (_Index) {
+				_Index.ResetCache();
+				this.ReloadIndex();
+				this.SyncIndexes();
+			}
+		}
 	}
 
 	CreateFullText(name, fields = null, lang = "en") {
@@ -1729,7 +1762,7 @@ class BinFile extends File {
 		}
 	}
 
-	Lock(write = false) {
+	Lock(write = false, check = true) {
 		if (hFile) {
 			if (write) {
 				setvbuf(hFile, 0);
@@ -1742,8 +1775,12 @@ class BinFile extends File {
 			}
 			locked = 1 + write;
 			if (write)
-				return WorkerSharedRWLock(this.name, RWLOCK_WRITE); // LockFileBytes(hFile, F_SETLKW, start, len);
-			return WorkerSharedRWLock(this.name, RWLOCK_READ);// LockFileBytes(hFile, F_SETLKW, start, len, SEEK_SET, F_RDLCK);
+				var result = WorkerSharedRWLock(this.name, RWLOCK_WRITE); // LockFileBytes(hFile, F_SETLKW, start, len);
+			else
+				result = WorkerSharedRWLock(this.name, RWLOCK_READ);// LockFileBytes(hFile, F_SETLKW, start, len, SEEK_SET, F_RDLCK);
+			if (check)
+				this.CheckChanged();
+			return result;
 		}
 		return false;
 	}
@@ -2041,7 +2078,7 @@ class BinFile extends File {
 			setvbuf(hFile, 0);
 			if (valid_file) {
 				if (with_lock)
-					this.Lock();
+					this.Lock(false, false);
 				fread(var buf, 1, 6, hFile);
 				var bad_magic = ((length buf != 6) || (buf != "CDB010"));
 				if (bad_magic) {
@@ -4819,6 +4856,18 @@ class BinFile extends File {
 
 	Drop() {
 		if (hFile) {
+			// queries already running on this collection finish first
+			var exclusive = false;
+			if (locked == 1)
+				this.Unlock();
+			if (locked != 2) {
+				try {
+					WorkerSharedRWLock(this.name, RWLOCK_WRITE);
+					exclusive = true;
+				} catch (var exc) {
+					// not running in a worker
+				}
+			}
 			fclose(hFile);
 			delete hFile;
 			_Index.ResetCache();
@@ -4827,6 +4876,11 @@ class BinFile extends File {
 			this.DropBM25Index();
 			this.DropIndexes();
 			cache = new [];
+			this.Changed();
+			// hFile is closed, so Unlock() would not release the lock
+			locked = false;
+			if (exclusive)
+				WorkerSharedRWLock(this.name, RWUNLOCK_WRITE);
 		}	
 	}
 
@@ -4870,7 +4924,7 @@ class FixedStorage extends BinFile {
 			setvbuf(hFile, 0);
 			if (valid_file) {
 				if (with_lock)
-					this.Lock();
+					this.Lock(false, false);
 				fread(var buf, 1, 6, hFile);
 				if ((length buf != 6) || (buf != "CFDB10")) {
 					this.Close();
@@ -5439,3 +5493,4 @@ class FixedStorageHelper {
 		return new BinFile(filename, mode, BM25_MODULO_SIZE, use_index);
 	}
 }
+

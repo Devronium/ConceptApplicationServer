@@ -1,0 +1,130 @@
+import standard.lib.sherpa
+
+class SherpaRecognizerStream {
+	protected var owner;
+	protected var handle;
+	protected var rate;
+	// Concept string buffer (used by non-streaming models)
+	protected var audio = "";
+
+	SherpaRecognizerStream(object recognizer, stream_handle, sample_rate) {
+		owner = recognizer;
+		handle = stream_handle;
+		rate = sample_rate;
+	}
+
+	// returns the partial text (empty for non-streaming models)
+	Add(var buffer) {
+		if (handle)
+			return SherpaStreamAdd(handle, buffer);
+		audio += buffer;
+		return "";
+	}
+
+	// call at the end of the utterance (for example when the VAD detects silence)
+	Finish() {
+		if (handle)
+			return SherpaStreamFinish(handle);
+		var text = "";
+		if (audio)
+			text = owner.Recognize(audio, rate);
+		audio = "";
+		return text;
+	}
+
+	finalize() {
+		if (handle)
+			SherpaStreamDone(handle);
+	}
+}
+
+// speech to text
+class SherpaRecognizer {
+	protected var handle;
+	protected var shared = 0;
+	protected var streaming;
+
+	// options loads a new model; shared_address (from Share()) uses one loaded elsewhere
+	SherpaRecognizer(options = null, shared_address = 0) {
+		// a constructor can't throw, check IsLoaded()
+		if (shared_address)
+			handle = SherpaASRAttach(shared_address);
+		else
+			handle = SherpaASRCreate(options);
+		if (handle)
+			streaming = SherpaASRIsStreaming(handle);
+	}
+
+	IsLoaded() {
+		return handle != 0;
+	}
+
+	// whole utterance, 16 bit mono PCM
+	Recognize(var buffer, sample_rate = 16000) {
+		return SherpaASR(handle, buffer, sample_rate);
+	}
+
+	// one stream for each call/channel
+	Stream(sample_rate = 16000) {
+		var stream_handle = 0;
+		if (streaming)
+			stream_handle = SherpaStreamCreate(handle, sample_rate);
+		return new SherpaRecognizerStream(this, stream_handle, sample_rate);
+	}
+
+	// number to pass to other workers. Valid while this object exists.
+	Share() {
+		if ((!shared) && (handle))
+			shared = SherpaASRShare(handle);
+		return shared;
+	}
+
+	finalize() {
+		if (shared)
+			SherpaASRUnshare(shared);
+		if (handle)
+			SherpaASRDone(handle);
+	}
+}
+
+// text to speech
+class SherpaVoice {
+	protected var handle;
+	protected var shared = 0;
+
+	// options loads a new model; shared_address (from Share()) uses one loaded elsewhere
+	SherpaVoice(options = null, shared_address = 0) {
+		// a constructor can't throw, check IsLoaded()
+		if (shared_address)
+			handle = SherpaTTSAttach(shared_address);
+		else
+			handle = SherpaTTSCreate(options);
+	}
+
+	IsLoaded() {
+		return handle != 0;
+	}
+
+	SampleRate() {
+		return SherpaTTSSampleRate(handle);
+	}
+
+	// 16 bit mono PCM; sample_rate = 0 keeps the model rate, 8000 for telephony
+	Speak(string text, sample_rate = 0, speed = 1, speaker = 0) {
+		return SherpaTTS(handle, text, speaker, speed, sample_rate);
+	}
+
+	// number to pass to other workers. Valid while this object exists.
+	Share() {
+		if ((!shared) && (handle))
+			shared = SherpaTTSShare(handle);
+		return shared;
+	}
+
+	finalize() {
+		if (shared)
+			SherpaTTSUnshare(shared);
+		if (handle)
+			SherpaTTSDone(handle);
+	}
+}
