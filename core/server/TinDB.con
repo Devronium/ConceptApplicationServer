@@ -840,60 +840,82 @@ class Journal {
 			throw "Write error in ${f2.Name}, errno: ${_errno()}\n";
 	}
 
+	// rename() replaces the target in one step, so there is a journal at every moment.
+	// Windows does not allow the target to exist.
+	ReplaceFile(from, to) {
+		if (rename(from, to)) {
+			if (ON_MSWINDOWS) {
+				_unlink(to);
+				if (!rename(from, to))
+					return;
+			}
+			throw "Error in rename $from to $to, errno: ${_errno()}\n";
+		}
+	}
+
+	// keeps the entries written since olderthan and drops the others
 	Clean(olderthan) {
+		var name = "";
 		try {
 			if ((f) && (_filesize(f.Name) > LOG_CLEAN_LIMIT)) {
+				name = f.Name;
+				// f is open for appending, it cannot be read
+				this.Done();
+				var f3 = new File("rb");
+				f3.Name = name;
+				if (!f3.Open())
+					throw "Cannot read $name, errno: ${_errno()}\n";
 				var f2 = new File("wb");
-				f2.Name = f.Name + ".clean";
+				f2.Name = name + ".clean";
 				_unlink(f2.Name);
-				if (f2.Open()) {
-					f.Flush();
-					f.Sync();
-					var header = pack("sU32:64", "Journal file", time());
-					if (f2.Write(header) != length header)
-						throw "Error in cleanup log write ${f2.Name}, errno: ${_errno()}\n";
+				if (!f2.Open())
+					throw "Cannot create ${f2.Name}, errno: ${_errno()}\n";
 
-					if (!f.Seek(64))
-						throw "Error in seek ${f.Name}, errno: ${_errno()}\n";
-					do {
-						if (f.Read(var buf, 27) != 27)
-							break;
-						var record = unpack("U32U64U64U16U8U32", buf);
-						if (record[0] >= olderthan) {
-							// copy from here
+				// the startup check and replay skip entries older than the header time
+				var header = pack("sU32:64", "Journal file", olderthan);
+				SafeWrite(f2, header);
+				if (!f3.Seek(64))
+					throw "Error in seek $name, errno: ${_errno()}\n";
+				do {
+					if (f3.Read(var buf, 27) != 27)
+						break;
+					var record = unpack("U32U64U64U16U8U32", buf);
+					if (record[0] >= olderthan) {
+						// entries are in time order: everything from here is kept
+						do {
 							SafeWrite(f2, buf);
-							do {
-								f.Read(buf, 0x100000);
-								if (buf)
-									SafeWrite(f2, buf);
-							} while (buf);
-							break;
-						}
-						var record_size = record[2] + record[3];
-						if (!f.Seek(record_size, SEEK_CUR))
-							break;
-					} while (buf);
-					var name = f.Name;
-					f2.Flush();
-					f2.Sync();
-					f2.Close();
-					this.Done();
-					_unlink(name);
-					if (rename(name + ".clean", name))
-						throw "Error in rename ${name}.clean to $name, errno: ${_errno()}\n";
+						} while (f3.Read(buf, 0x100000) > 0);
+						break;
+					}
+					if (!f3.Seek(record[2] + record[3], SEEK_CUR))
+						break;
+				} while (true);
+				// a read error must not be taken for the end of the journal
+				if (!f3.EOF)
+					throw "Error reading $name, errno: ${_errno()}\n";
+				if ((!f2.Flush()) || (f2.Sync()))
+					throw "Cannot write ${f2.Name}, errno: ${_errno()}\n";
+				f2.Close();
+				f3.Close();
 
-					this.Open(name);
-				}
+				this.ReplaceFile(name + ".clean", name);
+				this.Open(name);
 			}
 		} catch (var exc) {
-			if (f)
-				f.Seek(0, SEEK_END);
+			// the old journal stays, the next interval tries again
 			console.error(LOG_THIS, exc);
 		}
+		if ((name) && (!f))
+			this.Open(name);
 		last_cleanup = time();
 	}
 
 	DeleteOps(collection, id = -1) {
+		// no single record known (delete by condition, drop collection): all entries of the collection go
+		if ((typeof id != "numeric") || (id <= 0))
+			id = -1;
+		// rewriting the journal here must not postpone the size cleanup
+		var cleaned = last_cleanup;
 		try {
 			if (f) {
 				var name = f.Name;
@@ -911,12 +933,12 @@ class Journal {
 				f2.Name = f3.Name + ".clean";
 				_unlink(f2.Name);
 				if (f2.Open()) {
-					var header = pack("sU32:64", "Journal file", time());
+					// keep the old header: the startup check and replay skip entries older than its time
+					if (f3.Read(var header, 64) != 64)
+						throw "Error in cleanup log read ${f3.Name}, errno: ${_errno()}\n";
 					if (f2.Write(header) != length header)
 						throw "Error in cleanup log write ${f2.Name}, errno: ${_errno()}\n";
 
-					if (!f3.Seek(64))
-						throw "Error in seek ${f3.Name}, errno: ${_errno()}\n";
 					do {
 						if (f3.Read(var buf, 27) != 27)
 							break;
@@ -932,7 +954,7 @@ class Journal {
 						if (f3.Read(log_collection, collection_size) != collection_size)
 							break;
 
-						if ((log_collection != collection) && ((offset != id) && (id != -1))) {
+						if ((log_collection != collection) || ((id != -1) && (offset != id))) {
 							SafeWrite(f2, buf);
 							if (!f3.Seek(saved_offset, SEEK_SET))
 								break;
@@ -942,14 +964,12 @@ class Journal {
 								SafeWrite(f2, buf);
 						}
 					} while (buf);
-					f2.Flush();
-					f2.Sync();
+					if ((!f2.Flush()) || (f2.Sync()))
+						throw "Cannot write ${f2.Name}, errno: ${_errno()}\n";
 					f2.Close();
 					f3.Close();
 
-					_unlink(name);
-					if (rename(name + ".clean", name))
-						throw "Error in rename ${name}.clean to $name, errno: ${_errno()}\n";
+					this.ReplaceFile(name + ".clean", name);
 
 					this.Open(name);
 				} else {
@@ -966,7 +986,7 @@ class Journal {
 			}
 			console.error(LOG_THIS, exc);
 		}
-		last_cleanup = time();
+		last_cleanup = cleaned;
 	}
 
 	Reset() {
