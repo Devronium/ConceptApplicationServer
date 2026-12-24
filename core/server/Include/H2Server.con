@@ -491,8 +491,16 @@ class H2Server {
 			response_headers["content-length"] = size;
 
 			if (!this.__check_range_h2(stream, header, response_headers, file)) {
-				if ((content_type == "application/javascript") || (SubStr(content_type, 0, 5) == "text/"))
+				if ((content_type == "application/javascript") || (SubStr(content_type, 0, 5) == "text/")) {
 					checkGzipFile(file, stream, response_headers, size);
+					// size is now the size of the file actually sent (the cached .gz, when used)
+					response_headers["content-length"] = size;
+				}
+			} else
+			if (response_headers[":status"] == 416) {
+				// no body: end the stream here, or the client waits forever
+				stream.Response(h2, response_headers, true);
+				return;
 			}
 
 			if (socket.file) {
