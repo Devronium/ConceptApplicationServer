@@ -449,6 +449,14 @@ void *AllocVAR(void *PIF) {
     return varpool_alloc1_slow(P);
 }
 
+static inline uintptr_t CurrentThreadTag() {
+#ifdef _WIN32
+    return (uintptr_t)GetCurrentThreadId();
+#else
+    return (uintptr_t)pthread_self();
+#endif
+}
+
 int ModuleCheckReachability(void *PIF) {
 #ifndef SIMPLE_MULTI_THREADING
     // Called from a finalizer while containers are being released: they are already
@@ -469,6 +477,40 @@ int ModuleCheckReachability(void *PIF) {
 #endif
 }
 
+// Runs the collection that became due while the context was inside a native call.
+// The interpreter only does this when the outermost native call returns, which never
+// happens while a script sits in a long running loop (MainLoop), so such a loop has
+// to ask for it, between two callbacks, when no script code of its own is running.
+int ModuleCollectPending(void *PIF) {
+#ifndef SIMPLE_MULTI_THREADING
+    PIFAlizator *P = (PIFAlizator *)PIF;
+    // 2 = CheckReachability was asked for and postponed
+    if (P->skip_reachability != 2)
+        return 0;
+    // A sweep costs time proportional to everything that is alive. Waiting until a good
+    // part of it is new keeps that cost small for contexts that hold a lot of data
+    // (caches, for example); it stays pending until then.
+    if (P->object_count - P->last_gc_run < P->object_count / 4)
+        return 0;
+    if (Release_Active())
+        return 0;
+    // another thread executing in this context could be changing what we walk
+    uintptr_t self = CurrentThreadTag();
+    for (GCRoot *root = P->GCROOT; root; root = (GCRoot *)root->NEXT) {
+        if (root->THREAD != self)
+            return 0;
+    }
+    P->skip_reachability = 0;
+    int res = CheckReachability(PIF);
+    if (res > 0)
+        VarClean(P, 0);
+    // still inside the native call, nothing pending anymore
+    P->skip_reachability = 1;
+    return (res > 0) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
 
 // Takes the first free slot of 'pool' at or after FIRST_VAR (everything below FIRST_VAR is allocated).
 // Keeps the cached pool pointing at a pool that still has room: when this one fills up,
@@ -1202,6 +1244,7 @@ void AddGCRoot(void *PIF, void *CONTEXT) {
     GCRoot *root = (GCRoot *)FAST_MALLOC(PIF, sizeof(GCRoot));
 
     root->STACK_TRACE            = CONTEXT;
+    root->THREAD                 = CurrentThreadTag();
     root->NEXT                   = ((PIFAlizator *)PIF)->GCROOT;
     ((PIFAlizator *)PIF)->GCROOT = root;
     ALLOC_UNLOCK

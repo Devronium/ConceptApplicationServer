@@ -56,6 +56,7 @@ void *AllocArray(void *PIF, bool skip_top = false);
 void FreeArray(void *refObject);
 
 int ModuleCheckReachability(void *PIF);
+int ModuleCollectPending(void *PIF);
 int CheckReachability(void *PIF, bool skip_top = false);
 void AddGCRoot(void *PIF, void *CONTEXT);
 void RemoveGCRoot(void *PIF, void *CONTEXT);

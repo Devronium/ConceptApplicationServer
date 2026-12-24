@@ -43,14 +43,14 @@ long encode(char *in_buffer, int in_buffer_size, char *out_buffer) {
     while (ptr <= in_buffer + in_buffer_size) {
         len = 0;
         for (i = 0; i < 3; i++) {
-            in[i] = (unsigned char)ptr[0];
-            ptr++;
-
-            if (ptr <= in_buffer + in_buffer_size) {
+            // never read past the end of the input
+            if (ptr < in_buffer + in_buffer_size) {
+                in[i] = (unsigned char)ptr[0];
                 len++;
             } else {
                 in[i] = 0;
             }
+            ptr++;
         }
         if (len) {
             encodeblock(in, out, len);

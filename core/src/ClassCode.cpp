@@ -8,9 +8,9 @@ POOLED_IMPLEMENTATION(ClassCode)
 //#ifndef SINGLE_PROCESS_DLL
 //#endif
 
-#ifdef STATIC_FLAG
-ParamList * ClassCode::EMPTY_PARAM_LIST = 0;
-#endif
+// Parameter list used to call property getters. Every thread shares it, so it must never be
+// allocated or freed at run time.
+static ParamList EMPTY_PARAM_LIST = { 0, 0 };
 
 #define FIND_RELOCATION(mid, i, result, limit) \
         result = NULL; \
@@ -104,10 +104,6 @@ ClassCode::ClassCode(const char *name, PIFAlizator *P, char binary_form) {
     pMEMBERS_COUNT     = 0;
     CLSID         = 0;
     DEFINED_LEVEL = 0;
-
-#ifndef STATIC_FLAG
-    EMPTY_PARAM_LIST = 0;
-#endif
 
     _DEBUG_INFO_FILENAME = P->FileName;
     NEEDED       = 0;
@@ -847,12 +843,7 @@ VariableDATA *ClassCode::ExecuteMember(PIFAlizator *PIF, INTEGER i, struct Compi
                     return 0;
                 }
 
-                if (!EMPTY_PARAM_LIST) {
-                    EMPTY_PARAM_LIST              = new ParamList;
-                    EMPTY_PARAM_LIST->COUNT       = 0;
-                    EMPTY_PARAM_LIST->PARAM_INDEX = 0;
-                }
-                RESULT = ExecuteMember(PIF, pMEMBER_i->MEMBER_GET - 1, Owner, OE, 1, EMPTY_PARAM_LIST, SenderCTX, 1, ((ClassCode *)pMEMBER_i->Defined_In)->CLSID, ((ClassCode *)pMEMBER_i->Defined_In)->CLSID, LOCAL_THROW, PREV);
+                RESULT = ExecuteMember(PIF, pMEMBER_i->MEMBER_GET - 1, Owner, OE, 1, &EMPTY_PARAM_LIST, SenderCTX, 1, ((ClassCode *)pMEMBER_i->Defined_In)->CLSID, ((ClassCode *)pMEMBER_i->Defined_In)->CLSID, LOCAL_THROW, PREV);
                 if (*LOCAL_THROW) {
                     if (RESULT) {
                         FREE_VARIABLE(RESULT, PREV);
@@ -1426,11 +1417,6 @@ ClassCode::~ClassCode(void) {
         delete[] pMEMBERS;
         pMEMBERS = 0;
     }
-    if (EMPTY_PARAM_LIST) {
-        delete EMPTY_PARAM_LIST;
-        EMPTY_PARAM_LIST = 0;
-    }
-
     if (Members) {
         delete Members;
         Members = 0;

@@ -6017,6 +6017,9 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(MainLoop, 0, 1)
 #endif
     do {
         res = mc->Iterate(Invoke);
+        // cyclic garbage created by the callbacks is collected here, else it would
+        // pile up for as long as the loop runs
+        Invoke(INVOKE_COLLECT_PENDING, PARAMETERS->HANDLER);
         count++;
         if (count >= sleep_iter) {
 #ifdef _WIN32

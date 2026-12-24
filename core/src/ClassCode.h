@@ -44,8 +44,6 @@ public:
 
     INTEGER     CLSID;
 
-    STATIC_FLAG ParamList *EMPTY_PARAM_LIST;
-
     ClassMember          **pMEMBERS;
     CLASS_MEMBERS_DOMAIN pMEMBERS_COUNT;
 #ifdef HASH_RELOCATION

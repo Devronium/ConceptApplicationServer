@@ -2485,6 +2485,15 @@ INTEGER Invoke(INTEGER INVOKE_TYPE, ...) {
             }
             break;
 
+        case INVOKE_COLLECT_PENDING:
+            {
+                PIFAlizator *pif = va_arg(ap, PIFAlizator *);
+                result = INVALID_INVOKE_PARAMETER;
+                if (pif)
+                    result = ModuleCollectPending(pif);
+            }
+            break;
+
         case INVOKE_CHECK_REACHABILITY:
             {
                 PIFAlizator *pif = va_arg(ap, PIFAlizator *);

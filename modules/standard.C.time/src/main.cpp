@@ -469,7 +469,10 @@ CONCEPT_DLL_API ON_CREATE_CONTEXT MANAGEMENT_PARAMETERS {
 
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    base_time = tv.tv_sec;
+    // Set only once. This function runs for every new script context (each new worker thread), and
+    // moving the base would make microseconds() jump backwards in the contexts that already run.
+    if (!base_time)
+        base_time = tv.tv_sec;
 
     //DEFINE_ECONSTANT(CLOCKS_PER_SEC)
     DEFINE_SCONSTANT("CLOCKS_PER_SEC", "1000")

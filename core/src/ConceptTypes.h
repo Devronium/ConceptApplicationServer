@@ -155,6 +155,7 @@ typedef void (*DESTROY_PROTO_DATA)(void *data, void *handler);
 #define INVOKE_ENSURE_STRING_BUFFER           0x83
 #define INVOKE_RESIZE_STRING                  0x84
 #define INVOKE_REUSE_STRING                   0x85
+#define INVOKE_COLLECT_PENDING                0x86
 
 
 #define INVOKE_SUCCESS                        0
@@ -338,8 +339,9 @@ typedef struct tsParamListExtra {
 } ParamListExtra;
 
 struct GCRoot {
-    void *STACK_TRACE;
-    void *NEXT;
+    void      *STACK_TRACE;
+    void      *NEXT;
+    uintptr_t THREAD;
 };
 
 typedef struct tsSCStack {
