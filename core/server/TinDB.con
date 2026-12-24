@@ -29,6 +29,11 @@ define TIN_FORCESYNC	true
 define TIN_JOURNALING	true
 // seconds before the last logged write in which a write may still be unfinished
 define REPLAY_WINDOW	5
+// cluster: how long (seconds) a deleted record is remembered, so that an older write
+// received later from another node does not bring it back
+define TOMBSTONE_KEEP	604800
+// cluster: the writes of the last seconds before a stop are sent again at startup
+define OUTBOX_RESEND	30
 define TIN_CLUSTER	false
 define TIN_CLUSTER_LOG	true
 define TIN_PING		false
@@ -1042,14 +1047,57 @@ pragma used
 		Worker::Remove(key);
 	}
 
-	static Sync(obj, syncworker) {
+	// a record with the fields needed to apply it on another node
+	static IsRecordState(o) {
+		return ((typeof o == "array") && (IsSet(o, '$oid')) && (IsSet(o, '$v')) && (o['$oid']) && (o['$v']));
+	}
+
+	// true if applying q twice (or late) gives the same result, so it can be sent again
+	// after a restart
+	static Replayable(q) {
+		if ((typeof q != "class") || (classof q != "Q"))
+			return false;
+		switch (q.o) {
+			case "X":
+			case "Y":
+			case "Z":
+				return true;
+			case "U":
+				return ((QueryWorkerBase::IsRecordState(q.f)) && (typeof q.p == "array") && (IsSet(q.p, '$oid')));
+			case "D":
+				return ((q.version) && (typeof q.p == "array") && (length q.p == 1) && (IsSet(q.p, '$oid')));
+			case "I":
+				if (typeof q.p != "array")
+					return false;
+				if ((q.x) && (q.x["multi"])) {
+					for (var i = 0; i < length q.p; i++) {
+						if (!QueryWorkerBase::IsRecordState(q.p[i]))
+							return false;
+					}
+					return (length q.p > 0);
+				}
+				return QueryWorkerBase::IsRecordState(q.p);
+		}
+		return false;
+	}
+
+	// The message is written to the outbox of the worker before it is queued for the sync
+	// worker: if the server stops before the sync worker journals it, it is sent on restart.
+	static Outbox(q, data, outbox) {
+		if ((outbox) && (QueryWorkerBase::Replayable(q)))
+			outbox.Log(data, "out", 0, 1);
+	}
+
+	static Sync(obj, syncworker, outbox = null) {
 		if (syncworker) {
 			obj.w = time();
-			AddWorkerData(syncworker, BinarizeObject(obj), 0, 0, true);
+			var data = BinarizeObject(obj);
+			QueryWorkerBase::Outbox(obj, data, outbox);
+			AddWorkerData(syncworker, data, 0, 0, true);
 		}
 	}
 
-	static FullObjectSync(obj, o, oid, syncworker) {
+	static FullObjectSync(obj, o, oid, syncworker, outbox = null) {
 		if ((syncworker) && (oid) && (typeof oid == "string")) {
 			var q = new Q();
 			q.o = "U";
@@ -1061,7 +1109,7 @@ pragma used
 			q.x["start"] = 0;
 			q.x["len"] = 1;
 			q.origp = obj.origp;
-			QueryWorkerBase::Sync(q, syncworker);
+			QueryWorkerBase::Sync(q, syncworker, outbox);
 			return true;
 		}
 		return false;
@@ -1073,7 +1121,7 @@ pragma used
 		cache = null;
 	}
 
-	static FullObjectCache(var cache, obj, o, oid, syncworker) {
+	static FullObjectCache(var cache, obj, o, oid, syncworker, outbox = null) {
 		if ((syncworker) && (oid) && (typeof oid == "string")) {
 			if (!cache)
 				cache = new [];
@@ -1088,7 +1136,9 @@ pragma used
 			q.x["len"] = 1;
 			q.origp = obj.origp;
 			q.w = time();
-			cache[length cache] = BinarizeObject(q);
+			var data = BinarizeObject(q);
+			QueryWorkerBase::Outbox(q, data, outbox);
+			cache[length cache] = data;
 			if (length cache >= TIN_BULKSYNC)
 				QueryWorkerBase::SyncCache(syncworker, cache);
 			return true;
@@ -1097,9 +1147,9 @@ pragma used
 	}
 
 
-	static InvalidateCacheSync(obj, syncworker = null) {
+	static InvalidateCacheSync(obj, syncworker = null, outbox = null) {
 		QueryWorkerBase::InvalidateCache(obj.d, obj.c);
-		QueryWorkerBase::Sync(obj, syncworker);
+		QueryWorkerBase::Sync(obj, syncworker, outbox);
 	}
 
 	static Cache(obj, r, timeout = 0, cache_key_hint = "") {
@@ -2086,6 +2136,8 @@ pragma used
 	var globaludf;
 	var workercache;
 	var current_job;
+	var outbox;
+	var[] tombstone_purge;
 
 	GetDelegate(dbobject, db, name, var objects, var members, r = null) {
 		var arr = StrSplit(name, ".");
@@ -2885,7 +2937,27 @@ pragma used
 
 				var multi_insert = false;
 				var use_sync_worker = syncworker;
-				switch (obj.o) {
+				var operation = obj.o;
+				if ((TIN_CLUSTER) && (obj.origp) && (obj.c)) {
+					// a write of another node, carrying whole records: applied by version,
+					// then passed on even if it changed nothing here (the next nodes may
+					// not have it)
+					if (((operation == "I") || (operation == "U")) && (QueryWorker::Replayable(obj))) {
+						var applied = this.ApplyRemote(db, obj);
+						r.id = 0;
+						r.p = ["\$updated" => applied];
+						QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
+						operation = "";
+					} else
+					if ((operation == "D") && (QueryWorker::Replayable(obj))) {
+						var removed_count = this.ApplyRemoteDelete(db, obj);
+						r.id = 0;
+						r.p = ['$count' => removed_count];
+						QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
+						operation = "";
+					}
+				}
+				switch (operation) {
 					case "Q":
 						var t = db[obj.c];
 						if (t) {
@@ -3061,6 +3133,17 @@ pragma used
 												}
 											}
 											try {
+												if (obj.origp) {
+													// position on the sending node, not used here
+													var copy_o = new [];
+													var copy_keys = GetKeys(o);
+													for (var ci = 0; ci < length copy_keys; ci++) {
+														var ck = copy_keys[ci];
+														if ((ck) && (ck != '$'))
+															copy_o[ck] = o[ck];
+													}
+													o = copy_o;
+												}
 												if (obj.version)
 													o['$v'] = obj.version;
 
@@ -3103,7 +3186,17 @@ pragma used
 									// QueryWorker::FullObjectSync(obj, obj.p, oid, use_sync_worker);
 									r.id = id;
 									if ((use_sync_worker) && (TIN_FULLOBJECT) && (id)) {
-										QueryWorker::InvalidateCacheSync(obj, use_sync_worker);
+										if ((TIN_CLUSTER) && (!obj.origp)) {
+											// only the records which were stored (an error stops the insert)
+											var stored = new [];
+											for (i = 0; i < length obj.p; i++) {
+												o = obj.p[i];
+												if ((typeof o == "array") && (IsSet(o, '$')))
+													stored[length stored] = o;
+											}
+											obj.p = stored;
+										}
+										QueryWorker::InvalidateCacheSync(obj, use_sync_worker, outbox);
 										use_sync_worker = null;
 									}
 								} else {
@@ -3114,9 +3207,19 @@ pragma used
 									if ((IsSet(obj.p, '$')) && (obj.p['$'] > 0)) {
 										o = obj.p;
 										id = value o['$'];
-										if (obj.version)
+										if (obj.version) {
+											if (TIN_CLUSTER) {
+												var[] current;
+												current = new [];
+												t.Query(['$' => id], null, false, 0, 0, function(o, current) {
+													if (o)
+														current[0] = o['$v'];
+												}, current);
+												obj.version = this.NextVersion(obj.version, current[0]);
+											}
 											o['$v'] = obj.version;
-											
+										}
+
 										if ((trigger) && (trigger.OnJSBeforeUpdate)) {
 											trigger_error = JSTrigger(db, o, trigger.OnJSBeforeUpdate, true);
 											if (trigger_error) {
@@ -3132,7 +3235,7 @@ pragma used
 											if (oid) {
 												obj.o = "U";
 												if (TIN_FULLOBJECT) {
-													if (QueryWorker::FullObjectSync(obj, syncobj ?? obj.p, oid, use_sync_worker)) {
+													if (QueryWorker::FullObjectSync(obj, syncobj ?? obj.p, oid, use_sync_worker, outbox)) {
 														use_sync_worker = null;
 													} else
 													if (syncobj) {
@@ -3182,11 +3285,15 @@ pragma used
 												break;
 											}
 										}
-										if (obj.version)
+										if (obj.version) {
+											// an $oid given by the client may have been deleted before
+											if ((TIN_CLUSTER) && (!oid) && (!obj.origp) && (typeof obj.p == "array") && (IsSet(obj.p, '$oid')))
+												obj.version = this.NextVersion(obj.version, this.TombstoneVersion(db, obj.c, obj.p['$oid']));
 											obj.p['$v'] = obj.version;
+										}
 										id = t.Store(obj.p);
 										if ((use_sync_worker) && (TIN_FULLOBJECT) && (oid)) {
-											if (QueryWorker::FullObjectSync(obj, obj.p, oid, use_sync_worker))
+											if (QueryWorker::FullObjectSync(obj, obj.p, oid, use_sync_worker, outbox))
 												use_sync_worker = null;
 										}
 										non_flushed_writes++;
@@ -3216,8 +3323,8 @@ pragma used
 									if (id > 0)
 										obj.p['$'] = id;
 								}
-								if (r.id)
-									QueryWorker::InvalidateCacheSync(obj, use_sync_worker);
+								if ((r.id) || (obj.origp))
+									QueryWorker::InvalidateCacheSync(obj, use_sync_worker, outbox);
 
 								if (TIN_FORCESYNC)
 									t.FlushDB(false);
@@ -3416,13 +3523,17 @@ pragma used
 														word_cache = t.BM25UpdateStart();
 														data[10] = word_cache;
 													}
-													if (version_oid)
-														o['$v'] = version_oid;
+													if (version_oid) {
+																											if ((TIN_CLUSTER) && (!obj.origp))
+																												o['$v'] = this.NextVersion(version_oid, o['$v']);
+																											else
+																												o['$v'] = version_oid;
+																										}
 													t._StoreHint(o, true, true, oid_changed, changed, word_cache, old_values, old_changed);
 
 													if ((sync_worker) && (TIN_FULLOBJECT) && (oid) && (!obj.origp)) {
 														// disable classic sync
-														if (QueryWorker::FullObjectCache(workercache, obj, o, oid, sync_worker))
+														if (QueryWorker::FullObjectCache(workercache, obj, o, oid, sync_worker, outbox))
 															data[15] = true;
 													}
 
@@ -3450,11 +3561,11 @@ pragma used
 									if ((!update_data[16]) && (obj.f)) {
 										obj.f['$'] = 0;
 										t.Store(obj.f);
-										QueryWorker::InvalidateCacheSync(obj, use_sync_worker);
+										QueryWorker::InvalidateCacheSync(obj, use_sync_worker, outbox);
 										non_flushed_writes ++;
 									} else
 									if (update_data[11]) {
-										QueryWorker::InvalidateCacheSync(obj, use_sync_worker);
+										QueryWorker::InvalidateCacheSync(obj, use_sync_worker, outbox);
 										non_flushed_writes += update_data[11];
 									}
 								} else
@@ -3472,7 +3583,7 @@ pragma used
 												use_sync_worker = null;
 										}
 									}
-									QueryWorker::InvalidateCacheSync(obj, use_sync_worker);
+									QueryWorker::InvalidateCacheSync(obj, use_sync_worker, outbox);
 									non_flushed_writes += update_data[11];
 								}
 								if (unique_fields)
@@ -3510,7 +3621,16 @@ pragma used
 							if ((trigger) && (trigger.OnDelete))
 								deleg = this.GetDelegate(db, obj.d, trigger.OnDelete, objects, members);
 
-							update_data = [deleg, t, trigger, db, ((IsSet(obj.p, '$')) && (obj.p['$']))];
+							// in a cluster, the other nodes delete the same records (by $oid)
+						// whatever the query was, not the ones matching it there
+						var cluster_delete = ((TIN_CLUSTER) && (!obj.origp) && (syncworker));
+						update_data = [deleg, t, trigger, db, (cluster_delete) || ((IsSet(obj.p, '$')) && (obj.p['$']))];
+						var delete_version = null;
+						if (cluster_delete) {
+							delete_version = this.oid();
+							update_data[8] = delete_version;
+							update_data[9] = 0;
+						}
 							t.Query(obj.p, null, obj.x["descending"], obj.x["start"], obj.x["len"], function(o, data) {
 								if (o) {
 									var deleg = data[0];
@@ -3529,6 +3649,11 @@ pragma used
 											data[5] = true;
 											var oid = o['$oid'];
 											if (oid) {
+												if (data[8]) {
+													// the delete is newer than every record it removes
+													data[8] = this.NextVersion(data[8], o['$v']);
+													data[9]++;
+												}
 												if (data[6]) {
 													var arr = data[6];
 													if (typeof arr == "array")
@@ -3556,18 +3681,29 @@ pragma used
 							}, update_data);
 							var count = update_data[7];
 							if ((obj.origp) && (use_sync_worker)) {
-								QueryWorker::Sync(obj, use_sync_worker);
+								QueryWorker::Sync(obj, use_sync_worker, outbox);
 								use_sync_worker = null;
 							}
 							if (count) {
 								if ((use_sync_worker) && (update_data[5])) {
 									oid = update_data[6];
-									if (oid)
+									var by_rowid = ((IsSet(obj.p, '$')) && (obj.p['$']));
+									if ((oid) && ((!cluster_delete) || (update_data[9] == count) || (by_rowid))) {
 										obj.p = ['$oid' => oid];
-									else
+										if (cluster_delete) {
+											obj.version = update_data[8];
+											var oids = oid;
+											if (typeof oids != "array")
+												oids = [oids];
+											this.AddTombstones(db, obj.c, oids, obj.version);
+										}
+									} else
+									// records without $oid: the query is sent as it is (a record
+									// position means nothing on another node)
+									if ((!cluster_delete) || (by_rowid))
 										use_sync_worker = null;
-								}								
-								QueryWorker::InvalidateCacheSync(obj, use_sync_worker);
+								}
+								QueryWorker::InvalidateCacheSync(obj, use_sync_worker, outbox);
 								non_flushed_writes += count;
 							}
 							t.Unlock(true);
@@ -3592,9 +3728,11 @@ pragma used
 								r.p["created"] = true;
 								r.p["duration"] = (end - start) / 1000;
 								// QueryWorker::InvalidateCache(obj.d, obj.c);
-								QueryWorker::InvalidateCacheSync(obj, syncworker);
+								QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
 								this.ResetDBS(true);
 							} else {
+								if (obj.origp)
+									QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
 								r.p["created"] = false;
 								r.p["exists"] = true;
 							}
@@ -3615,11 +3753,14 @@ pragma used
 								r.p["removed"] = true;
 								r.p["exists"] = true;
 								// QueryWorker::InvalidateCache(obj.d, obj.c);
-								QueryWorker::InvalidateCacheSync(obj, syncworker);
+								QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
 								this.ResetDBS(true);
 								non_flushed_writes++;
-							} else
+							} else {
 								r.p["exists"] = false;
+								if (obj.origp)
+									QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
+							}
 						}
 						break;
 					case "Y":
@@ -3639,12 +3780,14 @@ pragma used
 								r.p["created"] = false;
 								r.p["exists"] = true;
 								console.debug(LOG_THIS, "Index exists (${end_time/1000}ms)");
+							if (obj.origp)
+								QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
 							} else {
 								r.p["created"] = true;
 								r.p["duration"] = end_time/1000;
 								console.info(LOG_THIS, "Full text index created in ${end_time/1000}ms");
 								// QueryWorker::InvalidateCache(obj.d, obj.c);
-								QueryWorker::InvalidateCacheSync(obj, syncworker);
+								QueryWorker::InvalidateCacheSync(obj, syncworker, outbox);
 								this.ResetDBS(true);
 							}
 							non_flushed_writes++;
@@ -4010,6 +4153,253 @@ pragma used
 		}
 	}
 
+	// true if the version a is newer than b. Versions are ordered by time, then counter,
+	// then server and worker, so every node chooses the same one of two writes
+	Newer(a, b) {
+		if ((typeof a != "string") || (length a != 10))
+			return false;
+		if ((typeof b != "string") || (length b != 10))
+			return true;
+		var x = TinDBOid::info(a);
+		var y = TinDBOid::info(b);
+		if (x["time"] != y["time"])
+			return (x["time"] > y["time"]);
+		if (x["counter"] != y["counter"])
+			return (x["counter"] > y["counter"]);
+		if (x["server"] != y["server"])
+			return (x["server"] > y["server"]);
+		return (x["worker"] > y["worker"]);
+	}
+
+	// version, or one just after current if version is not newer than it (the clock of this
+	// node is behind, or both writes are within the same second)
+	NextVersion(version, current) {
+		if ((typeof current != "string") || (length current != 10) || (this.Newer(version, current)))
+			return version;
+		var c = TinDBOid::info(current);
+		var t = c["time"];
+		var n = c["counter"] + 1;
+		if (n > 0xFFFF) {
+			t++;
+			n = 0;
+		}
+		return pack("U32U8U16U8U16", t, machineid / 0x1000000, machineid % 0x1000000, workerid, n);
+	}
+
+	// the records of t having the given $oid
+	RecordsByOid(t, oid) {
+		var[] found;
+		found = new [];
+		t.Query(['$oid' => oid], null, false, 0, 0, function(o, found) {
+			if (o)
+				found[length found] = o;
+		}, found);
+		return found;
+	}
+
+	// deleted records of a collection: $oid, $v of the delete and its time.
+	// Kept in a file with an extension, so it is not listed as a collection
+	Tombstones(db, collection) {
+		var t = db["${collection}.tombstones"];
+		t.Reopen(true);
+		t.EnsureIndex('$oid');
+		return t;
+	}
+
+	TombstoneVersion(db, collection, oid) {
+		var version = null;
+		var found = this.RecordsByOid(this.Tombstones(db, collection), oid);
+		for (var i = 0; i < length found; i++) {
+			var v = found[i]['$v'];
+			if (this.Newer(v, version))
+				version = v;
+		}
+		return version;
+	}
+
+	AddTombstones(db, collection, oids, version) {
+		var t = this.Tombstones(db, collection);
+		t.Lock(true);
+		for (var i = 0; i < length oids; i++) {
+			var found = this.RecordsByOid(t, oids[i]);
+			var newer = true;
+			for (var j = 0; j < length found; j++) {
+				if (this.Newer(version, found[j]['$v']))
+					t.Delete(found[j]['$']);
+				else
+					newer = false;
+			}
+			if (newer)
+				t.Store(['$oid' => oids[i], '$v' => version, "time" => time()]);
+		}
+		// old ones are removed once an hour
+		var key = "${db.Use}/$collection";
+		if ((!IsSet(tombstone_purge, key)) || (time() - tombstone_purge[key] >= 3600)) {
+			tombstone_purge[key] = time();
+			var[] old;
+			old = new [];
+			t.Scan(function(o, id, old) {
+				if ((o) && (o["time"] < time() - TOMBSTONE_KEEP))
+					old[length old] = o['$'];
+			}, old);
+			for (i = 0; i < length old; i++)
+				t.Delete(old[i]);
+		}
+		t.Flush();
+		t.Unlock(true);
+	}
+
+	// Writes a record as another node has it: a newer version replaces the local record, an
+	// older or already applied one is ignored. Returns 1 for a new record, 2 for a replaced
+	// one, 0 if nothing was written
+	ApplyRecord(db, t, collection, rec) {
+		var record = new [];
+		this.CopyKeys(rec, record);
+		var keys = GetKeys(record);
+		var copy = new [];
+		for (var i = 0; i < length keys; i++) {
+			var k = keys[i];
+			// '$' is the position of the record on the sending node
+			if ((k) && (k != '$'))
+				copy[k] = record[k];
+		}
+		var oid = copy['$oid'];
+		var version = copy['$v'];
+		var found = this.RecordsByOid(t, oid);
+		if (found) {
+			for (i = 0; i < length found; i++) {
+				if (!this.Newer(version, found[i]['$v']))
+					return 0;
+			}
+			// replaced in place, so the record keeps its local position
+			var id = found[0]['$'];
+			t.RemoveIndexes(found[0], id);
+			copy['$'] = id;
+			t.Store(copy);
+			for (i = 1; i < length found; i++)
+				t.Delete(found[i]['$']);
+			return 2;
+		}
+		var deleted = this.TombstoneVersion(db, collection, oid);
+		if ((deleted) && (!this.Newer(version, deleted)))
+			return 0;
+		t.Store(copy);
+		return 1;
+	}
+
+	// an insert or update received from another node, applied as whole records
+	ApplyRemote(db, obj) {
+		var records = new [];
+		var multi = false;
+		if (obj.o == "U")
+			records[0] = obj.f;
+		else
+		if ((obj.x) && (obj.x["multi"])) {
+			multi = true;
+			for (var i = 0; i < length obj.p; i++)
+				records[length records] = obj.p[i];
+		} else
+			records[0] = obj.p;
+
+		var t = db[obj.c];
+		var trigger = _triggers["${obj.d}.${obj.c}"];
+		t.Reopen(true);
+		t.Lock(true);
+		if (!t.EnsureIndex('$oid'))
+			console.info(LOG_THIS, "Created index for ${obj.c}(\$oid)");
+		var applied = 0;
+		for (i = 0; i < length records; i++) {
+			try {
+				var rec = records[i];
+				var state = this.ApplyRecord(db, t, obj.c, rec);
+				if (!state)
+					continue;
+				applied++;
+				non_flushed_writes++;
+				if (trigger) {
+					// the triggers running after a write. Those running before it have
+					// already changed the record on the node where it was written
+					var js_trigger = null;
+					var delegate_name = null;
+					if (state == 2) {
+						js_trigger = trigger.OnJSUpdate;
+						delegate_name = trigger.OnUpdate;
+					} else
+					if (multi) {
+						js_trigger = trigger.OnJSInsert;
+						delegate_name = trigger.OnInsert;
+					}
+					if (js_trigger) {
+						var trigger_error = JSTrigger(db, rec, js_trigger);
+						if (trigger_error)
+							console.warn(LOG_THIS, "Trigger error${Q::Where(obj)}: $trigger_error");
+					}
+					if (delegate_name) {
+						var deleg = this.GetDelegate(db, obj.d, delegate_name, objects, members);
+						if (deleg)
+							deleg(t, rec);
+					}
+				}
+			} catch (var exc) {
+				console.error(LOG_THIS, "Error applying a replicated record${Q::Where(obj)}: $exc");
+			}
+		}
+		if (TIN_FORCESYNC)
+			t.FlushDB(false);
+		else
+			t.Flush();
+		t.Unlock(true);
+		return applied;
+	}
+
+	// a delete received from another node: the records written before it are removed
+	ApplyRemoteDelete(db, obj) {
+		var oids = obj.p['$oid'];
+		if (typeof oids != "array")
+			oids = [oids];
+		var t = db[obj.c];
+		var trigger = _triggers["${obj.d}.${obj.c}"];
+		t.Reopen(true);
+		t.Lock(true);
+		if (!t.EnsureIndex('$oid'))
+			console.info(LOG_THIS, "Created index for ${obj.c}(\$oid)");
+		var deleg = null;
+		if ((trigger) && (trigger.OnDelete))
+			deleg = this.GetDelegate(db, obj.d, trigger.OnDelete, objects, members);
+		var count = 0;
+		for (var i = 0; i < length oids; i++) {
+			try {
+				var found = this.RecordsByOid(t, oids[i]);
+				for (var j = 0; j < length found; j++) {
+					var o = found[j];
+					// written after the delete: kept, as on the other nodes
+					if (this.Newer(o['$v'], obj.version))
+						continue;
+					t.Delete(o['$']);
+					count++;
+					if ((trigger) && (trigger.OnJSDelete)) {
+						var trigger_error = JSTrigger(db, o, trigger.OnJSDelete);
+						if (trigger_error)
+							console.warn(LOG_THIS, "Trigger error${Q::Where(obj)}: $trigger_error");
+					}
+					if (deleg)
+						deleg(t, o);
+				}
+			} catch (var exc) {
+				console.error(LOG_THIS, "Error applying a replicated delete${Q::Where(obj)}: $exc");
+			}
+		}
+		this.AddTombstones(db, obj.c, oids, obj.version);
+		t.Flush();
+		t.Unlock(true);
+		if (count) {
+			non_flushed_writes += count;
+			this.Flush();
+			this.DeleteFromJournal(obj);
+		}
+		return count;
+	}
+
 	oid() {
 		if (counter >= 0xFFFF)
 			counter = 0;
@@ -4036,8 +4426,12 @@ pragma used
 	}
 
 	StorageWorker(n) {
-		if (TIN_JOURNALING)
+		if (TIN_JOURNALING) {
 			journal = new Journal(n);
+			// "journal0000" -> "outbox0000"
+			if (TIN_CLUSTER)
+				outbox = new Journal("outbox" + SubStr(n, 7));
+		}
 
 		Worker::Pending(var storage_data, -1);
 		var n_data = UnBinarizeObject(storage_data);
@@ -4364,6 +4758,7 @@ class QuerySyncWorker {
 	protected var node_checksum = "";
 	protected var ServerSocket;
 	protected var semaphore_socket;
+	protected var waiting_socket = 0;
 
 	RemoveOffsetKey(p, var has_key_offset) {
 		var keys = GetKeys(p);
@@ -4403,7 +4798,10 @@ class QuerySyncWorker {
 			var worker = QueryWorkers[QueryWorkerIndex++];
 			if (QueryWorkerIndex >= length QueryWorkers)
 				QueryWorkerIndex = 0;
+			// the version given by the node where it was written is kept
+			var version = obj.version;
 			obj.MakeSafe();
+			obj.version = version;
 			// don't use offsets
 			if ((typeof obj.p == "array") && (IsSet(obj.p, '$'))) {
 				obj.p = RemoveOffsetKey(obj.p, var has_key_offset);
@@ -4420,7 +4818,10 @@ class QuerySyncWorker {
 				case "I":
 				case "U":
 				case "D":
-					// insert/update/delete neeed confirmation
+				case "X":
+				case "Y":
+				case "Z":
+					// writes and index changes neeed confirmation
 					obj.io = current_worker;
 					// obj.aindex = Key(obj);
 					obj.q = "QSHA:" + sha1(data);
@@ -4492,6 +4893,8 @@ class QuerySyncWorker {
 				for (var i = 0; i < length NotSynced; i++) {
 					var data = NotSynced[i];
 					if (data) {
+						// its acknowledgement is read here, not by PollSockets
+						waiting_socket = socket;
 						if ((socket) && (SocketIOBase::SendBufferWithSize(socket, data, this.PollSockets))) {
 							var read_code = SocketReadTimeout(socket, var buffer, 3);
 							if ((read_code != 3) || (buffer != "\x02OK")) {
@@ -4506,13 +4909,16 @@ class QuerySyncWorker {
 								journal.Log(data, "sync", opid++, 3);
 						} else {
 							new_notsync[length new_notsync] = data;
-							// conection broken, remove neighbour
-							this.RemoveSocket(socket);
+							// conection broken, remove neighbour. There is no socket after a
+							// previous failure, and removing socket 0 would close file 0
+							if (socket)
+								this.RemoveSocket(socket);
 							socket = 0;
 						}
 					}
 				}
-				NotSynced = new_notsync;
+				waiting_socket = 0;
+		NotSynced = new_notsync;
 				// nothing to sync, reset journal
 				if (length new_notsync == 0)
 					journal.Reset();
@@ -4525,7 +4931,6 @@ class QuerySyncWorker {
 			var data2 = compress(data);
 			journal.Log(data2, "sync", opid++, 1);
 			NotSynced[length NotSynced] = data2;
-			Sync();
 		}
 	}
 
@@ -4787,6 +5192,9 @@ class QuerySyncWorker {
 				RemoveSocket(sock);
 				return sock;
 			}
+			// on the connection to the next node only late acknowledgements come
+			if (ctx.direction)
+				return sock;
 			var buf = ctx.buffer + buffer;
 			while (buf) {
 				var to_read = FromSize(buf, var bytes);
@@ -4800,10 +5208,13 @@ class QuerySyncWorker {
 					if ((to_read > 0) && (to_read <= length buf - bytes)) {
 						var buf2 = SubStr(buf, bytes, to_read);
 						buf = SubStr(buf, to_read + bytes);
-						if (SocketWrite(sock, "\x02OK") == 3) {
-							localjournal.Log(buf2, "sync", opid++, 1);
-							NotWritten[length NotWritten] = uncompress(buf2);
-						}
+						// journaled (not compressed, as it is executed) before it is acknowledged
+						var message = uncompress(buf2);
+						if (localjournal.Log(message, "sync", opid++, 1)) {
+							NotWritten[length NotWritten] = message;
+							SocketWrite(sock, "\x02OK");
+						} else
+							console.error(LOG_THIS, "Cannot journal a received message, not acknowledged");
 					} else {
 						ctx.buffer = buf;
 						break;
@@ -4845,8 +5256,7 @@ class QuerySyncWorker {
 		}
 		NotWritten = new [];
 		NotConfirmed = wait_confirmation;
-		if (!wait_confirmation)
-			localjournal.Reset();
+		this.ResetLocalJournal();
 	}
 
 	ConfirmMessage(written_buf_hash) {
@@ -4864,7 +5274,12 @@ class QuerySyncWorker {
 			}
 		}
 		NotConfirmed = wait_confirmation;
-		if (!wait_confirmation)
+		this.ResetLocalJournal();
+	}
+
+	// only when nothing is left: messages may arrive while others are executed
+	ResetLocalJournal() {
+		if ((!NotWritten) && (!NotConfirmed))
 			localjournal.Reset();
 	}
 
@@ -4920,6 +5335,7 @@ class QuerySyncWorker {
 					SemaphoreSocketRead(this.semaphore_socket);
 					continue;
 				} else
+				if (socket != this.waiting_socket)
 					Dispatch(socket);
 			}
 		}
@@ -4965,6 +5381,8 @@ class QuerySyncWorker {
 		var server_socket = Socket.Socket;
 		this.poll.add(server_socket);
 		this.ServerSocket = Socket;
+		// before anything is executed or sent: the name of this node is needed
+		LoadRing();
 		while (true) {
 			var data = null;
 			this.PollSockets(poll_timeout);
@@ -4974,6 +5392,8 @@ class QuerySyncWorker {
 					bulk = new Bulk(NodeName);
 				var limit = MAX_OP_SIZE / 2;
 				var bulk_size = 0;
+				var[] confirmed;
+				confirmed = new [];
 				for (var i = 0; i < length data; i++) {
 					try {
 						var data_i = data[i];
@@ -4984,7 +5404,7 @@ class QuerySyncWorker {
 							FromSize(confirmation_buffer, var bytes);
 							var obj = UnBinarizeObject(confirmation_buffer, bytes);
 							if ((obj) && (classof obj == "R"))
-								ConfirmMessage(obj.q);
+								confirmed[length confirmed] = obj.q;
 						} else {
 							if ((classof data_container == "Q") && (!data_container.origp)) {
 								data_container.origp = NodeName;
@@ -5024,6 +5444,8 @@ class QuerySyncWorker {
 						NotifyNeighbours(bulk.d[0]);
 					bulk = null;
 				}
+				for (i = 0; i < length confirmed; i++)
+					ConfirmMessage(confirmed[i]);
 			}
 			if (time() > RingTimeout)
 				LoadRing();
@@ -5146,6 +5568,153 @@ class TinDB {
 		return Journal::CheckAll("journal", broken_collections, skip_broken);
 	}
 
+	// The writes which the storage workers gave to the sync worker shortly before the server
+	// stopped are queued again. Applying them twice does nothing
+	static RecoverOutbox() {
+		var[] messages;
+		messages = new [];
+		var[] files;
+		files = new [];
+		var[] times;
+		times = new [];
+		var newest = 0;
+		var i = 0;
+		do {
+			var fname = "outbox" + Journal::LeadingZero(i++);
+			if (!FileExists(fname))
+				break;
+			files[length files] = fname;
+			var outbox = new Journal(fname);
+			var records = outbox.Read(0, true);
+			outbox.Done();
+			for (var j = 0; j < length records; j++) {
+				var data = records[j]["data"];
+				if (data) {
+					var when = records[j]["time"];
+					if (when > newest)
+						newest = when;
+					times[length messages] = when;
+					messages[length messages] = data;
+				}
+			}
+		} while (true);
+		if (messages) {
+			var sync = new Journal("sync");
+			sync.AutoClean = false;
+			var node = JSONDeserialize(QueryWorkerBase::AutoNodeJSON(ReadFile("./node.json")));
+			var name = "";
+			if (node)
+				name = QuerySyncWorker::GenerateName(node["name"], node["host"], node["port"]) ?? node["host"];
+			var queued = 0;
+			for (i = 0; i < length messages; i++) {
+				try {
+					if (times[i] < newest - OUTBOX_RESEND)
+						continue;
+					var obj = UnBinarizeObject(messages[i]);
+					if ((obj) && (classof obj == "Q")) {
+						// written on this node: it stops here after going around the ring
+						if (!obj.origp)
+							obj.origp = name;
+						if (sync.Log(compress(BinarizeObject(obj)), "sync", i + 1, 1))
+							queued++;
+					}
+				} catch (var exc) {
+					console.warn(LOG_THIS, "Invalid message in outbox: $exc");
+				}
+			}
+			sync.Done();
+			console.info(LOG_THIS, "$queued recent writes queued for the cluster");
+		}
+		for (i = 0; i < length files; i++)
+			_unlink(files[i]);
+	}
+
+	// A server killed between writing a record and indexing it by $oid would store the record
+	// again when its message is replayed. The last written records are checked and indexed
+	static ReindexRecent() {
+		var[] collections;
+		collections = new [];
+		var i = 0;
+		do {
+			var fname = "journal" + Journal::LeadingZero(i++);
+			if (!FileExists(fname))
+				break;
+			var journal = new Journal(fname);
+			var records = journal.Read(0, true);
+			journal.Done();
+			var newest = 0;
+			for (var j = 0; j < length records; j++) {
+				if (records[j]["time"] > newest)
+					newest = records[j]["time"];
+			}
+			for (j = 0; j < length records; j++) {
+				var op = records[j];
+				if ((op["flags"] != 1) && (op["flags"] != 2))
+					continue;
+				if ((op['$'] <= 0) || (op["time"] < newest - OUTBOX_RESEND))
+					continue;
+				var name = StrReplace(op["collection"], "\\", "/");
+				if (length StrSplit(name, "/") != 2)
+					continue;
+				if (!IsSet(collections, name))
+					collections[name] = new [];
+				var list = collections[name];
+				list["" + op['$']] = op['$'];
+			}
+		} while (true);
+
+		var names = GetKeys(collections);
+		for (i = 0; i < length collections; i++) {
+			name = names[i];
+			// without an $oid index, records are found by reading the whole collection
+			if ((!name) || (!FileExists(name)) || (!FileExists(name + '.$oid.idx')))
+				continue;
+			list = collections[name];
+			try {
+				var t = new BinFile(name, "r+b");
+				if (!t.Open())
+					throw "cannot open it, errno: ${_errno()}";
+				t.EnsureIndex('$oid');
+				var indexed = 0;
+				for (j = 0; j < length list; j++) {
+					var id = list[j];
+					var current = t.Query(['$' => id]);
+					if (!current)
+						continue;
+					var o = current[0];
+					if ((!o) || (typeof o != "array") || (!IsSet(o, '$oid')) || (!o['$oid']))
+						continue;
+					var same = t.Query(['$oid' => o['$oid']]);
+					var found = false;
+					for (var m = 0; m < length same; m++) {
+						if ((same[m]) && (same[m]['$'] == id))
+							found = true;
+					}
+					if (found)
+						continue;
+					t.RemoveIndexes(o, id);
+					t.UpdateIndex(o, id);
+					var[] stored;
+					stored = new [];
+					var keys = GetKeys(o);
+					for (var k = 0; k < length keys; k++) {
+						var key = keys[k];
+						if ((key) && (key != '$'))
+							stored[key] = o[key];
+					}
+					t.ReindexText(id, BinarizeObject(stored));
+					indexed++;
+				}
+				t.FlushDB();
+				t.Close();
+				if (indexed)
+					console.warn(LOG_THIS, "Collection $name: $indexed records written before the stop were not indexed, indexed now");
+			} catch (var exc) {
+				console.warn(LOG_THIS, "Cannot check the last records of collection $name: $exc");
+			}
+		}
+	}
+
 	static InitializeDatabases() {
 		var AccessDB = new TinBase("sys");
 		var t = AccessDB["users"];
@@ -5261,6 +5830,10 @@ class Main {
 			console.warn(LOG_THIS, "Done, ${length broken} broken collection(s) skipped");
 		else
 			console.info(LOG_THIS, "Done, database seems to be OK");
+		if (TIN_CLUSTER) {
+			TinDB::ReindexRecent();
+			TinDB::RecoverOutbox();
+		}
 		TinDB::InitializeDatabases();
 		var db = new TinDB(machineid);
 		console.info(LOG_THIS, "Listening");
