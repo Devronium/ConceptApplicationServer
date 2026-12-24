@@ -846,10 +846,13 @@ class BTreeFile {
 						if (filter_func)
 							validated = filter_func(key, val, filter_param);
 
-						if ((validated & QUERY_ELEMENT_VALID) && ((pos >= start) || (val < 0))) {
-							if (ReverseKeyVal)
-								res[length res] = key;
-							else {
+						if (validated & QUERY_ELEMENT_VALID) {
+							if (ReverseKeyVal) {
+								if (start > 0)
+									start--;
+								else
+									res[length res] = key;
+							} else {
 								if (val < 0) {
 									var limit2 = -1;
 									if (limit > 0) {
@@ -864,7 +867,7 @@ class BTreeFile {
 									start = start2;
 									res += res2;
 								} else
-									res[length res] = val;
+									this.AddResult(res, val, start);
 							}
 
 							if ((limit > 0) && (length res >= limit))
@@ -938,10 +941,13 @@ class BTreeFile {
 						if (filter_func)
 							validated = filter_func(val, val2, filter_param);
 
-						if ((validated & QUERY_ELEMENT_VALID) && (pos >= start)) {
-							if (ReverseKeyVal)
-								res[length res] = val;
-							else {
+						if (validated & QUERY_ELEMENT_VALID) {
+							if (ReverseKeyVal) {
+								if (start > 0)
+									start--;
+								else
+									res[length res] = val;
+							} else {
 								if (val2 < 0) {
 									limit2 = -1;
 									if (limit > 0) {
@@ -956,7 +962,7 @@ class BTreeFile {
 									start = start2;
 									res += res2;
 								} else
-									res[length res] = val2;
+									this.AddResult(res, val2, start);
 							}
 							if ((limit > 0) && (length res >= limit))
 								return res;
@@ -977,12 +983,33 @@ class BTreeFile {
 		return res;
 	}
 
+	// A record with an array field is in the index once for each element: it is counted and
+	// returned only once, else OFFSET, LIMIT and COUNT would be wrong
+	protected var _dedupe = false;
+	protected var _seen;
+
+	protected AddResult(var res, val, var start) {
+		if (_dedupe) {
+			if (IsSet(_seen, "" + val))
+				return;
+			_seen["" + val] = true;
+		}
+		if (start > 0)
+			start--;
+		else
+			res[length res] = val;
+	}
+
 	Query(filter_func = null, filter_param = null, desc = false, limit = -1, start = -1, additional_filter = null, subtree = 0) {
 		var[] res;
 		var pos = 0;
 		if (limit == 0)
 			return res;
+		_dedupe = !ReverseKeyVal;
+		_seen = new [];
 		GetElements(filter_func, filter_param, res, desc, subtree, limit, start, pos, additional_filter);
+		_dedupe = false;
+		_seen = null;
 		return res;
 	}
 
@@ -1063,7 +1090,12 @@ class BTreeFile {
 	Get(key, var found = false, start = 0, limit = 1, extra_validation = null, user_data = null, subtree = -1) {
 		found = false;
 		GoToRoot(subtree);
-		return Find(key, found, start, limit, extra_validation, user_data);
+		_dedupe = !ReverseKeyVal;
+		_seen = new [];
+		var result = Find(key, found, start, limit, extra_validation, user_data);
+		_dedupe = false;
+		_seen = null;
+		return result;
 	}
 
 	operator[](key) {
@@ -1366,7 +1398,9 @@ class BTreeFile {
 			var val = node[0];
 			var key = node[1];
 
-			if ((!extra_validation) || (extra_validation(key, val, userdata, QUERY_INTERVAL, null))) {
+			if (((!_dedupe) || (!IsSet(_seen, "" + val))) && ((!extra_validation) || (extra_validation(key, val, userdata, QUERY_INTERVAL, null)))) {
+				if (_dedupe)
+					_seen["" + val] = true;
 				if (start > 0)
 					start--;
 				else {

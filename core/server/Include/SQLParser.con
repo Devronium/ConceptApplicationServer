@@ -486,6 +486,119 @@ class SQLParser {
 		return SQLParser::prepare(val, err, json, parameters);
 	}
 
+	// true if the whole text is a number
+	static isNumberText(text) {
+		var s = trim(text);
+		var size = length s;
+		var i = 0;
+		if ((size) && ((s[0] == "-") || (s[0] == "+")))
+			i++;
+		var digits = "0123456789";
+		if ((i + 2 < size) && (s[i] == "0") && ((s[i + 1] == "x") || (s[i + 1] == "X"))) {
+			digits = "0123456789abcdefABCDEF";
+			i += 2;
+		}
+		var count = 0;
+		var has_dot = false;
+		while (i < size) {
+			var c = s[i];
+			if (Pos(digits, c) > 0)
+				count++;
+			else
+			if ((c == ".") && (!has_dot) && (length digits == 10))
+				has_dot = true;
+			else
+				break;
+			i++;
+		}
+		if (!count)
+			return false;
+		if ((i < size) && ((s[i] == "e") || (s[i] == "E"))) {
+			i++;
+			if ((i < size) && ((s[i] == "-") || (s[i] == "+")))
+				i++;
+			if (i >= size)
+				return false;
+			while ((i < size) && (Pos("0123456789", s[i]) > 0))
+				i++;
+		}
+		return (i == size);
+	}
+
+	// Two bounds can be ordered here only if the server will compare both the same way:
+	// two numbers, or two texts which are not numbers ('9' and '10' depend on the type of the stored value)
+	static comparable(a, b) {
+		if (typeof a != typeof b)
+			return false;
+		if (typeof a == "numeric")
+			return true;
+		if (typeof a == "string")
+			return ((!SQLParser::isNumberText(a)) && (!SQLParser::isNumberText(b)));
+		return false;
+	}
+
+	// Adds a range, prefix or pattern condition to the conditions of a field. Of two bounds on the
+	// same side only the stricter one is kept (v > 7 AND v > 3 is v > 7). When they cannot be
+	// ordered, both are kept: the operator then has a list of values and all of them must match.
+	static addCondition(condition, op, val) {
+		var lower = ((op == ">") || (op == ">="));
+		if ((lower) || (op == "<") || (op == "<=")) {
+			var side = ["<", "<="];
+			if (lower)
+				side = [">", ">="];
+			for (var i = 0; i < length side; i++) {
+				var other = side[i];
+				if (IsSet(condition, other)) {
+					var old = condition[other];
+					if (SQLParser::comparable(old, val)) {
+						var stricter;
+						if (lower)
+							stricter = (val > old);
+						else
+							stricter = (val < old);
+						// same value: > and < are stricter than >= and <=
+						if (val == old)
+							stricter = ((length op == 1) && (length other == 2));
+						if (stricter) {
+							var[] kept;
+							var keys = GetKeys(condition);
+							for (var k = 0; k < length keys; k++) {
+								var key = keys[k];
+								if (key != other)
+									kept[key] = condition[key];
+							}
+							kept[op] = val;
+							return kept;
+						}
+						return condition;
+					}
+				}
+			}
+		}
+		if (!IsSet(condition, op)) {
+			condition[op] = val;
+			return condition;
+		}
+		var current = condition[op];
+		if (typeof current == "array") {
+			current[length current] = val;
+			return condition;
+		}
+		if ((typeof current == typeof val) && (current == val))
+			return condition;
+		// of two prefixes, one starting with the other, the longer one is enough
+		if ((op == "^") && (typeof current == "string") && (typeof val == "string")) {
+			if (Pos(val, current) == 1) {
+				condition[op] = val;
+				return condition;
+			}
+			if (Pos(current, val) == 1)
+				return condition;
+		}
+		condition[op] = [current, val];
+		return condition;
+	}
+
 	static parseWhere(var buffer, var err, var offset, parameters) {
 		var state = -1;
 		var[] criteria;
@@ -563,7 +676,11 @@ class SQLParser {
 						}
 						if (op == "NOT IN")
 							op = "!=";
-						condition[op] = val;
+						if ((op == ">") || (op == ">=") || (op == "<") || (op == "<=") || (op == "^") || (op == "*")) {
+							condition = SQLParser::addCondition(condition, op, val);
+							criteria[variable] = condition;
+						} else
+							condition[op] = val;
 						state = 3;
 						break;
 					case 3:

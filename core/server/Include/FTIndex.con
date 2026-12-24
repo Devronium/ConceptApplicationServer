@@ -160,31 +160,31 @@ class FTIndex {
 		return true;
 	}
 
+	// true if one of the changed fields is an indexed one, or a field inside it
+	// (changed_keys maps field names to values)
+	protected affects(changed_keys) {
+		var keys = GetKeys(changed_keys);
+		for (var i = 0; i < length keys; i++) {
+			var k = keys[i];
+			if (k) {
+				for (var j = 0; j < length fields; j++) {
+					var f = fields[j];
+					if ((f) && ((k == f) || (Pos(k, f + ".") == 1)))
+						return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	update(document, id, changed_keys = null, graph = null, do_flush = true, var wordcache = null, cache1 = null, cache2 = null, check_existing_index = true, sync_index = true) {
 		if (!this.openindex())
 			return false;
 
 		var text;
 		if (fields) {
-			if (changed_keys) {
-				var key_exists = false;
-				for (var i = 0; i < length changed_keys; i++) {
-					var k = changed_keys[i];
-					if (k) {
-						for (var j = 0; j < length fields; j++) {
-							var k2 = fields[j];
-							if (k == k2) {
-								key_exists = true;
-								break;
-							}
-						}
-						if (key_exists)
-							break;
-					}
-				}
-				if (!key_exists)
-					return false;
-			}
+			if ((changed_keys) && (!this.affects(changed_keys)))
+				return false;
 			text = filter_text(document);
 		} else {
 			text = totext(document);
@@ -192,8 +192,10 @@ class FTIndex {
 				return false;
 		}
 
-		// check_existing_index is not needed anymore: the index is opened with FULLTEXT_UPDATE_OR_ADD,
-		// so fulltext_add replaces the previous version of the document (same key) by itself
+		// the index is opened without FULLTEXT_UPDATE_OR_ADD, so the previous version of an
+		// updated record has to be removed here (inserts pass check_existing_index = false)
+		if (check_existing_index)
+			fulltext_remove(ft, "" + id);
 		if (fulltext_add(ft, text, "" + id) != 0)
 			return false;
 

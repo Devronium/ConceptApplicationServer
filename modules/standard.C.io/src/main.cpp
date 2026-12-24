@@ -156,6 +156,9 @@ intptr_t spawn_mod(char *cmd, char *workingDirectory, void *environment, int fdS
  #include <sys/file.h>
  #include <inttypes.h>
  #include <semaphore.h>
+ #include <pthread.h>
+ #include <set>
+ #include <utility>
  #include <signal.h>
  #include <pwd.h>
  #ifdef WITH_MMAP_FUNCTIONS
@@ -3965,34 +3968,69 @@ CONCEPT_FUNCTION_IMPL(ftruncate, 2)
 END_IMPL
 //-----------------------------------------------------------------------------------
 #ifndef _WIN32
-// warning: sem_unlink is never called! (possible memory leak if opening a large amount of files)
-// calling sem_unlink after sem_close can be slow
-void local_lock(int fd) {
-    struct stat buf;
-    if (!fstat(fd, &buf)) {
-        char fbuf[0xFF];
-        snprintf(fbuf, sizeof(fbuf), "/local_%i_%i_%i", (int)getpid(), (int)buf.st_dev, (int)buf.st_ino);
-            
-        sem_t *sem = sem_open(fbuf, O_CREAT, 0600, 1);
-        if (sem) {
-            sem_wait(sem);
-            sem_close(sem);
-        }
-    }
+// fcntl locks don't exclude the threads of one process, so the files which a thread has locked are also
+// kept here. This is kept in memory: a killed process leaves no lock behind for the next one.
+typedef std::set<std::pair<dev_t, ino_t> > LocalLocks;
+
+static pthread_mutex_t local_mutex  = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  local_cond   = PTHREAD_COND_INITIALIZER;
+static pthread_once_t  local_once   = PTHREAD_ONCE_INIT;
+// never destroyed, other threads may still use it while the process exits
+static LocalLocks      *local_files = 0;
+
+static void local_prepare_fork() {
+    pthread_mutex_lock(&local_mutex);
 }
 
-void local_unlock(int fd) {
-    struct stat buf;
-    if (!fstat(fd, &buf)) {
-        char fbuf[0xFF];
-        snprintf(fbuf, sizeof(fbuf), "/local_%i_%i_%i", (int)getpid(), (int)buf.st_dev, (int)buf.st_ino);
+static void local_parent_fork() {
+    pthread_mutex_unlock(&local_mutex);
+}
 
-        sem_t *sem = sem_open(fbuf, 0);
-        if (sem) {
-            sem_post(sem);
-            sem_close(sem);
+static void local_child_fork() {
+    // the threads which hold the locks don't exist in the child
+    local_files->clear();
+    pthread_mutex_init(&local_mutex, NULL);
+    pthread_cond_init(&local_cond, NULL);
+}
+
+static void local_init() {
+    local_files = new LocalLocks();
+    pthread_atfork(local_prepare_fork, local_parent_fork, local_child_fork);
+}
+
+// returns 0 only for a non blocking request on a file locked by this process
+static int local_lock(int fd, int non_blocking) {
+    struct stat buf;
+    if (fstat(fd, &buf))
+        return 1;
+
+    pthread_once(&local_once, local_init);
+    std::pair<dev_t, ino_t> key(buf.st_dev, buf.st_ino);
+    int locked = 1;
+    pthread_mutex_lock(&local_mutex);
+    while (local_files->count(key)) {
+        if (non_blocking) {
+            locked = 0;
+            break;
         }
+        pthread_cond_wait(&local_cond, &local_mutex);
     }
+    if (locked)
+        local_files->insert(key);
+    pthread_mutex_unlock(&local_mutex);
+    return locked;
+}
+
+static void local_unlock(int fd) {
+    struct stat buf;
+    if (fstat(fd, &buf))
+        return;
+
+    pthread_once(&local_once, local_init);
+    pthread_mutex_lock(&local_mutex);
+    if (local_files->erase(std::pair<dev_t, ino_t>(buf.st_dev, buf.st_ino)))
+        pthread_cond_broadcast(&local_cond);
+    pthread_mutex_unlock(&local_mutex);
 }
 #endif
 //-----------------------------------------------------------------------------------
@@ -4077,7 +4115,10 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(LockFileBytes, 4, 6)
     if (PARAM_INT(1) == CONCEPT_F_UNLCK)
         local_unlock(fileno(file));
     else
-        local_lock(fileno(file));
+    if (!local_lock(fileno(file), non_blocking)) {
+        RETURN_NUMBER(0);
+        return 0;
+    }
 #endif
 #ifdef LOCK_WITH_FLOCK
     if ((PARAM(2) == 0) && (PARAM(3) == 0)) {
@@ -4116,6 +4157,11 @@ CONCEPT_FUNCTION_IMPL_MINMAX_PARAMS(LockFileBytes, 4, 6)
 
         res = fcntl(fileno(file), fcntl_op, &fl);
     }
+#ifndef SKIP_LOCAL_LOCKS
+    // the caller didn't get the lock, so it won't unlock it
+    if ((res) && (non_blocking) && (PARAM_INT(1) != CONCEPT_F_UNLCK))
+        local_unlock(fileno(file));
+#endif
     if (res) {
         RETURN_NUMBER(0);
     } else {

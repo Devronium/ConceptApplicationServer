@@ -53,7 +53,38 @@ class TinQueryParser {
 	var db;
 	var fetch = -1;
 
+	var list_type = "";
+	var extra;
+
 	TinQueryParser(arr) {
+	// an operator may have a list of values: the first one is the bound, the others are checked separately
+	var more;
+	if (typeof arr == "array") {
+		var listed = [">", ">=", "^", "*", "<", "<="];
+		for (var m = 0; m < length listed; m++) {
+			var listed_op = listed[m];
+			if ((IsSet(arr, listed_op)) && (typeof arr[listed_op] == "array")) {
+				var values = arr[listed_op];
+				if (!more) {
+					// the query is not changed: its conditions may be read again
+					more = new [];
+					var[] copy;
+					var keys = GetKeys(arr);
+					for (var k = 0; k < length keys; k++)
+						copy[keys[k]] = arr[keys[k]];
+					arr = copy;
+				}
+				for (var n = 1; n < length values; n++)
+					more[length more] = [listed_op => values[n]];
+				arr[listed_op] = values[0];
+			}
+		}
+	}
+	var all = arr;
+		var used_min = "";
+		var used_max = "";
+		// "!=" is checked separately when there are other conditions on the same field
+		var ranged = ((IsSet(arr, ">")) || (IsSet(arr, ">=")) || (IsSet(arr, "^")) || (IsSet(arr, "*")) || (IsSet(arr, "<")) || (IsSet(arr, "<=")));
 		if (IsSet(arr, ">")) {
 			min = arr[">"];
 			min_mode = 1;
@@ -70,7 +101,7 @@ class TinQueryParser {
 			min = new RegExp(arr["*"], 1);
 			min_mode = 4;
 		} else
-		if (IsSet(arr, "!=")) {
+		if ((IsSet(arr, "!=")) && (!ranged)) {
 			min = arr["!="];
 			min_mode = 5;
 		}
@@ -88,6 +119,52 @@ class TinQueryParser {
 			this.sort(arr);
 			min = arr;
 			min_mode = 6;
+			// ranges can be skipped only if the whole list is numbers or the whole list is text
+			list_type = "";
+			for (var i = 0; i < length arr; i++) {
+				if (!i)
+					list_type = typeof arr[i];
+				else
+				if (list_type != typeof arr[i])
+					list_type = "mixed";
+			}
+		}
+		// conditions which did not fit in the lower or in the upper bound
+		var operators = [">", ">=", "^", "*", "!=", "<", "<="];
+		if (min_mode != 6) {
+			if (min_mode == 1)
+				used_min = ">";
+			else
+			if (min_mode == 2)
+				used_min = ">=";
+			else
+			if (min_mode == 3)
+				used_min = "^";
+			else
+			if (min_mode == 4)
+				used_min = "*";
+			else
+			if (min_mode == 5)
+				used_min = "!=";
+			if (max_mode == 1)
+				used_max = "<";
+			else
+			if (max_mode == 2)
+				used_max = "<=";
+			for (var j = 0; j < length operators; j++) {
+				var op = operators[j];
+				if ((IsSet(all, op)) && (op != used_min) && (op != used_max)) {
+					if (!extra)
+						extra = new [];
+					extra[length extra] = new TinQueryParser([op => all[op]]);
+				}
+			}
+		}
+		if (more) {
+			if (!extra)
+				extra = new [];
+			for (var q = 0; q < length more; q++)
+				extra[length extra] = new TinQueryParser(more[q]);
 		}
 	}
 
@@ -106,6 +183,57 @@ class TinQueryParser {
 		}
 	}
 
+	// true if the whole text is a number
+	static IsNumberText(text) {
+		var s = trim(text);
+		var size = length s;
+		var i = 0;
+		if ((size) && ((s[0] == "-") || (s[0] == "+")))
+			i++;
+
+		var digits = "0123456789";
+		if ((i + 2 < size) && (s[i] == "0") && ((s[i + 1] == "x") || (s[i + 1] == "X"))) {
+			digits = "0123456789abcdefABCDEF";
+			i += 2;
+		}
+
+		var count = 0;
+		var has_dot = false;
+		while (i < size) {
+			var c = s[i];
+			if (Pos(digits, c) > 0)
+				count++;
+			else
+			if ((c == ".") && (!has_dot) && (length digits == 10))
+				has_dot = true;
+			else
+				break;
+			i++;
+		}
+		if (!count)
+			return false;
+
+		// exponent
+		if ((i < size) && ((s[i] == "e") || (s[i] == "E"))) {
+			i++;
+			if ((i < size) && ((s[i] == "-") || (s[i] == "+")))
+				i++;
+			if (i >= size)
+				return false;
+			while ((i < size) && (Pos("0123456789", s[i]) > 0))
+				i++;
+		}
+		return (i == size);
+	}
+
+	// Like a == b, except that a number compared with text which is not a number
+	// is compared as text (a == b would convert "x" or "" to 0, and "5abc" to 5)
+	static SameValue(a, b) {
+		if ((typeof a == "numeric") && (typeof b == "string") && (!TinQueryParser::IsNumberText(b)))
+			return (("" + a) == b);
+		return (a == b);
+	}
+
 	Differs(key, val) {
 		if ((typeof key != "string") && (typeof key != "numeric"))
 			return false;
@@ -113,12 +241,12 @@ class TinQueryParser {
 		if (typeof min == "array") {
 			for (var i = 0; i < length min; i++) {
 				var e = min[i];
-				if (key == e)
+				if (TinQueryParser::SameValue(key, e))
 					return false;
 			}
 			return true;
 		} else
-		if (key == min)
+		if (TinQueryParser::SameValue(key, min))
 			return false;
 
 		return true;
@@ -131,7 +259,7 @@ class TinQueryParser {
 		if (typeof min == "array") {
 			for (var i = 0; i < length min; i++) {
 				var e = min[i];
-				if (key == e) {
+				if (TinQueryParser::SameValue(key, e)) {
 					if (remove)
 						min = this.Remove(min, i);
 					return true;
@@ -139,13 +267,38 @@ class TinQueryParser {
 			}
 			return false;
 		} else
-		if (key == min)
+		if (TinQueryParser::SameValue(key, min))
 			return true;
 
 		return false;
 	}
 
+	// the conditions not covered by min and max
+	MatchesExtra(key, val) {
+		if (extra) {
+			for (var i = 0; i < length extra; i++) {
+				var condition = extra[i];
+				if (!condition.CompareSimple(key, val))
+					return false;
+			}
+		}
+		return true;
+	}
+
 	CompareSimple(key, val) {
+		// an array matches when one of its elements does, as it does with an index
+		if (typeof key == "array") {
+			if (min_mode == 5)
+				return false;
+			for (var i = 0; i < length key; i++) {
+				var element = key[i];
+				if ((typeof element != "array") && (this.CompareSimple(element, val)))
+					return true;
+			}
+			return false;
+		}
+		if (!MatchesExtra(key, val))
+			return false;
 		if (reversed) {
 			var t = key;
 			key = val;
@@ -176,6 +329,7 @@ class TinQueryParser {
 				return false;
 
 			if (min_mode == 4) {
+				min.lastIndex = 0;
 				if (!min.test(key))
 					return false;
 			} else {
@@ -218,29 +372,29 @@ class TinQueryParser {
 		var max = this.max;
 
 		if (fetch == -1) {
-			if ((db) && (owner) && (typeof key == "string") && ((min_mode) || (max_mode)))
-				fetch = true;
-			else
-				fetch = false;
+			// does the condition need more than the first 8 characters?
+			fetch = false;
+			if ((db) && (owner) && ((min_mode) || (max_mode))) {
+				if (((typeof min == "string") && (length min >= 8)) || ((typeof max == "string") && (length max >= 8)) || (min_mode >= 4) || (extra))
+					fetch = true;
+			}
 		}
 		if (fetch) {
 			if ((typeof key == "string") && (length key == 8)) {
-				if (((typeof min == "string") && (length min > 8)) || ((typeof max == "string") && (length max > 8)) || (min_mode == 5) || (min_mode == 6)) {
-					if (val < 0) {
-						if (btree)
-							val = btree.GetValue(-val);
-					}
-					if (val >= 0) {
-						var o = owner.ById(val, [db]);
-						key = o[db];
-					} else
-						fetch = false;
-				} else
-					fetch = false;
+				// val is kept: a negative value is a list of records with the same key
+				var first = val;
+				if ((first < 0) && (btree))
+					first = btree.GetValue(-first);
+				if (first >= 0) {
+					var o = owner.ById(first, StrSplit(db, "."));
+					if (o)
+						key = owner.FieldValue(o, db);
+				}
 			}
 		}
 
-		if (((min_mode) || (max_mode)) && (typeof key != typeof min))
+		// a number compared with text holding a number is compared as a number, as without an index
+		if (((min_mode) || (max_mode)) && (typeof key != typeof min) && (typeof min != "array") && (!(((min_mode == 1) || (min_mode == 2)) && (typeof key == "numeric") && (typeof min == "string") && (TinQueryParser::IsNumberText(min)))))
 			key = "" + key;
 
 
@@ -261,7 +415,8 @@ class TinQueryParser {
 			} else
 			if (min_mode == 6) {
 				result |= QUERY_LESS | QUERY_GREAT;
-				if (Equals(key, min, true))
+				// the list is not changed here: the same key can be compared more than once
+				if (Equals(key, min))
 					result |= QUERY_ELEMENT_VALID;
 				else
 				if (min) {
@@ -274,11 +429,13 @@ class TinQueryParser {
 						arr_min = min[0];
 						arr_max = min[length min - 1];
 					}
-					if (key < arr_min)
-						result = prec_result | QUERY_LESS;
-					else
-					if (key > arr_max)
-						result = prec_result | QUERY_GREAT;
+					if (typeof key == list_type) {
+						if (key < arr_min)
+							result = prec_result | QUERY_LESS;
+						else
+						if (key > arr_max)
+							result = prec_result | QUERY_GREAT;
+					}
 				} else
 					return 0;
 			} else {
@@ -289,6 +446,7 @@ class TinQueryParser {
 					result |= QUERY_LESS;
 				else
 				if (min_mode == 4) {
+					min.lastIndex = 0;
 					if (!min.test(key))
 						result |= QUERY_LESS | QUERY_GREAT;
 				} else {
@@ -316,6 +474,15 @@ class TinQueryParser {
 
 		if (!result)
 			result = QUERY_INTERVAL;
+
+		if ((extra) && (result & QUERY_ELEMENT_VALID)) {
+			if (!MatchesExtra(key, val))
+				result -= QUERY_ELEMENT_VALID;
+		}
+		// for a list of records, "not matching, search both sides" must not look like QUERY_SKIP,
+		// which makes the B-tree read the list anyway (val < 0: list)
+		if ((result == QUERY_SKIP) && (val < 0))
+			result |= 8;
 
 		if ((result & QUERY_ELEMENT_VALID) && (additional_filter)) {
 			if (val >= 0) {
@@ -476,7 +643,7 @@ class BinIndex {
 			throw "Cannot open index (${@class}.${@member})";
 
 		if (typeof key == "string") {
-			var val = btree.Get(key, var found);
+			var val = this.Lookup(btree, key, var found);
 			if ((!Unique) && (found)) {
 				// return all values
 				return btree.Query(null, null, descending, len, start, val);
@@ -488,7 +655,34 @@ class BinIndex {
 		return null;
 	}
 
-	_FetchMultiple(array keys, no_index_query = null, filter_func = null, owner = null, descending = false, start = 0, len = 0) {
+	// btree.Get, retried with the other type when nothing is found: the values are indexed with their type,
+	// so text holding a number is also looked up as a number, and a number as text
+	protected Lookup(btree, key, var found, start = 0, limit = 1, filter_func = null, user_data = null) {
+		var res = btree.Get(key, found, start, limit, filter_func, user_data);
+		if (!found) {
+			if (typeof key == "numeric")
+				res = btree.Get("" + key, found, start, limit, filter_func, user_data);
+			else
+			if ((typeof key == "string") && (TinQueryParser::IsNumberText(key)))
+				res = btree.Get(value key, found, start, limit, filter_func, user_data);
+		}
+		return res;
+	}
+
+	// ids of the records having exactly this key, in index order (at most limit of them, if limit > 0)
+	IndexMatches(db, key_value, limit = 0) {
+		var btree = GetIndex(db);
+		if (!btree)
+			return null;
+		var res = this.Lookup(btree, key_value, var found, 0, limit);
+		if (!found)
+			return new [];
+		if (typeof res == "array")
+			return res;
+		return [res];
+	}
+
+	_FetchMultiple(array keys, no_index_query = null, filter_func = null, owner = null, descending = false, start = 0, len = 0, allowed_ids = null) {
 		_last_error = 0;
 		var databases = GetKeys(keys);
 		var[] result;
@@ -521,6 +715,8 @@ class BinIndex {
 					}
 					no_index_keys = [no_index_keys, no_index_query];
 					no_index_keys[16] = base_keys;
+					if (allowed_ids)
+						no_index_keys[18] = allowed_ids;
 				} else
 					filter_func = null;
 
@@ -559,7 +755,7 @@ class BinIndex {
 					//	}
 					// }
 				} else {
-					var res = btree.Get(key, var found, start, len, filter_func, no_index_keys);
+					var res = this.Lookup(btree, key, var found, start, len, filter_func, no_index_keys);
 					if (found) {
 						if (typeof res == "array") {
 							if (result) {
@@ -567,8 +763,9 @@ class BinIndex {
 									result += res[i1];
 							} else
 								result = res;
-						} else
-							result += res;
+							} else
+							if (res)
+								result += res;
 					}
 				}
 			}
@@ -587,13 +784,27 @@ class BinIndex {
 			btree.File.Flush();
 	}
 
-	Remove(key, val, database = "", flush = true) {
+	Remove(key, val, database = "", flush = true, recursive_index = 0) {
 		if (!database)
 			database = this.Database;
+		var code;
+		// arrays are indexed element by element (see Put)
+		if ((!Unique) && (typeof val == "array")) {
+			if (recursive_index >= 4)
+				return false;
+			for (var i = 0; i < length val; i++)
+				code = this.Remove(key, val[i], database, flush, recursive_index + 1);
+			return code;
+		}
 		var btree = GetIndex(database);
 		if (!btree)
 			throw "Cannot open index (${@class}.${@member})";
-		var code;
+		if (!Unique) {
+			// if this value has a single record, the B-tree removes it without looking at its id
+			var current = btree.Get(val, var found, 0, 2);
+			if ((found) && (typeof current != "array") && (current != key))
+				return false;
+		}
 		//if (Unique)
 			code = btree.Delete(key, val);
 		//else
@@ -635,7 +846,7 @@ class BinIndex {
 						if (sync)
 							f.DataSync();
 					} catch (var exc) {
-						console.error(LOG_THIS, "Index flush error: $exc");
+						console.error(LOG_THIS, "Index flush error (index ${f.Name}): $exc");
 					}
 				}
 			}
@@ -652,8 +863,10 @@ class BM25Index {
 	var dl;
 	var N;
 	var Locked;
+	var collection_name;
 
 	BM25Index(basename = "", fields = null, lang = "en") {
+		collection_name = basename;
 		this.lang = lang;
 		this.fields = fields;
 		if (basename) {
@@ -698,7 +911,7 @@ class BM25Index {
 				// graphfile.EnsureIndex(["a", "b", "d"]);
 				graphfile.EnsureIndex("d");
 			} catch (var exc) {
-				console.error(LOG_THIS, "BM25 index error: $exc");
+				console.error(LOG_THIS, "BM25 index error (collection $collection_name): $exc");
 			}
 		}
 	}
@@ -1120,7 +1333,7 @@ class BM25Index {
 							update_index = false;
 						wordsfile.Store(w, update_index);
 					} catch (var exc) {
-						console.error(LOG_THIS, "BM25 dumpcache error: $exc");
+						console.error(LOG_THIS, "BM25 dumpcache error (collection $collection_name): $exc");
 					}
 				}
 			}
@@ -1229,7 +1442,7 @@ class BM25Index {
 									wordsfile.Store(w, update_index, false);
 
 							} catch (var exc) {
-								console.error(LOG_THIS, "BM25 store error: $exc");
+								console.error(LOG_THIS, "BM25 store error (collection $collection_name): $exc");
 								return false;
 							}
 						}
@@ -1369,6 +1582,12 @@ class BinFile extends File {
 	protected var locked;
 
 	public var Compress = false;
+	protected var header_damaged = false;
+	// the size of the file after the last append, kept in the header at END_MARK
+	protected var end_mark = 0;
+	protected var end_checked = false;
+	protected var end_dirty = false;
+	protected var[] damaged_seen;
 
 	public property DeletedRecords { get deleted_records }
 	public var[] Indexes;
@@ -1696,6 +1915,9 @@ class BinFile extends File {
 			if (typeof key == "array")
 				key_a = this.GetObjectFieldsAsString(obj_a, key);
 			else
+			if (IsSet(obj_a, key))
+				key_a = obj_a[key];
+			else
 			if (!this.IsSet2(obj_a, StrSplit(key, "."), key_a))
 				throw "Error in compare objects (non existing object) ($a), call stack:\n${_callstack()}";
 			//key_a = obj_a[key];
@@ -1741,8 +1963,8 @@ class BinFile extends File {
 				key_a = this.GetObjectFieldsAsString(obj_a, key);
 				key_b = this.GetObjectFieldsAsString(obj_b, key);
 			} else {
-				key_a = obj_a[key];
-				key_b = obj_b[key];
+				key_a = this.FieldValue(obj_a, key);
+				key_b = this.FieldValue(obj_b, key);
 			}
 			return anycmp(key_a, key_b);
 			/*if (key_a > key_b)
@@ -1787,8 +2009,8 @@ class BinFile extends File {
 				else
 					key_b = this.GetObjectFieldsAsString(obj_b, key);
 			} else {
-				key_a = obj_a[key];
-				key_b = obj_b[key];
+				key_a = this.FieldValue(obj_a, key);
+				key_b = this.FieldValue(obj_b, key);
 			}
 
 			return anycmp(key_a, key_b);
@@ -1821,14 +2043,15 @@ class BinFile extends File {
 				if (with_lock)
 					this.Lock();
 				fread(var buf, 1, 6, hFile);
-				if ((length buf != 6) || (buf != "CDB010")) {
-					this.Close();
-					if (with_lock)
-						this.ReleaseLock();
+				var bad_magic = ((length buf != 6) || (buf != "CDB010"));
+				if (bad_magic) {
 					var err = _errno();
-					if (err == 13)
+					if (err == 13) {
+						this.Close();
+						if (with_lock)
+							this.ReleaseLock();
 						throw "Datafile is locked";
-					throw "Invalid or corrupted data file (errno ${err})";
+					}
 				}
 				// this.Read(buf, 4);
 				fread(buf, 1, 8, hFile);
@@ -1852,8 +2075,53 @@ class BinFile extends File {
 					throw @class + "." + @member + ": Corrupted header";
 				}
 				var msize = unpack("u32", buf)[0];
-				if (msize > 16)
-					MODULO_SIZE = msize;
+				// records are never larger than this
+				var bad_size = (msize > 0x1000000);
+				var size = MODULO_SIZE;
+				if ((msize > 16) && (!bad_size))
+					size = msize;
+				header_damaged = false;
+				if ((bad_magic) || (bad_size)) {
+					// a damaged header: the file is used only if it holds readable records
+					var found = 0;
+					if (Pos(this.name, ".idx") <= 0) {
+						var with_size = this.CountRecords(size);
+						var with_default = with_size;
+						if (size != MODULO_SIZE)
+							with_default = this.CountRecords(MODULO_SIZE);
+						if (with_default > with_size)
+							found = MODULO_SIZE;
+						else
+						if (with_size)
+							found = size;
+					}
+					if (!found) {
+						this.Close();
+						if (with_lock)
+							this.ReleaseLock();
+						throw "Invalid or corrupted data file";
+					}
+					size = found;
+					header_damaged = true;
+				} else
+				if (size != MODULO_SIZE) {
+					if (this.CountRecords(MODULO_SIZE) > this.CountRecords(size)) {
+						size = MODULO_SIZE;
+						header_damaged = true;
+					}
+				}
+				MODULO_SIZE = size;
+				end_mark = 0;
+				end_checked = false;
+				end_dirty = false;
+				if ((!header_damaged) && (fread(buf, 1, 8, hFile) == 8))
+					end_mark = unpack("u64", buf)[0];
+				if (header_damaged) {
+					// the list of deleted blocks cannot be trusted
+					has_garbage = false;
+					deleted_records = 0;
+					console.warn(LOG_THIS, "Damaged header (collection ${this.name}), reading it with record size $size");
+				}
 				if (with_lock)
 					this.ReleaseLock();
 			} else
@@ -1910,38 +2178,14 @@ class BinFile extends File {
 	}
 
 	protected PopGarbage(var offset) {
-		if (fseek(hFile, 14, SEEK_SET))
-			return false;
-		if (this.Read(var buf, 8) != 8)
-			throw @class + "." + @member + ": Corrupted header";
-
-		offset = unpack("u64", buf)[0];
-		if (!offset)
-			return false;
-
-		if (fseek(hFile, offset + MODULO_SIZE, SEEK_SET))
-			return false;
-
-		if (this.Read(buf, 8) != 8)
-			return false;
-
-		var next_link = unpack("u64", buf)[0];
-
-		if (next_link == offset)
-			next_link = 0;
-
-		fseek(hFile, 14, SEEK_SET);
-		this.Write(pack("u64", next_link));
-
-		if (next_link)
-			has_garbage = true;
-		else
+		// a damaged list could point to a live record: only empty blocks are taken
+		var blocks = this._TakeGarbage(1);
+		if (!blocks) {
 			has_garbage = false;
-
-		//this.Seek(offset + MODULO_SIZE);
-		//this.Write(pack("u64", 0));
-		this.Seek(offset);
-		this.Write(this._EmptyBlock());
+			return false;
+		}
+		offset = blocks[0];
+		this._WriteAt(offset, this._EmptyBlock());
 		return true;
 	}
 
@@ -2002,31 +2246,210 @@ class BinFile extends File {
 	protected _DeleteChain(offset) {
 		if (offset <= 0)
 			return false;
-		var pages = 0;
-		var next_block = offset;
 
-		var empty_block = this._EmptyBlock();
+		fseek(hFile, offset + MODULO_SIZE, SEEK_SET);
+		if (this.Read(var first_link, 8) != 8)
+			throw @class + "." + @member + ": Corrupted database or invalid read offset";
 
-		do {
+		if (fseek(hFile, 14, SEEK_SET))
+			return false;
+		if (this.Read(var head, 8) != 8)
+			throw @class + "." + @member + ": Corrupted header";
+
+		var empty_data = SubStr(this._EmptyBlock(), 0, MODULO_SIZE);
+
+		// The first block is cleared first: from this moment on, the record is deleted.
+		// It is linked last, so the other blocks are reused first, in the order of the chain.
+		this._WriteAt(offset, empty_data + head);
+
+		// then the rest of the chain
+		var[] chain;
+		var[] seen;
+		var pages = 1;
+		chain[0] = offset;
+		seen["" + offset] = true;
+		var next_block = unpack("u64", first_link)[0];
+		while (next_block) {
+			if (IsSet(seen, "" + next_block))
+				break;
+			seen["" + next_block] = true;
+
 			fseek(hFile, next_block + MODULO_SIZE, SEEK_SET);
 			if (this.Read(var ref_block, 8) != 8)
 				throw @class + "." + @member + ": Corrupted database or invalid read offset";
 
-			if (fseek(hFile, next_block, SEEK_SET))
-				throw @class + "." + @member + ": Corrupted database / seek error";
-			pages++;
-			// this.Write("\x00");
-			this.Write(empty_block);
-
-			this.PushGarbage(next_block);
-			var prec_next_block = next_block;
+			chain[pages++] = next_block;
 			next_block = unpack("u64", ref_block)[0];
-			if (prec_next_block == next_block)
-				break;
-			this.deleted_records++;
-		} while (next_block);
+		}
+
+		var run = "";
+		var run_offset = 0;
+		for (var i = 1; i < pages; i++) {
+			var link = chain[0];
+			if (i + 1 < pages)
+				link = chain[i + 1];
+			if (!run_offset)
+				run_offset = chain[i];
+			run += empty_data;
+			run += pack("u64", link);
+			if ((i + 1 >= pages) || (link != chain[i] + MODULO_SIZE + 8)) {
+				this._WriteAt(run_offset, run);
+				run = "";
+				run_offset = 0;
+			}
+		}
+
+		var new_head = chain[0];
+		if (pages > 1)
+			new_head = chain[1];
+		this._WriteAt(14, pack("u64", new_head));
+		has_garbage = true;
+
+		this.deleted_records += pages;
 		this.WriteInfo();
 		return pages;
+	}
+
+	protected _WriteAt(offset, data) {
+		if (fseek(hFile, offset, SEEK_SET))
+			throw @class + "." + @member + ": Corrupted database / seek error";
+		this.Write(data);
+	}
+
+	// Removes up to count blocks from the deleted block list, and returns their offsets
+	protected _TakeGarbage(count) {
+		var[] res;
+		if (fseek(hFile, 14, SEEK_SET))
+			return res;
+		if (this.Read(var head, 8) != 8)
+			throw @class + "." + @member + ": Corrupted header";
+
+		var offset = unpack("u64", head)[0];
+		if (!offset)
+			return res;
+
+		if (fseek(hFile, 0, SEEK_END))
+			return res;
+		var file_end = ftell(hFile);
+		var block_size = MODULO_SIZE + 8;
+		var empty_data = SubStr(this._EmptyBlock(), 0, MODULO_SIZE);
+		var[] seen;
+		var taken = 0;
+
+		while ((offset) && (taken < count)) {
+			var valid = ((offset >= HEADER_SIZE) && (offset + block_size <= file_end) && (!this.InvalidId(offset)) && (!IsSet(seen, "" + offset)));
+			var block = "";
+			if (valid)
+				valid = ((!fseek(hFile, offset, SEEK_SET)) && (this.Read(block, block_size) == block_size));
+			// a deleted block has no data. If it has, the list is damaged: don't overwrite anything
+			if ((!valid) || (SubStr(block, 0, MODULO_SIZE) != empty_data)) {
+				console.warn(LOG_THIS, "Invalid deleted block list in ${this.name}, discarding it");
+				offset = 0;
+				break;
+			}
+
+			seen["" + offset] = true;
+			res[taken++] = offset;
+
+			var next_link = unpack("u64", SubStr(block, MODULO_SIZE))[0];
+			if (next_link == offset)
+				next_link = 0;
+			offset = next_link;
+		}
+
+		this._WriteAt(14, pack("u64", offset));
+		if (offset)
+			has_garbage = true;
+		else
+			has_garbage = false;
+		return res;
+	}
+
+	// The data part of a block: the first one has MODULO_SIZE bytes of the record,
+	// the next ones start with a zero byte and have MODULO_SIZE - 1 bytes of the record
+	protected _BlockData(var data, index) {
+		if (index) {
+			var block = "\x00";
+			block += SubStr(data, MODULO_SIZE + (index - 1) * (MODULO_SIZE - 1), MODULO_SIZE - 1);
+		} else
+			block = SubStr(data, 0, MODULO_SIZE);
+
+		var padding = MODULO_SIZE - length block;
+		if (padding > 0)
+			block += pack(":" + padding);
+		return block;
+	}
+
+	// Writes a new record and returns its id. The first block is always appended, so the id was
+	// never used by another large record. The other blocks fill the deleted space first.
+	protected _AppendRecord(var data) {
+		var block_size = MODULO_SIZE + 8;
+		var blocks = 1;
+		if (length data > MODULO_SIZE)
+			blocks += int32((length data - MODULO_SIZE + MODULO_SIZE - 2) / (MODULO_SIZE - 1));
+
+		var[] reused;
+		if (blocks > 1)
+			reused = this._TakeGarbage(blocks - 1);
+		var reused_count = length reused;
+
+		fseek(hFile, 0, SEEK_END);
+		var ref_id = ftell(hFile);
+		if ((end_mark > ref_id) || ((ref_id - HEADER_SIZE) % block_size)) {
+			this._CheckEnd();
+			fseek(hFile, 0, SEEK_END);
+			ref_id = ftell(hFile);
+		}
+
+		// the reused blocks are written first, the record is visible only after the first block
+		var run = "";
+		var run_offset = 0;
+		for (var i = 1; i <= reused_count; i++) {
+			var offset = reused[i - 1];
+			var link = 0;
+			if (i + 1 <= reused_count)
+				link = reused[i];
+			else
+			if (i + 1 < blocks)
+				link = ref_id + block_size;
+
+			if (!run_offset)
+				run_offset = offset;
+			run += this._BlockData(data, i);
+			run += pack("u64", link);
+			if ((i >= reused_count) || (link != offset + block_size)) {
+				this._WriteAt(run_offset, run);
+				run = "";
+				run_offset = 0;
+			}
+		}
+
+		// then, the first block and the blocks which did not fit, all at once
+		var buffer = this._BlockData(data, 0);
+		link = 0;
+		if (reused_count)
+			link = reused[0];
+		else
+		if (blocks > 1)
+			link = ref_id + block_size;
+		buffer += pack("u64", link);
+
+		var position = ref_id;
+		for (i = reused_count + 1; i < blocks; i++) {
+			position += block_size;
+			link = 0;
+			if (i + 1 < blocks)
+				link = position + block_size;
+			buffer += this._BlockData(data, i);
+			buffer += pack("u64", link);
+		}
+		// journaled just before the write which makes the record visible, so an interrupted
+		// write leaves as short a time as possible with a journal entry and no record
+		if (Journal)
+			Journal(data, this.name, ref_id, 1);
+		this._WriteAt(ref_id, buffer);
+		this._SetEndMark(ref_id + length buffer);
+		return ref_id;
 	}
 
 	protected WriteBlock(var data, var id) {
@@ -2034,6 +2457,10 @@ class BinFile extends File {
 		var file_pos = 0;
 		var ref_id = -1;
 		var next_block = 0;
+
+		// new records are checked in _AppendRecord, which knows where the file ends
+		if ((!end_checked) || (id >= HEADER_SIZE) || (has_garbage))
+			this._CheckEnd();
 
 		if (id >= HEADER_SIZE) {
 			//if (!this.Seek(id))
@@ -2045,32 +2472,7 @@ class BinFile extends File {
 		var query_garbage = true;
 		var at_end = false;
 		if ((id < 0) && ((!has_garbage) || (length data > NO_FRAGMENTATION_SIZE))) {
-			fseek(hFile, 0, SEEK_END);
-			ref_id = ftell(hFile);
-			if (Journal)
-				Journal(data, this.name, ref_id, 1);
-
-			if (length data > MODULO_SIZE) {
-				for (var i = MODULO_SIZE; i < length data; i += MODULO_SIZE)
-					data[i] = "\x00" + data[i];
-			}
-			var rem = length data % MODULO_SIZE;
-			if (rem) {
-				var padding = MODULO_SIZE - rem;
-				data += pack(":"+padding);
-			}
-			i = 0;
-			while (i < length data) {
-				i += MODULO_SIZE;
-				if (i < length data) {
-					data[i] = pack("u64", ref_id + i + 8) + data[i];
-				} else {
-					data += end_block;
-					break;
-				}
-				i += 8;
-			}
-			Write(data);
+			ref_id = this._AppendRecord(data);
 		} else {
 			if ((Journal) && (id >= 0))
 				Journal(data, this.name, id, 2);
@@ -2190,6 +2592,8 @@ class BinFile extends File {
 				}
 				file_pos = ftell(hFile);
 			} while (true);
+			if (!fseek(hFile, 0, SEEK_END))
+				this._SetEndMark(ftell(hFile));
 		}
 		if (id < 0)
 			id = ref_id;
@@ -2325,14 +2729,14 @@ class BinFile extends File {
 							if ((length wordcache[1] >= BM25_MAX_WORDCACHE) || (length wordcache[2] >= BM25_MAX_WORDCACHE))
 								bm25.dumpcache(null, wordcache[1], wordcache[2]);
 						} catch (var exc) {
-							console.error(LOG_THIS, "Error in bm25.update $exc");
+							console.error(LOG_THIS, "Error in bm25.update (collection ${this.name}): $exc");
 						}
 					} else {
 						bm25.SetIndexLock(2);
 						try {
 							bm25.update(bm25_document, id, changed_keys, graph, true, null, null, null, orig_id > 0);
 						} catch (exc) {
-							console.error(LOG_THIS, "Error in bm25.update $exc");
+							console.error(LOG_THIS, "Error in bm25.update (collection ${this.name}): $exc");
 						}
 						bm25.SetIndexLock(false);
 						if (exc)
@@ -2363,14 +2767,17 @@ class BinFile extends File {
 		if (index_data) {
 			cache_id = id;
 			cache_obj = c;
+			if (typeof extra_obj == "array")
+				cache_obj = extra_obj;
 			for (var i = 0; i < length index_data; i++) {
 				var key = index_data[i];
 				if (key) {
 					if (typeof key == "array") {
 						// to do
+						this.GetObjectFieldsAsString(c, key[1], var in_c);
 						var string_val = "" + this.GetObjectFieldsAsString(c, key[1], var field_count, extra_obj);
-						if ((field_count) && (!_Index.Put(id, key[0], string_val))) {
-							console.error(LOG_THIS, "Error writing composite index");
+						if ((in_c) && (!_Index.Put(id, key[0], string_val))) {
+							console.error(LOG_THIS, "Error writing composite index (collection ${this.name})");
 							// to do
 							// this._Delete(id, false, false);
 						}
@@ -2379,14 +2786,14 @@ class BinFile extends File {
 						if (!_Index.Put(id, key, c[key])) {
 							// to do
 							// this._Delete(id, false, false);
-							console.error(LOG_THIS, "Error writing index $key");
+							console.error(LOG_THIS, "Error writing index $key (collection ${this.name})");
 						}
 					} else
 					if (this.IsSet2(c, StrSplit(key, "."), var v)) {
 						if (!_Index.Put(id, key, v)) {
 							// to do
 							// this._Delete(id, false, false);
-							console.error(LOG_THIS, "Error writing index $key");
+							console.error(LOG_THIS, "Error writing index $key (collection ${this.name})");
 						}
 					}
 				}
@@ -2403,8 +2810,13 @@ class BinFile extends File {
 	_StoreHint(var obj, update_index = true, do_flush = true, change_oid = true, changed_keys = null, wordcache = null, old_values = null, old_changed = null) {
 		if ((update_index) && (old_values) && (old_changed)) {
 			var id = obj['$'];
-			if (id)
-				update_index = this.RemoveIndexesIfChanged(old_changed, id, old_values);
+			if (id) {
+				update_index = this.RemoveIndexesIfChanged(old_changed, id, obj);
+				// a before-update trigger may change any field, so no list of changed
+				// fields is given then: the full-text entry still has to be rebuilt
+				if ((!update_index) && (!changed_keys) && (bm25))
+					changed_keys = obj;
+			}
 		}
 		return this._Store(obj, update_index, -1, changed_keys, do_flush, change_oid, wordcache);
 	}
@@ -2530,6 +2942,260 @@ class BinFile extends File {
 			__debug_block_info[key] = id;
 	}
 
+	// logged once for each record
+	protected Damaged(offset, reason) {
+		var key = "" + offset;
+		if (!IsSet(damaged_seen, key)) {
+			damaged_seen[key] = true;
+			console.warn(LOG_THIS, "Skipping damaged record $offset (collection ${this.name}): $reason");
+		}
+	}
+
+	// GetOne for the record at offset, returning "" if it is damaged
+	protected ReadRecord(var id, offset) {
+		var data = "";
+		try {
+			data = this.GetOne(id, true, offset);
+		} catch (var exc) {
+			this.Damaged(offset, exc);
+			data = "";
+		}
+		return data;
+	}
+
+	// false if the data ends before the record does
+	protected WholeRecord(data) {
+		var o = UnBinarizeObject(data);
+		if (typeof o != "array")
+			return false;
+		var res = BinarizeObject(o);
+		if ((length res > length data) || (SubStr(data, 0, length res) != res))
+			return false;
+		var rest = length data - length res;
+		return (!rest) || (SubStr(data, length res) == pack(":" + rest));
+	}
+
+	// the number of records (up to 64) which can be read with the given record size
+	protected CountRecords(size) {
+		var prec_size = MODULO_SIZE;
+		MODULO_SIZE = size;
+		var found = 0;
+		var offset = HEADER_SIZE;
+		for (var i = 0; (i < 4096) && (found < 64); i++) {
+			if (fseek(hFile, offset, SEEK_SET))
+				break;
+			if (fread(var flag, 1, 1, hFile) != 1)
+				break;
+			if (((flag == "\x05") || (flag == "\x06")) && (!fseek(hFile, offset, SEEK_SET))) {
+				try {
+					var data = this.GetOne(var id, true, offset);
+					if ((data) && (typeof UnBinarizeObject(data) == "array"))
+						found++;
+				} catch (var exc) {
+					// not a record of this size
+				}
+			}
+			offset += size + 8;
+		}
+		MODULO_SIZE = prec_size;
+		return found;
+	}
+
+	// A cut file is repaired before anything is written to it: the new blocks would not be found
+	// again, or would be taken for the continuation of a cut record.
+	protected _CheckEnd() {
+		end_checked = true;
+		if (fseek(hFile, 0, SEEK_END))
+			throw @class + "." + @member + ": Seek error";
+		var end = ftell(hFile);
+		if (end <= HEADER_SIZE)
+			return;
+		// a damaged header, shorter than it was, or not ending on a block boundary
+		var cut = ((header_damaged) || (end_mark > end) || ((end - HEADER_SIZE) % (MODULO_SIZE + 8)));
+		// cut between two blocks: the last block links past the end
+		if ((!cut) && (!fseek(hFile, end - 8, SEEK_SET)) && (this.Read(var link, 8) == 8))
+			cut = (unpack("u64", link)[0] >= end);
+		if (cut) {
+			console.warn(LOG_THIS, "Damaged or truncated file (collection ${this.name}), repairing it before writing");
+			this.Repair();
+		}
+	}
+
+	protected _SetEndMark(end) {
+		if (end != end_mark) {
+			end_mark = end;
+			end_dirty = true;
+		}
+	}
+
+	// The end mark is written once per flush, not once per record. An older mark is harmless,
+	// only a mark after the end of the file means that the file was cut.
+	override Flush;
+
+	Flush() {
+		if ((end_dirty) && (hFile)) {
+			end_dirty = false;
+			this._WriteAt(26, pack("u64", end_mark));
+		}
+		return File::Flush();
+	}
+
+	override Close;
+
+	Close() {
+		if ((end_dirty) && (hFile))
+			this.Flush();
+		return File::Close();
+	}
+
+	// Compares the record at id with a logged version of it. Returns -1 if the record was deleted or
+	// the place holds another object, 0 if it is the same, 1 if it cannot be read, 2 if it differs.
+	Compare(id, data) {
+		if ((!hFile) || (id < HEADER_SIZE) || (fseek(hFile, id, SEEK_SET)))
+			return -1;
+		if (fread(var flag, 1, 1, hFile) != 1)
+			return -1;
+		// marked by Repair
+		if (flag == "\xff")
+			return 1;
+		if ((flag != "\x05") && (flag != "\x06"))
+			return -1;
+		var stored = "";
+		var obj = null;
+		try {
+			// GetOne reads from the current position
+			if (fseek(hFile, id, SEEK_SET))
+				return -1;
+			stored = this.GetOne(null, true, id);
+			if (stored)
+				obj = UnBinarizeObject(stored);
+		} catch (var exc) {
+			return 1;
+		}
+		if (typeof obj != "array")
+			return 1;
+		var logged = data;
+		if (logged[0] == "\x06")
+			logged = uncompress(SubStr(logged, 1));
+		var logged_obj = UnBinarizeObject(logged);
+		if (typeof logged_obj != "array")
+			return -1;
+		// compared as objects, the stored form is padded to the block size
+		if (BinarizeObject(obj) == BinarizeObject(logged_obj))
+			return 0;
+		if ((IsSet(logged_obj, '$oid')) && (IsSet(obj, '$oid')) && (obj['$oid'] != logged_obj['$oid']))
+			return -1;
+		return 2;
+	}
+
+	// Writes a record again without reading its old blocks, which may be half written. The first
+	// block keeps its place (it is the id), the others are appended and the old ones are left unused.
+	Restore(id, var data) {
+		this._CheckEnd();
+		var block_size = MODULO_SIZE + 8;
+		if (fseek(hFile, 0, SEEK_END))
+			return false;
+		var end = ftell(hFile);
+		if ((id < HEADER_SIZE) || ((id - HEADER_SIZE) % block_size) || (id + block_size > end))
+			return false;
+
+		var blocks = 1;
+		if (length data > MODULO_SIZE)
+			blocks += int32((length data - MODULO_SIZE + MODULO_SIZE - 2) / (MODULO_SIZE - 1));
+		var rest = "";
+		for (var i = 1; i < blocks; i++) {
+			var link = 0;
+			if (i + 1 < blocks)
+				link = end + i * block_size;
+			rest += this._BlockData(data, i);
+			rest += pack("u64", link);
+		}
+		if (rest)
+			this._WriteAt(end, rest);
+
+		link = 0;
+		if (blocks > 1)
+			link = end;
+		var head = this._BlockData(data, 0);
+		head += pack("u64", link);
+		this._WriteAt(id, head);
+		this._SetEndMark(end + length rest);
+		cache = new [];
+		this.Flush();
+		return true;
+	}
+
+	// puts a restored record in the full-text index again
+	ReindexText(id, data) {
+		if (!bm25)
+			return;
+		var logged = data;
+		if (logged[0] == "\x06")
+			logged = uncompress(SubStr(logged, 1));
+		var obj = UnBinarizeObject(logged);
+		var doc = bm25.document(obj, var graph, BM25_GRAPH_LEVEL);
+		if (!doc)
+			return;
+		bm25.SetIndexLock(2);
+		try {
+			bm25.update(doc, id, null, graph, true, null, null, null, true);
+		} catch (var exc) {
+			console.error(LOG_THIS, "Error in bm25.update (collection ${this.name}): $exc");
+		}
+		bm25.SetIndexLock(false);
+		this.SyncBM25Info();
+	}
+
+	// Marks the records which cannot be read (their first byte is changed, the rest is kept) and ends
+	// the file on a block boundary, so nothing written later can be taken for a part of them.
+	// Only the writer of the collection may call it. Returns the number of records marked.
+	Repair() {
+		var marked = 0;
+		if ((!hFile) || (fseek(hFile, 0, SEEK_END)))
+			return marked;
+		var end = ftell(hFile);
+		var slot = MODULO_SIZE + 8;
+		if (end < HEADER_SIZE)
+			return marked;
+		var rem = (end - HEADER_SIZE) % slot;
+		if (rem) {
+			// the cut block is neither a record nor a part of one
+			this._WriteAt(end - rem, "\xff");
+			fseek(hFile, 0, SEEK_END);
+			this.Write(pack(":" + (slot - rem)));
+			end += slot - rem;
+		}
+		if (header_damaged) {
+			deleted_records = 0;
+			has_garbage = false;
+			this.WriteHeader();
+			header_damaged = false;
+		}
+		for (var offset = HEADER_SIZE; offset < end; offset += slot) {
+			if (fseek(hFile, offset, SEEK_SET))
+				break;
+			if (fread(var flag, 1, 1, hFile) != 1)
+				break;
+			if ((flag != "\x05") && (flag != "\x06"))
+				continue;
+			if (fseek(hFile, offset, SEEK_SET))
+				break;
+			var data = this.ReadRecord(var id, offset);
+			if ((!data) || (typeof UnBinarizeObject(data) != "array")) {
+				this._WriteAt(offset, "\xff");
+				marked++;
+			}
+		}
+		// a link past the end would later point into new records
+		if ((end > HEADER_SIZE) && (!fseek(hFile, end - 8, SEEK_SET)) && (this.Read(var link, 8) == 8) && (unpack("u64", link)[0] >= end))
+			this._WriteAt(end - 8, pack("u64", 0));
+		if (end > HEADER_SIZE)
+			this._SetEndMark(end);
+		this.Flush();
+		cache = new [];
+		return marked;
+	}
+
 	GetOne(var id = null, strict = true, offset = -1) {
 		if (offset < 0)
 			id = ftell(hFile);
@@ -2541,6 +3207,9 @@ class BinFile extends File {
 		var compressed = false;
 		var first_jump = 0;
 		var blocks = 0;
+		// a damaged chain may loop over several blocks
+		var seen_block = 0;
+		var seen_at = 2;
 		do {
 			prev_block = next_block;
 			if ((next_block > 0) && (next_block != ftell(hFile))) {
@@ -2574,7 +3243,10 @@ class BinFile extends File {
 					fseek(hFile, 8, SEEK_CUR);
 					id = ftell(hFile);
 					continue;
-				}
+				} else
+				if (SubStr(buf_block, 0, 5) != "\x05\x00\x00\x00\x01")
+					// every record is an array, serialized as the first object
+					throw @class + "." + @member + ": No record at $id";
 			} else
 			if (flag != "\x00") {
 				throw @class + "." + @member + ": Invalid buffer for id $id ($next_block)";
@@ -2596,11 +3268,29 @@ class BinFile extends File {
 				throw @class + "." + @member + ": Invalid offset for id $id ($next_block)";
 			if ((next_block) && (next_block == prev_block))
 				throw @class + "." + @member + ": Circular offset for id $id ($next_block) after $blocks read";
+			if ((next_block) && (next_block == seen_block))
+				throw @class + "." + @member + ": Circular offset for id $id ($next_block) after $blocks read";
+			if (blocks >= seen_at) {
+				seen_block = next_block;
+				seen_at *= 2;
+			}
 		} while (next_block);
 		if (first_jump)
 			fseek(hFile, first_jump, SEEK_SET);
+		// a last block of zeros may be a zeroed part of the file, which ends the record too early
+		if ((!compressed) && (length buf > MODULO_SIZE) && (buf_block[MODULO_SIZE - 1] == "\x00") && (buf_block == pack(":" + MODULO_SIZE)) && (!this.WholeRecord(buf)))
+			throw @class + "." + @member + ": Cut record $id";
 		if ((compressed) && (buf))
-			return uncompress(SubStr(buf, 1));
+		{
+			var packed = SubStr(buf, 1);
+			var unpacked = uncompress(packed);
+			// uncompress() allows 20 times the input size, deflate can reach 1032
+			if (!unpacked)
+				unpacked = uncompress(packed, length packed * 1040);
+			if ((!unpacked) || (SubStr(unpacked, 0, 5) != "\x05\x00\x00\x00\x01"))
+				throw @class + "." + @member + ": Damaged compressed record $id";
+			return unpacked;
+		}
 		return buf;
 	}
 
@@ -2610,10 +3300,10 @@ class BinFile extends File {
 			var offset = addr[i] + HEADER_SIZE;
 			//this.Seek(offset);
 			fseek(hFile, offset, SEEK_SET);
-			var obj = this.GetOne(var id, true, offset);
+			var obj = this.ReadRecord(var id, offset);
 			if (obj) {
 				var o = UnBinarizeObject(obj);
-				if (o) {
+				if ((o) && (typeof o == "array")) {
 					o['$'] = id;
 					result[length result] = o;
 				}
@@ -2724,13 +3414,13 @@ class BinFile extends File {
 
 					if (fseek(hFile, _id, SEEK_SET))
 						continue;
-					var res = GetOne(null, true, _id);
+					var res = this.ReadRecord(null, _id);
 					if (res) {
 						if (fields)
 							var o = UnBinarizeObject(res, 0, fields);
 						else
 							o = UnBinarizeObject(res);
-						if (o != null) {
+						if ((o != null) && (typeof o == "array")) {
 							o['$'] = _id;
 							if (notify_one) {
 								notify_one(o, notify_data);
@@ -2761,12 +3451,14 @@ class BinFile extends File {
 			//if (!this.Seek(id))
 			if (fseek(hFile, id, SEEK_SET))
 				return null;
-			res = GetOne(null, true, id);
+			res = this.ReadRecord(null, id);
 			if (res) {
 				if (fields)
 					o = UnBinarizeObject(res, 0, fields);
 				else
 					o = UnBinarizeObject(res);
+				if ((o) && (typeof o != "array"))
+					return null;
 				if (o) {
 					o['$'] = id;
 
@@ -2794,13 +3486,20 @@ class BinFile extends File {
 							else
 								_Index.Remove(id, string_val, index[0]);
 						}
-					} else
-					if (IsSet(o, index)) {
-						var v = o[index];
-						if (Unique)
-							_Index.Remove(v, id, index);
-						else
-							_Index.Remove(id, v, index);
+					} else {
+						if (IsSet(o, index)) {
+							var v = o[index];
+							if (Unique)
+								_Index.Remove(v, id, index);
+							else
+								_Index.Remove(id, v, index);
+						}
+						if ((Pos(index, ".") > 0) && (this.IsSet2(o, StrSplit(index, "."), var nested))) {
+							if (Unique)
+								_Index.Remove(nested, id, index);
+							else
+								_Index.Remove(id, nested, index);
+						}
 					}
 				}
 			}
@@ -2816,27 +3515,78 @@ class BinFile extends File {
 				var index = indexes[i];
 				if (index) {
 					if (typeof index == "array") {
-						var string_val = this.GetObjectFieldsAsString(o, index[1], var field_count, old);
-						if (field_count) {
+						// o has the previous values of the changed fields, old the rest of the record
+						this.GetObjectFieldsAsString(o, index[1], var in_o);
+						if ((in_o) || (this.ChangesInside(o, index[1]))) {
+							var string_val = this.GetObjectFieldsAsString(o, index[1], var field_count, old);
 							if (Unique)
 								_Index.Remove(string_val, id, index[0]);
-							else
+							else {
 								_Index.Remove(id, string_val, index[0]);
+								// a field added by this update reads as 0 in o, but was empty in the key
+								var previous = this.PreviousKey(o, index[1], old);
+								if (previous != string_val)
+									_Index.Remove(id, previous, index[0]);
+							}
 							changed++;
 						}
-					} else
-					if (IsSet(o, index)) {
-						var v = o[index];
-						if (Unique)
-							_Index.Remove(v, id, index);
-						else
-							_Index.Remove(id, v, index);
-						changed++;
+					} else {
+						if (IsSet(o, index)) {
+							var v = o[index];
+							if (Unique)
+								_Index.Remove(v, id, index);
+							else
+								_Index.Remove(id, v, index);
+							changed++;
+						}
+						if ((Pos(index, ".") > 0) && (this.IsSet2(o, StrSplit(index, "."), var nested))) {
+							if (Unique)
+								_Index.Remove(nested, id, index);
+							else
+								_Index.Remove(id, nested, index);
+							changed++;
+						}
+						// a did not have b before: nothing to remove, but there may be a value to add
+						if (this.ChangesInside(o, [index]))
+							changed++;
 					}
 				}
 			}
 		}
 		return changed;
+	}
+
+	// composite key with the fields whose previous value is 0 (or null) left empty
+	// true if o (the previous values of the changed fields) has the field a of one of the a.b fields
+	protected ChangesInside(o, fields) {
+		for (var i = 0; i < length fields; i++) {
+			var field = fields[i];
+			if (field) {
+				var dot = Pos(field, ".");
+				if ((dot > 1) && (IsSet(o, SubStr(field, 0, dot - 1))))
+					return true;
+			}
+		}
+		return false;
+	}
+
+	protected PreviousKey(o, fields, old) {
+		var key = "";
+		for (var i = 0; i < length fields; i++) {
+			var field = fields[i];
+			if (field) {
+				if ((IsSet(o, field)) || (this.IsSet2(o, StrSplit(field, "."), var v))) {
+					var field_value = this.FieldValue(o, field);
+					if ((typeof field_value != "numeric") || (field_value != 0))
+						key += field_value;
+				} else
+				// a.b was empty if a changed and had no b
+				if (!this.ChangesInside(o, [field]))
+					key += this.FieldValue(old, field);
+				key += COMPOSITE_FIELD_SEPARATOR;
+			}
+		}
+		return key;
 	}
 
 	RemoveIndexesByObjects(arr) {
@@ -2855,14 +3605,26 @@ class BinFile extends File {
 				switch (typeof index) {
 					case "string":
 						fields[index] = index;
+						// a nested field is loaded by the names in its path
+						if (Pos(index, ".") > 0) {
+							var path = StrSplit(index, ".");
+							for (var p = 0; p < length path; p++)
+								fields[path[p]] = path[p];
+						}
 						break;
 					case "array":
 						index = index[1];
 						if (typeof index == "array") {
 							for (var j = 0; j < length index; j++) {
-								var index_2 = index[j];	
-								if ((index_2) && (typeof index_2 == "string"))
+								var index_2 = index[j];
+								if ((index_2) && (typeof index_2 == "string")) {
 									fields[index_2] = index_2;
+									if (Pos(index_2, ".") > 0) {
+										var path_2 = StrSplit(index_2, ".");
+										for (var p2 = 0; p2 < length path_2; p2++)
+											fields[path_2[p2]] = path_2[p2];
+									}
+								}
 							}
 						}
 						break;
@@ -2884,7 +3646,7 @@ class BinFile extends File {
 			return false;
 
 
-		var obj = GetOne(null, true, id);
+		var obj = this.ReadRecord(null, id);
 		if (!obj)
 			return false;
 
@@ -2892,7 +3654,7 @@ class BinFile extends File {
 			if ((Indexes) && (update_index))
 				this.RemoveIndexes(UnBinarizeObject(obj, 0, MinIndexFields), id);
 		} catch (var exc) {
-			console.error(LOG_THIS, "Exception: $exc");
+			console.error(LOG_THIS, "Exception (collection ${this.name}): $exc");
 			return false;
 		}
 
@@ -2978,10 +3740,10 @@ class BinFile extends File {
 			// nothing to update
 			if ((length keys == 1) && (keys[0] == '$'))
 				return true;
-			var res = GetOne(null, true, id);
+			var res = this.ReadRecord(null, id);
 			if (res) {
 				var old = UnBinarizeObject(res);
-				if (old) {
+				if ((old) && (typeof old == "array")) {
 					var[] new_values;
 					var[] changed;
 					for (var i = 0; i < length keys; i++) {
@@ -3026,11 +3788,80 @@ class BinFile extends File {
 		return false;
 	}
 
-	Scan(callback, var userdata = null) {
+	// the content of a record returned by GetOne
+	protected DecodeRecord(data) {
+		return UnBinarizeObject(data);
+	}
+
+	// Calls callback for the records, from the last one to the first one (ORDER DESC), until it
+	// returns true. The records start at multiples of slot bytes from first.
+	protected ScanReversed(callback, var userdata, first, slot) {
+		if (fseek(hFile, 0, SEEK_END))
+			return;
+		var slots = floor((ftell(hFile) - first) / slot);
+		while (slots > 0) {
+			var n = slots;
+			if (n > 512)
+				n = 512;
+			slots -= n;
+			if (fseek(hFile, first + slots * slot, SEEK_SET))
+				throw @class + "." + @member + ": Corrupted database / seek error";
+			if (fread(var chunk, 1, n * slot, hFile) != n * slot)
+				throw @class + "." + @member + ": Corrupted database / read error";
+			for (var i = n - 1; i >= 0; i--) {
+				// the first block of a record; the others are free or continue a record
+				var flag = chunk[i * slot];
+				if ((flag != "\x05") && (flag != "\x06"))
+					continue;
+				var offset = first + (slots + i) * slot;
+				if (fseek(hFile, offset, SEEK_SET))
+					continue;
+				var id;
+				var data = this.ReadRecord(id, offset);
+				if (data) {
+					var o = this.DecodeRecord(data);
+					if ((o) && (typeof o == "array")) {
+						o['$'] = id;
+						if (callback(o, id, userdata))
+							return;
+					}
+				}
+			}
+		}
+	}
+
+	Scan(callback, var userdata = null, reversed = false) {
+		if (reversed) {
+			this.ScanReversed(callback, userdata, HEADER_SIZE, MODULO_SIZE + 8);
+			return;
+		}
 		//this.Seek(HEADER_SIZE);
 		fseek(hFile, HEADER_SIZE, SEEK_SET);
-		while (var obj = this.GetOne(var id, false)) {
+		var exc;
+		var damaged;
+		while (true) {
+			var id = null;
+			var obj = "";
+			damaged = false;
+			try {
+				obj = this.GetOne(id, false);
+			} catch (exc) {
+				damaged = true;
+				this.Damaged(id, exc);
+			}
+			if (damaged) {
+				// go on with the next block
+				if (fseek(hFile, id + MODULO_SIZE + 8, SEEK_SET))
+					break;
+				continue;
+			}
+			if (!obj)
+				break;
 			var o = UnBinarizeObject(obj);
+			if (typeof o != "array") {
+				this.Damaged(id, "cannot be decoded");
+				continue;
+			}
 			if (o) {
 				o['$'] = id;
 				if (callback(o, id, userdata))
@@ -3062,7 +3893,7 @@ class BinFile extends File {
 				fseek(hFile, pos, SEEK_SET);
 			}, field);
 		} catch (exc) {	
-			console.error(LOG_THIS, exc);
+			console.error(LOG_THIS, "Index build error (collection ${this.name}): $exc");
 		}
 		fseek(hFile, HEADER_SIZE, SEEK_SET);
 		_Index.Locked = false;
@@ -3153,10 +3984,13 @@ class BinFile extends File {
 			return;
 		var prec_db = _Index.Database;
 		_Index.Database = index_name;
+		// a previous attempt may have left a partial file
+		_Index.ResetCache();
+		_Index.DropIndex(index_name);
 		_Index.CacheRoot = true;
 		_Index.Locked = 2;
 		fseek(hFile, HEADER_SIZE, SEEK_SET);
-		Indexes[index_name] = fields;
+		Indexes[index_name] = [index_name, fields];
 		this.SyncIndexes();
 		var exc;
 		try {
@@ -3176,7 +4010,7 @@ class BinFile extends File {
 				fseek(hFile, pos, SEEK_SET);
 			}, [fields, index_name]);
 		} catch (exc) {
-			console.error(LOG_THIS, exc);
+			console.error(LOG_THIS, "Index build error (collection ${this.name}): $exc");
 		}
 		fseek(hFile, HEADER_SIZE, SEEK_SET);
 		_Index.Locked = false;
@@ -3307,7 +4141,20 @@ class BinFile extends File {
 			if ((index) && (typeof index == "array") && (index_name == index[0]))
 				return true;
 		}
-		this.RebuildCompositeIndex(fields);
+		try {
+			this.RebuildCompositeIndex(fields);
+		} catch (var exc) {
+			// don't keep an index which could not be built
+			var[] others;
+			var names = GetKeys(Indexes);
+			for (var n = 0; n < length names; n++) {
+				if ((names[n]) && ("" + names[n] != index_name))
+					others["" + names[n]] = Indexes[names[n]];
+			}
+			Indexes = others;
+			this.SyncIndexes();
+			throw exc;
+		}
 		this.FlushDB();
 		Indexes[index_name] = [index_name, fields];
 		WriteFile(BinarizeObject(Indexes), name + ".idxn");
@@ -3351,6 +4198,17 @@ class BinFile extends File {
 		return null;
 	}
 
+	// value of a field, "a.b" meaning o["a"]["b"]
+	public FieldValue(o, key) {
+		if (!o)
+			return null;
+		if (IsSet(o, key))
+			return o[key];
+		if (this.IsSet2(o, StrSplit(key, "."), var v))
+			return v;
+		return null;
+	}
+
 	protected IsSet2(o, key_arr, var v) {
 		var last = length key_arr - 1;
 		for (var i = 0; i < length key_arr; i++) {
@@ -3372,6 +4230,9 @@ class BinFile extends File {
 	protected ScanFilter(obj_key, obj_val, keys_data, prec_result, cached_o = null) {
 		var keys = keys_data[0];
 		var vals = keys_data[1];
+		var allowed_ids = keys_data[18];
+		if ((allowed_ids) && (!IsSet(allowed_ids, "" + obj_val)))
+			return false;
 		var cache = keys_data[7];
 		if (!cache) {
 			cache = new [];
@@ -3381,6 +4242,9 @@ class BinFile extends File {
 
 		if (o == null)
 			o = this.ById(obj_val, keys_data[16] ?? keys, false, null);
+		// a record with none of the wanted fields is returned empty
+		if ((!o) && (IsSet(vals, '$')))
+			o = ['$' => obj_val];
 
 		if (o) {
 			var add_item = true;
@@ -3402,7 +4266,7 @@ class BinFile extends File {
 						var i;
 						if (typeof v != typeof_arr) {
 							for (i = 0; i < length arr; i++) {
-								if (arr[i] == v) {
+								if (TinQueryParser::SameValue(arr[i], v)) {
 									add_item = true;
 									break;
 								}
@@ -3411,7 +4275,7 @@ class BinFile extends File {
 							for (i = 0; i < length arr; i++) {
 								var arr_i = arr[i];
 								for (var k2 = 0; k2 < length v; k2 ++) {
-									if (arr_i == v[k2]) {
+									if (TinQueryParser::SameValue(arr_i, v[k2])) {
 										add_item = true;
 										break;
 									}
@@ -3429,12 +4293,12 @@ class BinFile extends File {
 						} else
 							return false;
 					} else
-					if (v != arr) {
+					if (!TinQueryParser::SameValue(v, arr)) {
 						var not_found = true;
 						if (typeof v != typeof_arr) {
 							if (typeof v == "array") {
 								for (var k = 0; k < length v; k++) {
-									if (v[k] == arr) {
+									if (TinQueryParser::SameValue(v[k], arr)) {
 										add_item = true;
 										not_found = false;
 										break;
@@ -3565,7 +4429,8 @@ class BinFile extends File {
 			var index = indexes[i];
 			if (index) {
 				if (typeof index == "array") {
-					if (CompositeIndexQuery(index[1], q)) {
+					// only one composite index is used: the results of two would be merged, not intersected
+					if ((!indexed_query) && (CompositeIndexQuery(index[1], q))) {
 						var index_name = index[0];
 						if (index_name) {
 							_Index.Database = index_name;
@@ -3637,6 +4502,74 @@ class BinFile extends File {
 		return explain;
 	}
 
+	// Used when more conditions have their own index. The first one still drives the query, so the
+	// order of the results does not change. If another one matches much fewer records, its ids are
+	// returned, and the filter rejects every other record before reading it.
+	protected NarrowByIndex(array indexed_query, array non_indexed_query, array index_to_use, len = 0) {
+		var driving = GetKeys(indexed_query);
+		if (length driving != 1)
+			return null;
+		var driving_name = driving[0];
+		var driving_value = indexed_query[driving_name];
+		var value_type = typeof driving_value;
+		if ((value_type != "string") && (value_type != "numeric"))
+			return null;
+
+		var[] candidates;
+		var keys = GetKeys(non_indexed_query);
+		for (var i = 0; i < length keys; i++) {
+			var key = keys[i];
+			if ((key) && (IsSet(index_to_use, key))) {
+				var wanted = non_indexed_query[key];
+				value_type = typeof wanted;
+				// not "10.00" or " 5": the filter matches them with numbers, the index does not
+				var usable = (value_type == "numeric");
+				if (value_type == "string") {
+					var number = value wanted;
+					usable = ((!TinQueryParser::IsNumberText(wanted)) || (("" + number) == wanted));
+				}
+				if (usable)
+					candidates[length candidates] = key;
+			}
+		}
+		if (!candidates)
+			return null;
+
+		// with a limit, the query may stop early, so don't spend much time here
+		var max_cap = 16384;
+		if (len > 0)
+			max_cap = 256;
+
+		for (var cap = 16; cap <= max_cap; cap *= 4) {
+			// the driving index matches just a few records, nothing to gain
+			var driven = _Index.IndexMatches(driving_name, driving_value, cap * 4);
+			if ((typeof driven != "array") || (length driven < cap * 4))
+				return null;
+
+			var best = null;
+			var has_best = false;
+			var best_count = cap;
+			for (i = 0; (i < length candidates) && (best_count > 0); i++) {
+				key = candidates[i];
+				var matches = _Index.IndexMatches(key, non_indexed_query[key], best_count);
+				if ((typeof matches == "array") && (length matches < best_count)) {
+					best = matches;
+					best_count = length matches;
+					has_best = true;
+				}
+			}
+			if (has_best) {
+				var[] allowed_ids;
+				// never empty, even when nothing matches
+				allowed_ids["-"] = true;
+				for (i = 0; i < length best; i++)
+					allowed_ids["" + best[i]] = true;
+				return allowed_ids;
+			}
+		}
+		return null;
+	}
+
 	Query(q = null, fields = null, descending = false, start = 0, len = 0, notify_one = null, notify_data = null, group_by = null) {
 		// if (time() - index_refresh_time > INDEX_REFRESH_TIMEOUT)
 		//	this.RefreshIndexes();
@@ -3658,12 +4591,12 @@ class BinFile extends File {
 		var index_to_use = new [];
 		var index_counts = new [];
 		var indexed_query = [ ];
-		var result2;
-		for (var i = 0; i < length indexes; i++) {
+				for (var i = 0; i < length indexes; i++) {
 			var index = indexes[i];
 			if (index) {
 				if (typeof index == "array") {
-					if (CompositeIndexQuery(index[1], q)) {
+					// only one composite index is used: the results of two would be merged, not intersected
+					if ((!indexed_query) && (CompositeIndexQuery(index[1], q))) {
 						var index_name = index[0];
 						if (index_name) {
 							_Index.Database = index_name;
@@ -3711,8 +4644,8 @@ class BinFile extends File {
 						filter_ids["" + fi] = fi;
 				}
 				if (length keys == 1) {
-					if (count)
-						return [length filter_ids];
+					if ((count) || (descending) || (start > 0) || (len > 0))
+						return this.QueryIds(filter_ids, count, descending, start, len, notify_one, notify_data, group_by);
 					return this.ById(filter_ids, null, false, null, notify_one, notify_data, group_by);
 				}
 			}
@@ -3726,7 +4659,8 @@ class BinFile extends File {
 				else
 					indexed_query[key] = q[key];
 			}
-			var ids = _Index._FetchMultiple(indexed_query, non_indexed_query, this.ScanFilter, this, descending, start, len);
+			var allowed_ids = this.NarrowByIndex(indexed_query, non_indexed_query, index_to_use, len);
+			var ids = _Index._FetchMultiple(indexed_query, non_indexed_query, this.ScanFilter, this, descending, start, len, allowed_ids);
 			if (ids) {
 				if ((count) && (!group_by))
 					return [length ids];
@@ -3765,14 +4699,15 @@ class BinFile extends File {
 				var notify_one = userdata[8];
 				var group_by = userdata[10];
 
+				if (userdata[0]) {
+					if (!this.ScanFilter(-1, -1, userdata, 0, o))
+						return false;
+				}
+				// the offset counts matching records only
 				if (start > 0) {
 					start--;
 					userdata[3] = start;
 					return false;
-				}
-				if (userdata[0]) {
-					if (!this.ScanFilter(-1, -1, userdata, 0, o))
-						return false;
 				}
 				if ((group_by) && (!count))
 					result = this.GroupKey(o, group_by, result, true);
@@ -3817,16 +4752,40 @@ class BinFile extends File {
 							return true;
 					}
 				}
-			}, userdata);
-			if ((result) && (descending)) {
-				result2 = new [];
-				var idx = length result - 1;
-				for (i = 0; i < length result; i++)
-					result2[idx--] = result[i];
-				result = result2;
-			}
+			}, userdata, descending);
 		}
 		return result;
+	}
+
+	// records given by id: the order is the one of the list (reversed for ORDER DESC), and only
+	// the existing records are counted by OFFSET, LIMIT and COUNT
+	protected QueryIds(ids, count, descending, start, len, notify_one, notify_data, group_by) {
+		var[] wanted;
+		var total = length ids;
+		for (var i = 0; i < total; i++) {
+			if (descending)
+				wanted[i] = ids[total - i - 1];
+			else
+				wanted[i] = ids[i];
+		}
+		var records = this.ById(wanted, null);
+		var[] selected;
+		var end = length records;
+		if ((len > 0) && (start + len < end))
+			end = start + len;
+		if (start < 0)
+			start = 0;
+		for (i = start; i < end; i++)
+			selected[length selected] = records[i]['$'];
+		if (count) {
+			if (!group_by)
+				return [length selected];
+			var groups = this.ById(selected, null, false, null, null, null, group_by);
+			for (i = 0; i < length groups; i++)
+				groups[i] = length groups[i];
+			return groups;
+		}
+		return this.ById(selected, null, false, null, notify_one, notify_data, group_by);
 	}
 
 	SafeQuery(q = null, fields = null, descending = false, start = 0, len = 0) {
@@ -3847,7 +4806,7 @@ class BinFile extends File {
 				this.Flush();
 				this.DataSync();
 			} catch (var exc) {
-				console.error(LOG_THIS, "FlushDB error: $exc");
+				console.error(LOG_THIS, "FlushDB error (collection ${this.name}): $exc");
 			}
 		}
 		if (flush_index) {
@@ -3881,6 +4840,8 @@ class BinFile extends File {
 
 	finalize() {
 		this.Reset();
+		if ((end_dirty) && (hFile))
+			this.Flush();
 		File::finalize();
 	}
 }
@@ -4124,14 +5085,14 @@ class FixedStorage extends BinFile {
 							if ((length wordcache[1] >= BM25_MAX_WORDCACHE) || (length wordcache[2] >= BM25_MAX_WORDCACHE))
 								bm25.dumpcache(null, wordcache[1], wordcache[2]);
 						} catch (var exc) {
-							console.error(LOG_THIS, "Error in bm25.update $exc");
+							console.error(LOG_THIS, "Error in bm25.update (collection ${this.name}): $exc");
 						}
 					} else {
 						bm25.SetIndexLock(2);
 						try {
 							bm25.update(bm25_document, id, changed_keys, graph, true, null, null, null, orig_id > 0);
 						} catch (exc) {
-							console.error(LOG_THIS, "Error in bm25.update $exc");
+							console.error(LOG_THIS, "Error in bm25.update (collection ${this.name}): $exc");
 						}
 						bm25.SetIndexLock(false);
 						if (exc)
@@ -4268,8 +5229,17 @@ class FixedStorage extends BinFile {
 		}
 	}
 
+	override DecodeRecord;
+	protected DecodeRecord(data) {
+		return variableunpack(data);
+	}
+
 	override Scan;
-	Scan(callback, var userdata = null) {
+	Scan(callback, var userdata = null, reversed = false) {
+		if (reversed) {
+			this.ScanReversed(callback, userdata, HEADER_SIZE + MAX_STRUCTURE_SIZE, record_size + 1);
+			return;
+		}
 		fseek(hFile, HEADER_SIZE + MAX_STRUCTURE_SIZE, SEEK_SET);
 		while (var obj = this.GetOne(var id, false)) {
 			var o = variableunpack(obj);
@@ -4324,7 +5294,7 @@ class FixedStorage extends BinFile {
 			if ((Indexes) && (update_index))
 				this.RemoveIndexes(variableunpack(obj), id);
 		} catch (var exc) {
-			console.error(LOG_THIS, "Exception: $exc");
+			console.error(LOG_THIS, "Exception (collection ${this.name}): $exc");
 			return false;
 		}
 

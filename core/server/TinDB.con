@@ -27,6 +27,8 @@ define TIN_SYNCPORT	2669
 define TIN_DEBUG	false
 define TIN_FORCESYNC	true
 define TIN_JOURNALING	true
+// seconds before the last logged write in which a write may still be unfinished
+define REPLAY_WINDOW	5
 define TIN_CLUSTER	false
 define TIN_CLUSTER_LOG	true
 define TIN_PING		false
@@ -177,6 +179,28 @@ pragma used
 	var notrig;
 	var w;
 	var version;
+
+	// " (collection database/name)" for the log, empty when q is not about a collection
+	static Where(q) {
+		if ((typeof q != "class") || (classof q != "Q") || (!q.c))
+			return "";
+		return " (collection ${q.d}/${q.c})";
+	}
+
+	// the same for the serialized job of a worker: a Q, or an array having it second
+	static WhereData(data) {
+		try {
+			var job = UnBinarizeObject(data);
+			if (typeof job == "array") {
+				if (length job < 2)
+					return "";
+				job = job[1];
+			}
+			return Q::Where(job);
+		} catch (var exc) {
+		}
+		return "";
+	}
 
 	MakeSafe() {
 		this.r = null;
@@ -359,12 +383,14 @@ class Journal {
 		var[] records;
 		var truncate_at = 0;
 		var hash_error = false;
+		var collection = "";
 		try {
 			if (f2.Open()) {
 				if (!f2.Seek(64))
 					throw "Error in seek: ${_errno()}";
 				do {
 					truncate_at = f2.Tell();
+					collection = "";
 					if (f2.Read(var buf, 27) != 27)
 						break;
 					var tell_offset = f2.Tell();
@@ -373,7 +399,6 @@ class Journal {
 					var collection_size = record[3];
 					if (record[0] >= newerthan) {
 						var buffer;
-						var collection;
 						if (f2.Read(buffer, record_size) != record_size) {
 							hash_error = true;
 							break;
@@ -404,7 +429,10 @@ class Journal {
 			} else
 				f2 = null;
 		} catch (var exc) {
-			console.error(LOG_THIS, "Error in journal read: $exc");
+			var where = "";
+			if (collection)
+				where = " (collection $collection)";
+			console.error(LOG_THIS, "Error in journal read$where: $exc");
 			if (f2)
 				f2.Close();
 		}
@@ -421,11 +449,14 @@ class Journal {
 		return i;
 	}
 
-	static Check(name, records) {
+	// records receives the last write of each collection, operations the last write of each record,
+	// newest the time of the last write of each collection
+	static Check(name, records, operations, newest) {
 		var f2 = new File("rb");
 		f2.Name = name;
 		var truncate_at = 0;
 		var hash_error = false;
+		var collection = "";
 		try {
 			if (f2.Open()) {
 				if (!f2.Seek(12))
@@ -439,6 +470,7 @@ class Journal {
 					throw "error in seek: ${_errno()}";
 				do {
 					truncate_at = f2.Tell();
+					collection = "";
 					if (f2.Read(buf, 27) != 27)
 						break;
 					var tell_offset = f2.Tell();
@@ -449,8 +481,11 @@ class Journal {
 					// insert or update
 					if ((record[0] >= newerthan) && ((flags == 1) || (flags == 2) || (flags == 3))) {
 						var buffer;
-						var collection;
 						if (f2.Read(buffer, record_size) != record_size) {
+							hash_error = true;
+							break;
+						}
+						if (f2.Read(collection, collection_size) != collection_size) {
 							hash_error = true;
 							break;
 						}
@@ -459,17 +494,21 @@ class Journal {
 							throw "hash failed";
 							break;
 						}
-						if (f2.Read(collection, collection_size) != collection_size) {
-							hash_error = true;
-							break;
-						}
 						var offset = record[1];
 						if (offset <= 0)
 							offset = -1;
 
 						var prec_record = records[collection];
 						var record_time = record[0];
-						if ((!prec_record) || (prec_record["time"] < record_time))
+						var op_key = "$collection\n$offset";
+						var prec_op = operations[op_key];
+						if ((!prec_op) || (prec_op["time"] <= record_time))
+							operations[op_key] = ["collection" => collection, '$' => offset, "time" => record_time, "flags" => flags, "data" => buffer];
+						if ((!IsSet(newest, collection)) || (newest[collection] < record_time))
+							newest[collection] = record_time;
+						// entry times have a resolution of one second, and a journal is written in order:
+						// within the same second the later entry is the current one
+						if ((!prec_record) || (prec_record["time"] <= record_time))
 							records[collection] = ['$' => offset, "time" => record_time, "flags" => flags, "data" => buffer];
 					} else {
 						var seek_size = record_size + collection_size;
@@ -481,13 +520,95 @@ class Journal {
 			} else
 				f2 = null;
 		} catch (var exc) {
-			console.error(LOG_THIS, "Error in journal read: $exc");
+			var where = "";
+			if (collection)
+				where = " (collection $collection)";
+			console.error(LOG_THIS, "Error in journal read$where: $exc");
 			if (f2)
 				f2.Close();
 		}
 		if (hash_error)
 			Journal::Truncate(name, truncate_at);
 		return records;
+	}
+
+	// is a running server using the journal?
+	static InUse(name) {
+		var lock = new File("ab");
+		lock.Name = name;
+		if (!lock.Open())
+			return true;
+		var is_free = LockFileBytes(lock.Handle, F_SETLK, 0, 0);
+		LockFileBytes(lock.Handle, F_UNLCK, 0, 0, SEEK_SET, F_UNLCK);
+		lock.Close();
+		return !is_free;
+	}
+
+	// An update writes over the old record, so a server killed while doing it leaves it half written.
+	// The journal holds the whole new record, which is written again.
+	static Replay(operations, newest) {
+		var[] collections;
+		for (var i = 0; i < length operations; i++) {
+			var op = operations[i];
+			if ((op) && (op["flags"] == 2) && (op['$'] > 0)) {
+				// only the last writes before the server stopped can be half done
+				if (op["time"] + REPLAY_WINDOW >= newest[op["collection"]]) {
+					var name = StrReplace(op["collection"], "\\", "/");
+					if (length StrSplit(name, "/") == 2) {
+						if (!IsSet(collections, name))
+							collections[name] = new [];
+						var list = collections[name];
+						list[length list] = op;
+					}
+				}
+			}
+		}
+		var names = GetKeys(collections);
+		for (i = 0; i < length collections; i++) {
+			name = names[i];
+			if ((!name) || (!FileExists(name)))
+				continue;
+			list = collections[name];
+			var[] restored;
+			restored = new [];
+			try {
+				// read before the collection is changed
+				var modified = _filelast_mod(name);
+				var t = new BinFile(name, "r+b", DEFAULT_MODULO_SIZE, false);
+				if (!t.Open())
+					throw "cannot open it, errno: ${_errno()}";
+				for (var j = 0; j < length list; j++) {
+					op = list[j];
+					var id = op['$'];
+					var state = t.Compare(id, op["data"]);
+					if (state <= 0)
+						continue;
+					if ((state == 2) && (modified > newest[op["collection"]] + REPLAY_WINDOW)) {
+						console.warn(LOG_THIS, "Logged update of record $id not applied, collection $name was written after it");
+						continue;
+					}
+					if (t.Restore(id, op["data"])) {
+						restored[length restored] = op;
+						console.warn(LOG_THIS, "Record $id of collection $name was not completely written, restored from the journal");
+					}
+				}
+				t.FlushDB(false);
+				t.Close();
+				if (restored) {
+					t = new BinFile(name, "r+b");
+					if (!t.Open())
+						throw "cannot open it, errno: ${_errno()}";
+					t.InvalidateAndRebuildIndexes();
+					for (j = 0; j < length restored; j++)
+						t.ReindexText(restored[j]['$'], restored[j]["data"]);
+					t.FlushDB();
+					t.Close();
+					console.info(LOG_THIS, "Collection $name: ${length restored} records restored, indexes rebuilt");
+				}
+			} catch (var exc) {
+				console.warn(LOG_THIS, "Cannot restore the records of collection $name: $exc");
+			}
+		}
 	}
 
 	static StripPadding(obj) {
@@ -503,16 +624,109 @@ class Journal {
 		return obj;
 	}
 
-	static CheckAll(prefix = "journal", var broken_collections = null) {
+	// rewrites a journal without the entries of the given collections
+	static Remove(name, collections) {
+		var lock = new File("ab");
+		lock.Name = name;
+		if (!lock.Open())
+			throw "cannot open $name, errno: ${_errno()}";
+		// every running storage worker keeps its own journal locked
+		var is_free = LockFileBytes(lock.Handle, F_SETLK, 0, 0);
+		// Always unlock: the lock is also recorded in the process, closing the file does not release it.
+		// The lock type must be given too, or the call waits for a write lock.
+		LockFileBytes(lock.Handle, F_UNLCK, 0, 0, SEEK_SET, F_UNLCK);
+		lock.Close();
+		if (!is_free)
+			throw "$name is in use by another process";
+
+		var f2 = new File("rb");
+		f2.Name = name;
+		var f3 = new File("wb");
+		f3.Name = name + ".clean";
+		var removed = 0;
+		try {
+			if (!f2.Open())
+				throw "cannot open $name, errno: ${_errno()}";
+			if (!f3.Open())
+				throw "cannot create ${f3.Name}, errno: ${_errno()}";
+			// the header is kept as it is, it holds the time from which entries are checked
+			if (f2.Read(var header, 64) != 64)
+				throw "invalid journal header in $name";
+			if (f3.Write(header) != length header)
+				throw "write error in ${f3.Name}, errno: ${_errno()}";
+			do {
+				if (f2.Read(var buf, 27) != 27)
+					break;
+				var record = unpack("U32U64U64U16U8U32", buf);
+				var size = record[2] + record[3];
+				var data = "";
+				if ((size) && (f2.Read(data, size) != size))
+					break;
+				var collection = StrReplace(SubStr(data, record[2]), "\\", "/");
+				if (IsSet(collections, collection)) {
+					removed++;
+				} else {
+					var entry = buf + data;
+					if (f3.Write(entry) != length entry)
+						throw "write error in ${f3.Name}, errno: ${_errno()}";
+				}
+			} while (true);
+			f2.Close();
+			f3.Flush();
+			f3.Sync();
+			f3.Close();
+
+			if (!removed) {
+				_unlink(f3.Name);
+			} else
+			if (rename(f3.Name, name)) {
+				_unlink(name);
+				if (rename(f3.Name, name))
+					throw "cannot rename ${f3.Name} to $name, errno: ${_errno()}";
+			}
+		} catch (var exc) {
+			try {
+				f2.Close();
+				f3.Close();
+			} catch (var exc4) {
+				// not opened
+			}
+			throw exc;
+		}
+		return removed;
+	}
+
+	// marks the unreadable records of a broken collection and rebuilds its indexes
+	static RepairCollection(name) {
+		try {
+			var t = new BinFile(name, "r+b");
+			if (!t.Open())
+				throw "cannot open it, errno: ${_errno()}";
+			var marked = t.Repair();
+			t.InvalidateAndRebuildIndexes();
+			t.FlushDB();
+			t.Close();
+			console.info(LOG_THIS, "Collection $name: $marked damaged records marked as invalid, indexes rebuilt");
+		} catch (var exc) {
+			console.warn(LOG_THIS, "Cannot repair collection $name: $exc");
+		}
+	}
+
+	static CheckAll(prefix = "journal", var broken_collections = null, skip_broken = false) {
+		var[] journals;
 		var i = 0;
 		var[] records;
+		var[] operations;
+		var[] newest;
 		broken_collections = new [];
 		do {
 			var fname = prefix + Journal::LeadingZero(i++);
 			if (!FileExists(fname))
 				break;
-			Journal::Check(fname, records);
+			Journal::Check(fname, records, operations, newest);
+			journals[length journals] = fname;
 		} while (true);
+		Journal::Replay(operations, newest);
 		var keys = GetKeys(records);
 		var db_is_ok = true;
 		for (i = 0; i < length keys; i++) {
@@ -575,13 +789,43 @@ class Journal {
 								}
 								console.info(LOG_THIS, "Object is OK");
 							} catch (var exc) {
-								console.error(LOG_THIS, "I/O Error: $exc");
-								return false;
+								console.error(LOG_THIS, "I/O Error (collection $db/$collection): $exc");
+								if (!skip_broken)
+									return false;
+								try {
+									t.Close();
+								} catch (var exc3) {
+									// Open failed, there is nothing to close
+								}
+								db_is_ok = false;
+								broken_collections[key] = key;
 							}
 						}
 					}
 				}
 			}
+		}
+		if ((!db_is_ok) && (skip_broken)) {
+			var names = GetKeys(broken_collections);
+			for (i = 0; i < length names; i++)
+				console.warn(LOG_THIS, "Broken collection ${names[i]}: removing its journal entries and continuing.");
+			var in_use = false;
+			for (i = 0; i < length journals; i++) {
+				try {
+					var removed = Journal::Remove(journals[i], broken_collections);
+					if (removed)
+						console.info(LOG_THIS, "Removed $removed entries from ${journals[i]}");
+				} catch (var exc2) {
+					console.error(LOG_THIS, "Cannot remove the entries of the broken collections from ${journals[i]}: $exc2");
+					in_use = true;
+				}
+			}
+			// with a running server (or a journal which cannot be written), leave the files alone
+			if (!in_use) {
+				for (i = 0; i < length names; i++)
+					Journal::RepairCollection(names[i]);
+			}
+			return true;
 		}
 		return db_is_ok;
 	}
@@ -745,7 +989,7 @@ class Journal {
 
 				var buffer = pack("U32U64U64U16U8U32", time(), offset, length op_bin, length collection, flags, Murmur(op_bin)) + op_bin + collection;
 				if (f.Write(buffer) != length buffer) {
-					console.error(LOG_THIS, "Error writing to log file '${f.Name}', errno: ${_errno()}");
+					console.error(LOG_THIS, "Error writing to log file '${f.Name}' (collection $collection), errno: ${_errno()}");
 					return false;
 				}
 				if (microseconds() - last_sync >= LOG_SYNC_US) {
@@ -759,7 +1003,7 @@ class Journal {
 						Clean(now - LOG_CLEAN_TIMEOUT);
 				}
 			} catch (var exc) {
-				console.error(LOG_THIS, "Log error: $exc");
+				console.error(LOG_THIS, "Log error (collection $collection): $exc");
 				return false;
 			}
 			return true;
@@ -1360,7 +1604,7 @@ pragma used
 					} catch (exc) {
 						r.e = ERR_IO;
 						r.et = ERR_IO_S;
-						console.error(LOG_THIS, "Exception: $exc");
+						console.error(LOG_THIS, "Exception${Q::Where(obj)}: $exc");
 					}
 					if ((!obj.io) || (obj.io != current_worker))
 						r.Send(sock, obj.io);
@@ -1385,7 +1629,7 @@ pragma used
 					} catch (exc) {
 						r.e = ERR_IO;
 						r.et = ERR_IO_S;
-						console.error(LOG_THIS, "Exception: $exc");
+						console.error(LOG_THIS, "Exception${Q::Where(obj)}: $exc");
 					}
 					if ((!obj.io) || (obj.io != current_worker))
 						r.Send(sock, obj.io);
@@ -1580,7 +1824,7 @@ pragma used
 					}
 				} catch (var exc) {
 					t.ReleaseLock();
-					console.error(LOG_THIS, "Exception: $exc");
+					console.error(LOG_THIS, "Exception (collection sys/users): $exc");
 				}
 			}
 			if (!ctx.auth) {
@@ -1841,6 +2085,7 @@ pragma used
 	var machineid;
 	var globaludf;
 	var workercache;
+	var current_job;
 
 	GetDelegate(dbobject, db, name, var objects, var members, r = null) {
 		var arr = StrSplit(name, ".");
@@ -1881,7 +2126,7 @@ pragma used
 				try {
 					db.Flush(flush_index);
 				} catch (var exc) {
-					console.error(LOG_THIS, "Flush error: $exc");
+					console.error(LOG_THIS, "Flush error (database ${db.Use}): $exc");
 				}
 			}
 		}
@@ -2219,8 +2464,13 @@ pragma used
 		echo "\n";
 	}
 
-	protected jstrycatch(data) {
-		return "try { " + data + " } catch (__jsexc) { print(__jsexc); }";
+	protected jstrycatch(data, where = "") {
+		var prefix = "";
+		if (where) {
+			where = StrReplace(StrReplace(where, "\\", "\\\\"), "\"", "\\\"");
+			prefix = "\"JS error$where: \" + ";
+		}
+		return "try { " + data + " } catch (__jsexc) { print(${prefix}__jsexc); }";
 	}
 
 	SetJSContext(db, js, skip_code = false) {
@@ -2304,7 +2554,7 @@ pragma used
 			js.UserData[0]++;
 			js.variable("self", o);
 			js.timeout(TRIGGER_TIMEOUT_S);
-			var new_o = js.script(jstrycatch(code));
+			var new_o = js.script(jstrycatch(code, Q::Where(current_job)));
 			js.gc();
 			if ((allow_modify) && (new_o)) {
 				if (typeof new_o == "array") {
@@ -2433,7 +2683,7 @@ pragma used
 				f.Close();
 				return written;
 			} catch (var exc) {
-				console.error(LOG_THIS, "Error writing to file $filename: $exc");
+				console.error(LOG_THIS, "Error writing to file $filename (collection $db/$collection): $exc");
 				return -1;
 			}
 		} 
@@ -2468,7 +2718,7 @@ pragma used
 						}
 						f.Close();
 					} catch (var exc) {
-						console.error(LOG_THIS, "Error reading file $filename: $exc");
+						console.error(LOG_THIS, "Error reading file $filename (collection $db/$collection): $exc");
 					}
 				}
 			}
@@ -2477,6 +2727,52 @@ pragma used
 			data["buffer"] = "";
 		}
 		return data;
+	}
+
+	// a number is not a field name of a list, and there is no update by position
+	static IsListPosition(node, name) {
+		if ((length node == 0) || (IsSet(node, name)) || (("" + (value name)) != name))
+			return false;
+		var keys = GetKeys(node);
+		var first = keys[0];
+		return (typeof first != "string") || (first == "");
+	}
+
+	// "a.b.c" in UPDATE ... SET: top_value becomes a copy of the field a (sharing
+	// nothing with the record) and holder the array in it which has c.
+	// False when a or a.b has a value which is not an array, or a number is used on a list.
+	static CopyPath(o, path, var top_value, var holder) {
+		var last = length path - 1;
+		for (var i = 0; i <= last; i++) {
+			if (!path[i])
+				return false;
+		}
+		var top = path[0];
+		top_value = null;
+		if (IsSet(o, top)) {
+			var current = o[top];
+			if (typeof current != "array")
+				return false;
+			top_value = UnBinarizeObject(BinarizeObject(current));
+		}
+		if (typeof top_value != "array")
+			top_value = new [];
+		var node = top_value;
+		for (i = 1; i < last; i++) {
+			var name = path[i];
+			if (StorageWorker::IsListPosition(node, name))
+				return false;
+			if (!IsSet(node, name))
+				node[name] = new [];
+			var child = node[name];
+			if (typeof child != "array")
+				return false;
+			node = child;
+		}
+		if (StorageWorker::IsListPosition(node, path[last]))
+			return false;
+		holder = node;
+		return true;
 	}
 
 	static CopyKeys(self, new_vals) {
@@ -2580,6 +2876,7 @@ pragma used
 			if (obj.x)
 				priority = obj.x["priority"];
 		}
+		current_job = obj;
 		if ((obj) && (obj.d)) {
 			try {
 				var db = EnsureDB(obj);
@@ -2709,7 +3006,7 @@ pragma used
 					// 					try {
 					// 						r.p['$trigger'] = deleg(t, items);
 					// 					} catch (var deleg_exception) {
-					// 						console.warn(LOG_THIS, "Uncaught delegate exception: $deleg_exception");
+					// 						console.warn(LOG_THIS, "Uncaught delegate exception${Q::Where(obj)}: $deleg_exception");
 					// 					}
 					// 				}
 					// 			}
@@ -2769,7 +3066,7 @@ pragma used
 
 												var id2 = t.Store(o);
 											} catch (var store_exc) {
-												console.error(LOG_THIS, "Store error: $store_exc");
+												console.error(LOG_THIS, "Store error${Q::Where(obj)}: $store_exc");
 												r.e = ERR_INTERNAL;
 												r.et = store_exc;
 												break;
@@ -2795,7 +3092,7 @@ pragma used
 														try {
 															deleg(t, o);
 														} catch (deleg_exception) {
-															console.warn(LOG_THIS, "Uncaught delegate exception: $deleg_exception");
+															console.warn(LOG_THIS, "Uncaught delegate exception${Q::Where(obj)}: $deleg_exception");
 														}
 													}
 												}
@@ -2866,7 +3163,7 @@ pragma used
 													try {
 														r.p['$trigger'] = deleg(t, obj.p);
 													} catch (deleg_exception) {
-														console.warn(LOG_THIS, "Uncaught delegate exception: $deleg_exception");
+														console.warn(LOG_THIS, "Uncaught delegate exception${Q::Where(obj)}: $deleg_exception");
 													}
 												}
 											}
@@ -2909,7 +3206,7 @@ pragma used
 													try {
 														r.p['$trigger'] = deleg(t, obj.p);
 													} catch (deleg_exception) {
-														console.warn(LOG_THIS, "Uncaught delegate exception: $deleg_exception");
+														console.warn(LOG_THIS, "Uncaught delegate exception${Q::Where(obj)}: $deleg_exception");
 													}
 												}
 											}
@@ -3012,7 +3309,23 @@ pragma used
 											var k = keys[i];
 											if ((k) && (k != '$')) {
 												var val = vals[k];
-												var o_k = o[k];
+												// "a.b" is the field b of a, changed in a copy of a, so
+												// that the indexes on a and a.b still see the old value
+												var target = o;
+												var name = k;
+												var top = k;
+												var top_value = null;
+												var nested = (Pos(k, ".") > 0);
+												if (nested) {
+													var path = StrSplit(k, ".");
+													if (!this.CopyPath(o, path, top_value, var holder))
+														continue;
+													top = path[0];
+													name = path[length path - 1];
+													target = holder;
+												}
+												var exists = IsSet(target, name);
+												var o_k = target[name];
 												if ((!val) && (k == '$oid')) {
 													// do not update oid for objects that already have an oid
 													if (o_k)
@@ -3041,12 +3354,29 @@ pragma used
 													}
 												}
 
-												if ((typeof o_k != typeof val) || (o_k != val)) {
-													old_changed[k] = o_k;
-													o[k] = val;
-													changed[k] = val;
+												if ((typeof o_k != typeof val) || (o_k != val) || (!exists)) {
+													// only the first change of a field keeps its old value
+													if (!IsSet(old_changed, top)) {
+														if (nested) {
+															var top_old = null;
+															if (IsSet(o, top))
+																top_old = o[top];
+															old_changed[top] = top_old;
+														} else
+															old_changed[top] = o_k;
+													}
+													if (nested) {
+														target[name] = val;
+														o[top] = top_value;
+														changed[top] = top_value;
+														old_values[top] = old_changed[top];
+													} else {
+														o[k] = val;
+														changed[k] = val;
+													}
 												}
-												old_values[k] = o_k;
+												if (!nested)
+													old_values[k] = o_k;
 											}
 										}
 										if (changed) {
@@ -3106,7 +3436,7 @@ pragma used
 													if (deleg)
 														deleg(t, o);
 												} catch (var exc) {
-													console.warn(LOG_THIS, "Error in update: $exc");
+													console.warn(LOG_THIS, "Error in update${Q::Where(obj)}: $exc");
 												}
 												t.Seek(filepos);
 											}
@@ -3219,7 +3549,7 @@ pragma used
 										if (deleg)
 											deleg(t, o);
 									} catch (var exc) {
-										console.warn(LOG_THIS, "Error in delete: $exc");
+										console.warn(LOG_THIS, "Error in delete${Q::Where(current_job)}: $exc");
 									}
 									t.Seek(filepos);
 								}
@@ -3427,7 +3757,7 @@ pragma used
 											else
 												r.p = member();
 										} catch (deleg_exception) {
-											console.warn(LOG_THIS, "Uncaught delegate exception: $deleg_exception");
+											console.warn(LOG_THIS, "Uncaught delegate exception${Q::Where(obj)}: $deleg_exception");
 										}
 									} else {
 										r.e = ERR_IN_CODE;
@@ -3507,7 +3837,7 @@ pragma used
 									RemoveCollectionFS(obj.d, obj.c);
 									db.Reset();
 								} catch (var exc_drop) {
-									console.error(LOG_THIS, "Remove error: $exc_drop");
+									console.error(LOG_THIS, "Remove error${Q::Where(obj)}: $exc_drop");
 									r.e = ERR_COLLECTION;
 									r.et = ERR_COLLECTION_S;
 								}
@@ -3695,7 +4025,7 @@ pragma used
 				try {
 					Execute(UnBinarizeObject(data[i]));
 				} catch (var exc) {
-					console.error(LOG_THIS, "Storage worker exception: $exc");
+					console.error(LOG_THIS, "Storage worker exception${Q::WhereData(data[i])}: $exc");
 				}
 				if ((non_flushed_writes) && ((non_flushed_writes > BUSY_FSYNC_LIMIT) || ((time() - last_flush) >= BUSY_FSYNC_TIMEOUT)))
 					this.Flush();
@@ -4000,7 +4330,10 @@ class QueryAggregator {
 							Execute(data[i]);
 					}
 				} catch (var exc) {
-					console.error(LOG_THIS, "Storage worker exception: $exc");
+					var where = "";
+					if ((data) && (i < length data))
+						where = Q::WhereData(data[i]);
+					console.error(LOG_THIS, "Storage worker exception$where: $exc");
 				}
 				data = null;
 			}
@@ -4680,7 +5013,7 @@ class QuerySyncWorker {
 								NotifyNeighbours(data_i);
 						}
 					} catch (var exc) {
-						console.error(LOG_THIS, "SyncWorker: $exc");
+						console.error(LOG_THIS, "SyncWorker${Q::WhereData(data[i])}: $exc");
 					}
 					this.PollSockets();
 				}
@@ -4783,8 +5116,34 @@ class TinDB {
 			AddWorkerData(all_storage_workers[i], storage_bin);
 	}
 
-	static Check() {
-		return Journal::CheckAll("journal");
+	// Locks the database directory for the life of the returned file. The lock is released by the
+	// system when the server stops, however it stops.
+	static LockDatabase() {
+		var lock = new File("ab");
+		lock.Name = "tindb.lock";
+		if (!lock.Open()) {
+			console.error(LOG_THIS, "Cannot open ${lock.Name}, errno: ${_errno()}");
+			return null;
+		}
+		var is_free = LockFileBytes(lock.Handle, F_SETLK, 0, 0);
+		// a server without this lock has its journals locked
+		var i = 0;
+		while (is_free) {
+			var fname = "journal" + Journal::LeadingZero(i++);
+			if (!FileExists(fname))
+				break;
+			is_free = !Journal::InUse(fname);
+		}
+		if (!is_free) {
+			console.error(LOG_THIS, "The database is used by another TinDB server");
+			lock.Close();
+			return null;
+		}
+		return lock;
+	}
+
+	static Check(skip_broken = false, var broken_collections = null) {
+		return Journal::CheckAll("journal", broken_collections, skip_broken);
 	}
 
 	static InitializeDatabases() {
@@ -4884,12 +5243,24 @@ class Main {
 			console.critical(LOG_THIS, "Error initializing DB engine: cannot chdir to '$root'");
 			return -1;
 		}
+		// collections which fail the check don't stop the server, [TinDB] SkipBroken=0 to refuse to start
+		var skip_broken = value IniGet(ini_file, "TinDB", "SkipBroken", "1");
+		var broken = new [];
+		// one server for a database directory. The file stays open while the server runs
+		var database_lock = TinDB::LockDatabase();
+		if (!database_lock) {
+			console.critical(LOG_THIS, "Cannot use the database in '$root'");
+			return -1;
+		}
 		console.info(LOG_THIS, "Performing database check ...");
-		if (!TinDB::Check()) {
+		if (!TinDB::Check(skip_broken, broken)) {
 			console.critical(LOG_THIS, "Database seems to be corrupted");
 			return -1;
 		}
-		console.info(LOG_THIS, "Done, database seems to be OK");
+		if (broken)
+			console.warn(LOG_THIS, "Done, ${length broken} broken collection(s) skipped");
+		else
+			console.info(LOG_THIS, "Done, database seems to be OK");
 		TinDB::InitializeDatabases();
 		var db = new TinDB(machineid);
 		console.info(LOG_THIS, "Listening");
