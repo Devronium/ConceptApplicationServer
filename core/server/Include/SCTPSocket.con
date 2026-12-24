@@ -44,7 +44,7 @@ class SCTPSocket {
 		if (typeof host == "array")
 			return !SCTPConnectx(Socket, host, assoc_id, port, _ipv6);
 
-		return !SocketConnect(Socket, host, port, _ipv6);
+		return !SocketConnect(Socket, host, port);
 	}
 	
 	public function Listen(port, max_connections=0x100, interface="") {

@@ -1124,6 +1124,22 @@ CONCEPT_DLL_API CONCEPT_SocketConnect CONCEPT_API_PARAMETERS {
     int family = AF_INET;
     unsigned int timeout = 0;
 
+    // connect with the address family of the socket, so that IPv6 sockets work too
+    if (nPort >= 0) {
+#ifdef _WIN32
+        WSAPROTOCOL_INFOA info;
+        int info_len = sizeof(info);
+        if ((!getsockopt((int)sock, SOL_SOCKET, SO_PROTOCOL_INFOA, (char *)&info, &info_len)) && (info.iAddressFamily == AF_INET6))
+            family = AF_INET6;
+#else
+        struct sockaddr_storage local_address;
+        socklen_t address_len = sizeof(local_address);
+        memset(&local_address, 0, sizeof(local_address));
+        if ((!getsockname((int)sock, (struct sockaddr *)&local_address, &address_len)) && (local_address.ss_family == AF_INET6))
+            family = AF_INET6;
+#endif
+    }
+
     if (PARAMETERS_COUNT > 3) {
         NUMBER timeout_ref = 0;
         GET_CHECK_NUMBER(3, timeout_ref, "SocketCreate: parameter 4 should be a number");
