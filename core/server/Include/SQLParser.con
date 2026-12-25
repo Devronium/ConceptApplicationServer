@@ -853,7 +853,7 @@ class SQLParser {
 								}
 								join_ref[join_with] = join_now;
 								if (target_join) {
-									last_join[length last_join] = join_now;
+									target_join[length target_join] = join_now;
 								} else {
 									join[length join] = join_now;
 									last_join = join_now;

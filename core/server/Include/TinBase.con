@@ -57,36 +57,38 @@ class TinBase {
 
 		var gen_name = "$db/$name.gen";
 
-		var hFile = fopen(gen_name, "r+");
-		if (!hFile) {
-			WriteFile("1", gen_name);
-			hFile = fopen(gen_name, "r+");
-		}
-		if (!hFile)
-			throw "Error creating or opening data for generator '$name'";
-
-		var err = false;
+		increment = value increment;
+		var err = "";
 		var gen_value;
 		TinBase::Lock("g:$name", true);
-		fread(var fdata, 1, 0xFF, hFile);
-		if (fdata) {
-			var data = value fdata;
-			if (!data)
-				data = 1;
-			gen_value = data;
-			data += increment;
-			fseek(hFile, 0, SEEK_SET);
-			ftruncate(hFile, 0);
-			fdata = "" + data;
-			if (fwrite(fdata, 1, length fdata, hFile) != length fdata)
-				err = true;
-		} else
-			err = true;
-		fclose(hFile);
+		try {
+			gen_value = 1;
+			if (FileExists(gen_name)) {
+				var data = trim(ReadFile(gen_name));
+				// the last value is lost (server stopped while writing it, in older versions). Starting again
+				// from 1 would give values which are already used
+				if (!data)
+					throw "$gen_name is empty: write in it the next value of the sequence";
+				gen_value = value data;
+			}
+			// written in another file and renamed, so there is a whole value at every moment
+			var next_value = "" + (gen_value + increment);
+			var tmp_name = gen_name + ".tmp";
+			if (!WriteFile(next_value, tmp_name))
+				throw "cannot write $tmp_name, errno: ${_errno()}";
+			if (rename(tmp_name, gen_name)) {
+				// Windows does not replace an existing file
+				_unlink(gen_name);
+				if (rename(tmp_name, gen_name))
+					throw "cannot rename $tmp_name, errno: ${_errno()}";
+			}
+		} catch (var exc) {
+			err = "" + exc;
+		}
 		TinBase::Unlock("g:$name", true);
 
 		if (err)
-			throw "I/O error for generator '$name'";
+			throw "I/O error for generator '$name': $err";
 
 		return gen_value;
 	}
