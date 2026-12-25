@@ -13,6 +13,8 @@ import standard.net.firewall
 define READ_BUFFER_SIZE		16384
 define FAST_READ_FILE		8192
 define MAX_HEADER_SIZE		8192
+// HTTP/1: maximum size of the request headers, they can come in many packets
+define MAX_REQUEST_HEADERS	0x10000
 
 define DEFAULT_HTTP1_HEADERS	"Date: ${__utc_string()} GMT\r\nServer: cas\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nX-XSS-Protection: 1; mode=block\r\n"
 define DEFAULT_HTTP2_HEADERS	[":status" => "200", "date" => "${__utc_string()} GMT", "server" => "cas", "x-content-type-options" => "nosniff", "x-frame-options" => "SAMEORIGIN", "x-xss-protection" => "1; mode=block"]
@@ -31,6 +33,15 @@ class SocketContainer {
 	var Socket;
 	var file;
 	var tls;
+	// HTTP/1: beginning of a request, until all its headers are here
+	var pending = "";
+	// HTTP/1: rest of the body of a request that was already answered (-1 = unknown, the connection will be closed)
+	var skip = 0;
+	var deadline = 0;
+	// HTTP/1: HEAD request, the answer has only the headers
+	var head_only = false;
+	// HTTP/1: the client wants the connection closed after the answer
+	var close_after = false;
 
 	SocketContainer(Socket) {
 		this.Socket = Socket;
@@ -222,13 +233,40 @@ class H2Server {
 			socket.file = null;
 		}
 		loop.onWrite(null);
+		// everything was sent
+		if ((socket.close_after) && (!socket.skip))
+			return true;
+	}
+
+	// Called after an answer. Returns true if the connection must be closed now
+	protected __answered(socket, loop) {
+		if (!socket.close_after)
+			return false;
+		// already closed (firewall)
+		if (socket.Socket.Socket <= 0)
+			return true;
+		// closed by __writeconsume when all is sent
+		if (socket.file)
+			return false;
+		if ((socket.tls) && (socket.Socket.GetTLSWritePending())) {
+			loop.onWrite(this.__writeconsume);
+			return false;
+		}
+		// closing with the rest of the body unread can destroy the answer before the client reads it
+		return (!socket.skip);
 	}
 
 	protected __error(socket, code, text, method = "", filename = "") {
 		var page = ReadFile(this.CommonRoot + "/errors/$code.html");
 		if (!page)
 			page = text;
-		this.__socket_fast_write(socket, "HTTP/1.1 $code $text\r\nContent-Length: ${length page}\r\n\r\n$page");
+		var connection = "";
+		if (socket.close_after)
+			connection = "Connection: close\r\n";
+		var response = "HTTP/1.1 $code $text\r\nContent-Length: ${length page}\r\n$connection\r\n";
+		if (!socket.head_only)
+			response += page;
+		this.__socket_fast_write(socket, response);
 
 		var info = socket.Socket.Info;
 		if (this.UseFirewall) {
@@ -238,6 +276,8 @@ class H2Server {
 				if (this.LogHTTPErrors)
 					console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: firewall blocked");
 				try {
+					// it must leave the poll before it is closed
+					loop.detach();
 					socket.Socket.Close(true);
 				} catch (var exc) {
 					// nothing
@@ -253,37 +293,42 @@ class H2Server {
 		var page = ReadFile(this.CommonRoot + "/errors/$code.html");
 		if (!page)
 			page = text;
-		stream.Response(h2, [
-			":status" => "$code",
-			"server" => "cas",
-			"content-type" => "text/html"
-		]);
-		stream.Write(h2, page, true);
+		if (stream.Headers[":method"] == "HEAD") {
+			stream.Response(h2, [
+				":status" => "$code",
+				"server" => "cas",
+				"content-type" => "text/html"
+			], true);
+		} else {
+			stream.Response(h2, [
+				":status" => "$code",
+				"server" => "cas",
+				"content-type" => "text/html"
+			]);
+			stream.Write(h2, page, true);
+		}
 
 		var info = h2.Socket.Info;
+		if (this.LogHTTPErrors)
+			console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: $code $text");
+
 		if (this.UseFirewall) {
 			firewall_light_block(info[0]);
 			firewall_heavy_block(info[0]);
 			if (firewall_is_blocked(info[0])) {
-				try {
-					if (this.LogHTTPErrors)
-						console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: firewall blocked");
-					h2.Socket.Close(true);
-				} catch (var exc) {
-					// nothing
-				}
+				if (this.LogHTTPErrors)
+					console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: firewall blocked");
+				// closed by the event loop, after it leaves the poll and the other requests of the connection are stopped
+				throw "firewall blocked";
 			}
 		}
-
-		if (this.LogHTTPErrors)
-			console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: $code $text");
 	}
 
 	protected __options_h2(h2, stream, code, text, method = "", filename = "") {
 		stream.Response(h2, [
 			":status" => "$code",
 			"server" => "cas",
-			"allow" => "GET, POST",
+			"allow" => "GET, HEAD, POST",
 			"access-control-allow-origin" => "*",
 			"access-control-allow-headers" => "*"
 		]);
@@ -303,49 +348,75 @@ class H2Server {
 		return utc_string;
 	}
 
-	protected __parse_range(range) {
-		var[] parsed;
-		if (!range)
-			return parsed;
-		range = StrSplit(range, "=")[1];
-		if (!range)
-			return parsed;
-
-		range = StrSplit(range, ",")[0];
-		if (!range)
-			return parsed;
-
-		parsed = StrNumberSplit(range, "-");
-		return parsed;
+	// Returns [first, last], [-1, -1] if no part of the file is asked, or null if the header is not valid (it is ignored)
+	static __parse_range(range, size) {
+		range = trim("" + range);
+		if (ToLower(SubStr(range, 0, 6)) != "bytes=")
+			return null;
+		// only the first range
+		range = trim(StrSplit(SubStr(range, 6), ",")[0]);
+		var pos = Pos(range, "-");
+		if (pos <= 0)
+			return null;
+		var first = trim(SubStr(range, 0, pos - 1));
+		var last = trim(SubStr(range, pos));
+		var digits = first + last;
+		if (!digits)
+			return null;
+		for (var i = 0; i < length digits; i++) {
+			if (Pos("0123456789", digits[i]) <= 0)
+				return null;
+		}
+		var range_start;
+		var range_end = size - 1;
+		if (length first) {
+			range_start = value first;
+			if (length last) {
+				if (value last < range_start)
+					return null;
+				if (value last < range_end)
+					range_end = value last;
+			}
+		} else {
+			// "-500": the last 500 bytes
+			range_start = size - value last;
+			if (range_start < 0)
+				range_start = 0;
+		}
+		if (range_start >= size)
+			return [-1, -1];
+		return [range_start, range_end];
 	}
 
 	protected __check_range_h2(stream, headers, response_headers, var file) {
 		// range support
 		response_headers["accept-ranges"] = "bytes";
-		var range = headers["range"];
-		if (range) {
-			range = __parse_range(range);
-			var range_start = range[0];
-			var range_end = range[1];
-			if (!range_end)
-				range_end = file.Size - 1;
-			if ((range_start >= file.Size) || (range_end >= file.Size) || (range_start < 0) || (range_end < 0) || (range_start > range_end) || (!file.Seek(range_start))) {
-				response_headers[":status"] = 416;
-				file.Close();
-				file = null;
-				response_headers["content-length"] = 0;
-			} else {
-				response_headers[":status"] = 206;
-				response_headers["content-length"] = range_end - range_start + 1;
-				response_headers["content-range"] = "bytes $range_start-$range_end/${file.Size}";
-				stream.ResponseFileLimit = range_end + 1;
-			}
-			return true;
+		if ((!headers["range"]) || (headers[":method"] == "HEAD"))
+			return false;
+		// the client has a part of an older file
+		if ((headers["if-range"]) && (headers["if-range"] != response_headers["last-modified"]))
+			return false;
+		var range = H2Server::__parse_range(headers["range"], file.Size);
+		if (!range)
+			return false;
+		var range_start = range[0];
+		var range_end = range[1];
+		if ((range_start < 0) || (!file.Seek(range_start))) {
+			response_headers[":status"] = 416;
+			response_headers["content-range"] = "bytes */${file.Size}";
+			file.Close();
+			file = null;
+			response_headers["content-length"] = 0;
+		} else {
+			response_headers[":status"] = 206;
+			response_headers["content-length"] = range_end - range_start + 1;
+			response_headers["content-range"] = "bytes $range_start-$range_end/${file.Size}";
+			stream.ResponseFileLimit = range_end + 1;
 		}
-		return false;
+		return true;
 	}
 
-	protected __create_headers(filename, header) {
+	protected __create_headers(filename, close_after) {
 		var ext = Ext(filename);
 		var content_type = "";
 		var response_headers = "";
@@ -357,12 +428,10 @@ class H2Server {
 		response_headers += DEFAULT_HTTP1_HEADERS;
 		if (max_age)
 			response_headers += "Cache-Control: max-age=${max_age}\r\n";
-		var keep_alive = true;
-		var connection_ka = header["connection"];
-		if ((connection_ka) && (connection_ka == "close"))
-			keep_alive = false;
-		if (keep_alive)
+		if (!close_after)
 			response_headers += "Connection: keep-alive\r\nKeep-Alive: timeout=${timeout}\r\n";
+		else
+			response_headers += "Connection: close\r\n";
 		return response_headers;
 	}
 
@@ -387,9 +456,14 @@ class H2Server {
 
 	protected __consume_tls_established(socket, loop) {
 		try {
-			var buf = socket.Socket.Read(MAX_HEADER_SIZE);
-			if (buf)
-				return this.__consume_buffer(buf, socket, loop);
+			do {
+				var buf = socket.Socket.Read(MAX_HEADER_SIZE);
+				if (!buf)
+					return;
+				if (this.__consume_buffer(buf, socket, loop))
+					return true;
+				// what the TLS layer already has is not signaled by poll anymore
+			} while (((socket.pending) || (socket.skip)) && (socket.Socket.GetHasTLSData()));
 		} catch (var exc) {
 			// console.log(LOG_THIS, exc);
 			return true;
@@ -399,6 +473,10 @@ class H2Server {
 	protected __h2_fast_write(h2, stream, headers, data, close_stream = true) {
 		if (data)  {
 			headers["content-length"] = length data;
+			if (stream.Headers[":method"] == "HEAD") {
+				stream.Response(h2, headers, true);
+				return;
+			}
 			stream.Response(h2, headers);
 			stream.Write(h2, data, true);
 		} else {
@@ -442,6 +520,7 @@ class H2Server {
 		var path = header[":path"];
 		switch (method) {
 			case "GET":
+			case "HEAD":
 			case "POST":
 			case "PUT":
 				break;
@@ -490,7 +569,7 @@ class H2Server {
 		if ((size >= 0) || (data)) {
 			var last_modified = formatdate(stat_arr["st_mtime"] * 1000, "%a, %d %b %Y %H:%M:%S") + " GMT";
 			var cache_control = header["cache-control"];
-			if ((cache_control) && (cache_control != "no-cache")) {
+			if ((!data) && ((!cache_control) || (cache_control != "no-cache"))) {
 				var if_modified_since = header["if-modified-since"];
 				if ((if_modified_since) && (last_modified == if_modified_since)) {
 					response_headers[":status"] = "304";
@@ -520,6 +599,11 @@ class H2Server {
 			} else
 			if (response_headers[":status"] == 416) {
 				// no body: end the stream here, or the client waits forever
+				stream.Response(h2, response_headers, true);
+				return;
+			}
+			if (method == "HEAD") {
+				file.Close();
 				stream.Response(h2, response_headers, true);
 				return;
 			}
@@ -644,7 +728,10 @@ class H2Server {
 						host += ":$TLSPort";
 				}
 			}
-			__socket_fast_write(socket, "HTTP/1.1 301 Moved Permanently\r\nLocation: $proto://$host$redirect$query\r\nContent-Length: 0\r\n\r\n");
+			var connection = "";
+			if (socket.close_after)
+				connection = "Connection: close\r\n";
+			__socket_fast_write(socket, "HTTP/1.1 301 Moved Permanently\r\nLocation: $proto://$host$redirect$query\r\nContent-Length: 0\r\n$connection\r\n");
 			return false;
 		}
 		return true;
@@ -652,34 +739,81 @@ class H2Server {
 
 	protected __consume_buffer(var buf, socket, loop) {
 		if (buf) {
-			var filename = this.parseRequest(buf, var header, var offset);
+			if (socket.skip) {
+				if (socket.skip < 0)
+					return (time() > socket.deadline);
+				if ((length buf <= socket.skip) || (socket.close_after)) {
+					socket.skip -= length buf;
+					if (socket.skip < 0)
+						socket.skip = 0;
+					return this.__answered(socket, loop);
+				}
+				buf = SubStr(buf, socket.skip);
+				socket.skip = 0;
+			}
+			if (socket.pending) {
+				buf = socket.pending + buf;
+				socket.pending = "";
+			}
+			var header = http_parse_header(buf, var offset);
+			if (offset == -2) {
+				// the headers are not complete
+				if (!socket.deadline)
+					socket.deadline = time() + timeout;
+				if (length buf >= MAX_REQUEST_HEADERS) {
+					__socket_fast_write(socket, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+					return true;
+				}
+				if (time() > socket.deadline)
+					return true;
+				socket.pending = buf;
+				return;
+			}
+			socket.deadline = 0;
+			socket.head_only = false;
 			if (!header) {
 				__error(socket, 400, "Bad Request");
 				return true;
 			}
+			// If the request is answered here, its body must not be read as another request
+			if ((header["transfer-encoding"]) || (header["expect"])) {
+				socket.skip = -1;
+				socket.deadline = time() + timeout;
+				socket.close_after = true;
+			} else {
+				var connection = ToLower("" + header["connection"]);
+				if ((Pos(connection, "close") > 0) || ((header[":version"] == 0x10) && (Pos(connection, "keep-alive") <= 0)))
+					socket.close_after = true;
+				var body_size = value header["content-length"];
+				if (body_size > length buf - offset)
+					socket.skip = body_size - (length buf - offset);
+			}
+			var filename = this.parseFilename(header[":path"], header);
 			if ((!socket.tls) && (this.TLSOnly))
-				return __redirect(socket, header, false);
+				return ((__redirect(socket, header, false)) || (__answered(socket, loop)));
 			var method = header[":method"];
+			socket.head_only = (method == "HEAD");
 			switch (method) {
 				case "GET":
+				case "HEAD":
 				case "PUT":
 				case "POST":
 					break;
 				default:
 					__error(socket, 405, "Method Not Allowed", method, header[":path"]);
-					return;
+					return __answered(socket, loop);
 			}
 			if (_stat(filename, var stat_arr)) {
 				__error(socket, 404, "Not Found", method, header[":path"]);
-				return;
+				return __answered(socket, loop);
 			}
 			if (stat_arr["st_mode"] & S_IFDIR)
-				return __redirect(socket, header);
+				return ((__redirect(socket, header)) || (__answered(socket, loop)));
 
 			if (this.UseFirewall) {
 				if (firewall_inc_request_count(socket.Socket.Info[0])) {
 					__error(socket, 429, "Too Many Requests", method, header[":path"]);
-					return;
+					return __answered(socket, loop);
 				}
 				if ((firewall_is_flagged(socket.Socket.Info[0])) && (Ext(filename) == "cas"))
 					filename = this.CommonRoot + "/errors/verify.cas";
@@ -703,32 +837,40 @@ class H2Server {
 						return false;
 					case REQUEST_CGI_ERROR:
 						__error(socket, 503, "Service unavailable", method, header[":path"]);
-						return;
+						return __answered(socket, loop);
 				}
 			}
-			var response_headers = __create_headers(filename, header);
+			var response_headers = __create_headers(filename, socket.close_after);
 			var size = stat_arr["st_size"];
 			if ((size >= 0) || (data)) {
 				var last_modified = formatdate(stat_arr["st_mtime"] * 1000, "%a, %d %b %Y %H:%M:%S") + " GMT";
 				var cache_control = header["cache-control"];
-				if ((cache_control) && (cache_control != "no-cache")) {
+				if ((!data) && ((!cache_control) || (cache_control != "no-cache"))) {
 					var if_modified_since = header["if-modified-since"];
 					if ((if_modified_since) && (last_modified == if_modified_since)) {
 						__socket_fast_write(socket, "HTTP/1.1 304 Not Modified\r\n${response_headers}Content-Length: 0\r\n\r\n");
-						return;
+						return __answered(socket, loop);
 					}
 				}
 				response_headers += "Last-Modified: $last_modified\r\n";
 				if ((size < FAST_READ_FILE) || (data)) {
 					var filebuf = data ?? ReadFile(filename);
-					__socket_fast_write(socket, "HTTP/1.1 200 OK\r\n${response_headers}Content-Length: ${length filebuf}\r\n\r\n" + filebuf);
-					return;
+					var response = "HTTP/1.1 200 OK\r\n${response_headers}Content-Length: ${length filebuf}\r\n\r\n";
+					if (!socket.head_only)
+						response += filebuf;
+					__socket_fast_write(socket, response);
+					return __answered(socket, loop);
 				}
 			}
 			var file = new File("rb");
 			file.Name = filename;
 			if (file.Open()) {
-				var response = "HTTP/1.1 200 OK\r\n${response_headers}Content-Length: $size\r\n\r\n";
+				response = "HTTP/1.1 200 OK\r\n${response_headers}Content-Length: $size\r\n\r\n";
+				if (socket.head_only) {
+					file.Close();
+					__socket_fast_write(socket, response);
+					return __answered(socket, loop);
+				}
 				if (!socket.file)
 					loop.onWrite(this.__writeconsume);
 
@@ -736,9 +878,10 @@ class H2Server {
 				__socket_fast_write(socket, response);
 				if (this.__writeconsume(socket, loop))
 					return true;
-			} else
-				__error(socket, 404, "Not Found", method, header[":path"]);
-			return;
+				return;
+			}
+			__error(socket, 404, "Not Found", method, header[":path"]);
+			return __answered(socket, loop);
 		}
 		return true;
 	}
@@ -772,7 +915,20 @@ class H2Server {
 	}
 
 	upgradeWebsocket(socket, key, extra_header = "") {
-		this.__socket_fast_write(socket, "HTTP/1.1 101 Switching Protocols\r\n${extra_header}Connection: Upgrade\r\nDate: ${__utc_string()} GMT\r\nSec-WebSocket-Accept: $key\r\nServer: cas\r\nUpgrade: websocket\r\n\r\n");
+		this.__socket_fast_write(socket, this.websocketResponse(key, extra_header));
+	}
+
+	// The answer is encrypted, but not sent. It must be sent before anything else is written on this connection
+	prepareUpgrade(socket, key, extra_header = "") {
+		var connection = socket.Socket;
+		connection.WritePrepare(this.websocketResponse(key, extra_header));
+		var data = TLSEPending(connection.TLS);
+		TLSESent(connection.TLS, length data);
+		return data;
+	}
+
+	websocketResponse(key, extra_header = "") {
+		return "HTTP/1.1 101 Switching Protocols\r\n${extra_header}Connection: Upgrade\r\nDate: ${__utc_string()} GMT\r\nSec-WebSocket-Accept: $key\r\nServer: cas\r\nUpgrade: websocket\r\n\r\n";
 	}
 
 	H2Server(string default_root, get_root_by_host = null, public_key = "", private_key = "", port = 80, tls_port = 443, max_age = 604800, timeout = 10, max_connections = 8192, interface = "", ipv6 = true, use_http2 = true) {

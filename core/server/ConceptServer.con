@@ -142,6 +142,8 @@ class ConceptCGIChildBase {
 	var is_post;
 	var last_err_time;
 	var reqid;
+	// HEAD request: runs like a GET, but the client gets only the headers
+	var head_only = false;
 
 	var last_keepalive;
 
@@ -662,6 +664,11 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 			return;
 		}
 		this.starthead();
+		if (head_only) {
+			// the headers are known now, the rest of the output is not needed: the script is stopped
+			running = false;
+			return;
+		}
 		this.output(buffer);
 	}
 
@@ -1088,6 +1095,7 @@ class ConceptJSChild extends ConceptAsyncChild {
 
 	ConceptJSChild(owner, framework, method, Socket, env, buffer, h2 = null, stream = null, default_h2_header = null, headers = null) {
 		super(owner, Socket, buffer, h2, stream, default_h2_header);
+		this.head_only = (method == "HEAD");
 		var app = env["SCRIPT_FILENAME"];
 
 		js = new JSCode(this.GetPath(app), null, framework);
@@ -1252,6 +1260,7 @@ class ConceptCASChild extends ConceptAsyncChild {
 
 	ConceptCASChild(owner, worker, err_buffer, method, Socket, env, buffer, h2 = null, stream = null, default_h2_header = null, headers = null) {
 		super(owner, Socket, buffer, h2, stream, default_h2_header);
+		this.head_only = (method == "HEAD");
 
 		worker.idx++;
 		this.reqid = "" + worker.idx + "." + worker.token;
@@ -1461,6 +1470,8 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 			}
 			std_out_buffer = SubStr(std_out_buffer, pos + len - 1);
 		}
+		if (head_only)
+			std_out_buffer = "";
 		std_out_buffer = "HTTP/1.1 $status\r\nServer: " + SERVER_NAME + "\r\n" + head + "\r\n" + std_out_buffer;
 		head_sent = true;
 		return true;
@@ -1469,6 +1480,7 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 	ConceptCGIChild(owner, method, Socket, std_out, std_in, pid, buffer, h2 = null, stream = null, default_h2_header = null) {
 		this.owner = owner;
 		this.is_post = true;//(method != "GET");
+		this.head_only = (method == "HEAD");
 		this.std_out = 	std_out;
 		this.std_in = std_in;
 		this.Socket = Socket;
@@ -1575,7 +1587,7 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 		}
 		// all the output of the script was read
 		var drained = true;
-		if (std_out) {
+		if ((std_out) && ((!head_only) || (!head_sent))) {
 			// pipesocket code (splice/sendfile/TransmitFile)
 			var err = -2;
 			if ((!is_tls) && (head_sent) && (std_out_buffer)) {
@@ -1676,6 +1688,11 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 							}
 						}
 					}
+					if ((head_only) && (!h2headers)) {
+						std_out_buffer = "";
+						H2Close();
+						return true;
+					}
 					if (stream_write) {
 						var close_stream = false;
 						if ((!running) && (stream.AtomicWriteSize(length std_out_buffer) == length std_out_buffer))
@@ -1713,6 +1730,9 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 				tls_pending = this.TLSPending();
 			}
 		}
+		// HEAD: the headers were sent, the process is not needed anymore
+		if ((head_only) && (head_sent) && (!std_out_buffer) && (!tls_pending))
+			return true;
 		if ((!std_out_buffer) && (!tls_pending) && (!running) && (drained)) {
 			if ((stream) && (h2headers)) {
 				// the script had no output
@@ -3201,6 +3221,39 @@ class ConceptAppWorker extends IniCache {
 		return false;
 	}
 
+	// Gives the new connection to the running application. If the application ended, the connection is closed without
+	// an answer: the client sees a failed attempt, and it stops after a few of them
+	RestoreSession(job) {
+		var socket = job["socket"];
+		var child;
+		var cookie = this.GetCookie("_s", "" + job["headers"]["cookie"]);
+		if (cookie)
+			child = this.GetSession(cookie);
+		var connection = new TCPSocket(socket);
+		if ((!child) || (child.DirectPipe <= 0)) {
+			console.log(LOG_THIS, "invalid session to restore");
+			connection.Close(true);
+			return;
+		}
+		try {
+			// already encrypted
+			if (connection.Write(job["upgrade"]) != length job["upgrade"])
+				throw "cannot send the response";
+			// not closed by this object anymore
+			connection.Socket = -1;
+			if (this.Restore(child, job["tls_data"], socket)) {
+				console.log(LOG_THIS, "session restored, APID: ${child.APID}");
+				return;
+			}
+			// the client will try again
+			connection.Socket = socket;
+			throw "the application does not take the connection";
+		} catch (var exc) {
+			console.warn(LOG_THIS, "session not restored, APID: ${child.APID}: $exc");
+			connection.Close();
+		}
+	}
+
 	ConceptAppWorker(ini_file) {
 		this.IniFile = ini_file;
 		var sleep_value = 50;
@@ -3215,36 +3268,9 @@ class ConceptAppWorker extends IniCache {
 								try {
 									var headers = job["headers"];
 									var socket = job["socket"];
-									if ((WS_SESSION_RESTORE) && (headers) && (job["tls"])) {
-										var sec_websocket_protocol = headers["sec-websocket-protocol"];
-										if ((sec_websocket_protocol) && (sec_websocket_protocol == "restore")) {
-											var cookies = headers["cookie"];
-											if (cookies) {
-												var session_to_restore = "";
-												var cookie = this.GetCookie("_s", cookies);
-												if (cookie)
-													session_to_restore = cookie;
-
-												if (session_to_restore) {
-													child = this.GetSession(session_to_restore);
-													if ((child) && (child.DirectPipe > 0)) {
-														if (this.Restore(child, job["tls_data"], socket)) {
-															console.log(LOG_THIS, "session restored, APID: ${child.APID}");
-														} else {
-															// the client will try again
-															console.warn(LOG_THIS, "session not restored, APID: ${child.APID}");
-															SocketSetBlocking(socket, false);
-															SocketClose(socket);
-														}
-													} else {
-														console.log(LOG_THIS, "invalid session to restore");
-														SocketSetBlocking(socket, false);
-														SocketClose(socket, true);
-													}
-													continue;
-												}
-											}
-										}
+									if (job["upgrade"]) {
+										this.RestoreSession(job);
+										continue;
 									}
 									child = new ConceptChild(this, socket, job["tls_data"], job["session"]);
 									// adds the connection to Connections
@@ -3678,13 +3704,19 @@ class ConceptServer extends IniCache {
 									var expires = StrReplace(StrReplace(asctime(time() + 259200), "\r", ""), "\n", "")+" GMT";
 									extra_header += "Set-Cookie: _s=$session;Expires=$expires;HttpOnly" + (tls ? ";Secure" : "") + "\r\n";
 								}
-								httpserver.upgradeWebsocket(socket, ret_key, extra_header);
+								// A reconnect is accepted by the application worker, only if the application is still running.
+								// The browser refuses the answer if the protocol it asked for is not confirmed
+								var upgrade = "";
+								if ((WS_SESSION_RESTORE) && (tls) && (sec_proto) && (sec_proto == "restore"))
+									upgrade = httpserver.prepareUpgrade(socket, ret_key, extra_header + "Sec-WebSocket-Protocol: restore\r\n");
+								else
+									httpserver.upgradeWebsocket(socket, ret_key, extra_header);
 								// is an application !!!
 								var tls_data = "";
 								if (tls)
 									tls_data = socket.Socket.Save();
 								loop.detach();
-								appworker.AddObject(["job" => 1, "tls" => tls, "socket" => socket.Socket.Socket, "tls_data" => tls_data, "filename" => filename, "headers" => headers, "session" => session]);
+								appworker.AddObject(["job" => 1, "tls" => tls, "socket" => socket.Socket.Socket, "tls_data" => tls_data, "filename" => filename, "headers" => headers, "session" => session, "upgrade" => upgrade]);
 								return REQUEST_DETACH;	
 							}
 						}
