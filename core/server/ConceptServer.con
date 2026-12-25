@@ -1572,18 +1572,28 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 				}
 				if (res <= 0) {
 					var pipe_err = _errno();
+					if (pipe_err == 32) {
+						// The script closed its input or it ended without reading all the upload. This is not an
+						// error: the rest of the upload is dropped, but its answer must still be sent
+						close(std_in);
+						std_in = 0;
+						last_pipe_err_time = 0;
+					} else
 					if ((pipe_err != 11) && (pipe_err != 35) && (pipe_err != 28) && (pipe_err != 22)) {
 						console.error(LOG_THIS, "CGI pipe write error: $pipe_err");
 						return true;
+					} else {
+						if ((last_pipe_err_time) && (time() - last_pipe_err_time >= CGI_MAX_RETRY_SECONDS)) {
+							console.warn(LOG_THIS, "CGI write congestion");
+							return true;
+						}
+						if (!last_pipe_err_time)
+							last_pipe_err_time = time();
 					}
-					if ((last_pipe_err_time) && (time() - last_pipe_err_time >= CGI_MAX_RETRY_SECONDS)) {
-						console.warn(LOG_THIS, "CGI write congestion");
-						return true;
-					}
-					if (!last_pipe_err_time)
-						last_pipe_err_time = time();
 				}
 			}
+			if (!std_in)
+				std_in_buffer = "";
 		}
 		// all the output of the script was read
 		var drained = true;
@@ -3950,3 +3960,4 @@ class Main {
 		server.Run();
 	}
 }
+
