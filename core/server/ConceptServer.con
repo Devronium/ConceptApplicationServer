@@ -28,6 +28,9 @@ define INI_CACHE_TIMEOUT_S	30
 define PIPE_READ_CPU_TIME_US	2000
 define MAX_RECV_BUFFER		0xFFFF
 define IDLE_SLEEP_MS		10
+// expired session files are removed: first time after the start, then at every interval
+define SESSION_CLEAN_DELAY_S	60
+define SESSION_CLEAN_INTERVAL_S	3600
 define IDLE_SLEEP_THRESHOLD	200
 define IDLE_SLEEP_MS2		50
 
@@ -62,6 +65,10 @@ define H2_MAX_FILE_BUFFER	0x200000
 define H1_MAX_FILE_BUFFER	0x20000
 
 class ServerUtils {
+	static SessionPath() {
+		return _getenv("sessionpath") ?? _getenv("tmp") ?? _getenv("temp") ?? "/tmp";
+	}
+
 	static SandboxedPath(exclude_sandbox, fname, IsSandbox, log = false) {
 		if ((IsSandbox) && (exclude_sandbox)) {
 			var fname_clean = realpath(fname);
@@ -115,6 +122,8 @@ class RewriteRegExp {
 	}
 
 	match(data) {
+		// test() continues from the end of the previous match, but every address is a new one
+		this.regexp.lastIndex = 0;
 		if (this.regexp.test(data))
 			return this.rewrite;
 		return "";
@@ -341,6 +350,8 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 	var timeout = 0;
 	var sessionid = "";
 	var sessionpath;
+	// the script called usesession()
+	var session_used = false;
 	var is_url_encoded = true;
 	var url_buffer = "";
 	var boundary;
@@ -526,7 +537,8 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 	}
 
 	syncsession(sessiondata) {
-		if (sessionid) {
+		// a script that does not use the session must not remove it
+		if ((sessionid) && (session_used)) {
 			try {
 				if (typeof sessiondata == "array") {
 					var info = sessiondata["session"];
@@ -848,13 +860,7 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 		this.stream = stream;
 		this.h2headers = default_h2_header;
 		this.is_post = true;
-		this.sessionpath = _getenv("sessionpath");
-		if (!this.sessionpath)
-			this.sessionpath = _getenv("tmp");
-		if (!this.sessionpath)
-			this.sessionpath = _getenv("temp");
-		if (!this.sessionpath)
-			this.sessionpath = "/tmp";
+		this.sessionpath = ServerUtils::SessionPath();
 		SocketSetBlocking(Socket.Socket, false);
 		if (h2) {
 			h2.MaxOutputBuffer = H2_MAX_STDOUT_BUFFER;
@@ -1043,6 +1049,7 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 
 	usesession(expires = 2592000, path = "/", domain = "", secure = false, httponly = true) {
 		var sessiondata;
+		session_used = true;
 		if (sessionid)
 			sessiondata = this.readsession(sessionid);
 		if (sessiondata) {
@@ -1102,14 +1109,21 @@ class ConceptJSChild extends ConceptAsyncChild {
 		js.js.variable("GET", this.ParseQueryString(env["QUERY_STRING"]));
 		var filecontents = ReadFile(app);
 		if (filecontents) {
+			var form_ready = false;
+			var parsed;
 			try {
 				if (buffer) {
 					// defined even if the rest of the form is not here yet (onpost is called when it is)
 					if (is_url_encoded)
 						js.js.variable("POST", [ ]);
-					this.parsepostdata(buffer);
+					form_ready = this.parseform(buffer, parsed);
+					if (form_ready)
+						js.js.variable("POST", parsed);
 				}
-				js.run("try { "+ filecontents + " } catch (exc) { critical(exc); }", app);
+				js.run("try { "+ filecontents + "\n } catch (exc) { critical(exc); }", app);
+				// the form was here before the script: onpost exists only now
+				if (form_ready)
+					this.jscall("onpost", [parsed]);
 				if (buffer)
 					this.post(buffer, false);
 			} catch (var exc) {
@@ -1888,7 +1902,8 @@ class ConceptChunkedRequest {
 
 class ContainerWorker extends Worker {
 	var timestamp;
-	var watched = false;
+	// event loop watching the output semaphore (HTTP/2)
+	var watch_loop;
 	var token;
 	var app;
 	var idx;
@@ -1930,6 +1945,14 @@ class ContainerWorker extends Worker {
 		if (cache) {
 			this.AddObject(cache);
 			cache = new [];
+		}
+	}
+
+	// The semaphore must leave the poll before the worker closes it, for the same reason as EventLoop.detach
+	Unwatch() {
+		if (watch_loop) {
+			watch_loop.removeSocket(GetWorkerOutputSemaphore(_workerobj));
+			watch_loop = null;
 		}
 	}
 
@@ -2106,6 +2129,7 @@ class ConceptBaseWorker {
 				if (dropped) {
 					ops ++;
 					worker.ClearCache();
+					worker.Unwatch();
 					worker.Join();
 					deleteArrayElement(workers, i);
 					i --;
@@ -3204,10 +3228,16 @@ class ConceptAppWorker extends IniCache {
 												if (session_to_restore) {
 													child = this.GetSession(session_to_restore);
 													if ((child) && (child.DirectPipe > 0)) {
-														this.Restore(child, job["tls_data"], socket);
-														console.log(LOG_THIS, "session $session_to_restore restored");
+														if (this.Restore(child, job["tls_data"], socket)) {
+															console.log(LOG_THIS, "session restored, APID: ${child.APID}");
+														} else {
+															// the client will try again
+															console.warn(LOG_THIS, "session not restored, APID: ${child.APID}");
+															SocketSetBlocking(socket, false);
+															SocketClose(socket);
+														}
 													} else {
-														console.log(LOG_THIS, "invalid session to restore: $session_to_restore");
+														console.log(LOG_THIS, "invalid session to restore");
 														SocketSetBlocking(socket, false);
 														SocketClose(socket, true);
 													}
@@ -3427,8 +3457,8 @@ pragma used
 			return;
 		var fd = GetWorkerOutputSemaphore(worker._workerobj);
 		// flag kept on the worker: a new worker can get the same fd number as a closed one
-		if ((fd > 0) && (!worker.watched)) {
-			worker.watched = true;
+		if ((fd > 0) && (!worker.watch_loop)) {
+			worker.watch_loop = loop;
 			loop.addSocket(fd, this.OnScriptResult);
 		}
 	}
@@ -3461,7 +3491,17 @@ class ConceptServer extends IniCache {
 	var[] rules;
 
 	get_root_by_host(host) {
-		return this.IniKey("Paths", "HostRoot($host)", "");
+		var root = this.IniKey("Paths", "HostRoot($host)", "");
+		if (root)
+			return root;
+		// the browser sends the port too if it is not the default one, and the case of a name does not matter
+		var name = ToLower("" + host);
+		var separator = name[0] == "[" ? Pos(name, "]:") : Pos(name, ":") - 1;
+		if (separator > 0)
+			name = SubStr(name, 0, separator);
+		if ((name) && (name != host))
+			return this.IniKey("Paths", "HostRoot($name)", "");
+		return "";
 	}
 
 	function log_request(http_version, tls, method, headers, socket, extra = "") {
@@ -3636,7 +3676,7 @@ class ConceptServer extends IniCache {
 								if ((!sec_proto) || (sec_proto != "restore")) {
 									session = this.GenerateSession();
 									var expires = StrReplace(StrReplace(asctime(time() + 259200), "\r", ""), "\n", "")+" GMT";
-									extra_header += "Set-Cookie: _s=$session;Expires=$expires\r\n";
+									extra_header += "Set-Cookie: _s=$session;Expires=$expires;HttpOnly" + (tls ? ";Secure" : "") + "\r\n";
 								}
 								httpserver.upgradeWebsocket(socket, ret_key, extra_header);
 								// is an application !!!
@@ -3756,6 +3796,65 @@ class ConceptServer extends IniCache {
 	}
 }
 
+// Removes the expired session files, its own thread because the folder can have many files
+class ConceptSessionWorker {
+	static IsSessionFile(filename) {
+		// sha256 + ".ess", nothing else from the folder is touched
+		if ((length filename != 68) || (SubStr(filename, 64) != ".ess"))
+			return false;
+		for (var i = 0; i < 64; i++) {
+			if (Pos("0123456789abcdef", filename[i]) <= 0)
+				return false;
+		}
+		return true;
+	}
+
+	static Clean(path) {
+		var dir = opendir(path);
+		if (!dir)
+			return 0;
+		var removed = 0;
+		var checked = 0;
+		var entry = readdir(dir);
+		while (entry) {
+			var filename = dirname(entry);
+			entry = readdir(dir);
+			if (!ConceptSessionWorker::IsSessionFile(filename))
+				continue;
+			try {
+				var data = ReadFile(path + "/" + filename);
+				if (data) {
+					var session = UnBinarizeObject(data);
+					var info = null;
+					if (typeof session == "array")
+						info = session["session"];
+					if ((typeof info == "array") && (info["expires"] > 0) && (time() > info["expires"])) {
+						if (!_unlink(path + "/" + filename))
+							removed++;
+					}
+				}
+			} catch (var exc) {
+				console.debug(LOG_THIS, exc);
+			}
+			checked++;
+			if (checked % 50 == 0)
+				Sleep(10);
+		}
+		closedir(dir);
+		return removed;
+	}
+
+	ConceptSessionWorker(path) {
+		Sleep(SESSION_CLEAN_DELAY_S * 1000);
+		while (true) {
+			var removed = ConceptSessionWorker::Clean(path);
+			if (removed)
+				console.info(LOG_THIS, "$removed expired sessions removed");
+			Sleep(SESSION_CLEAN_INTERVAL_S * 1000);
+		}
+	}
+}
+
 class ConceptPingWorker {
 	ConceptPingWorker(data) {
 		data = UnBinarizeObject(data);
@@ -3814,6 +3913,7 @@ class Main {
 
 			new Worker("ConceptPingWorker", BinarizeObject([ping, timeout]));
 		}
+		new Worker("ConceptSessionWorker", ServerUtils::SessionPath());
 		server.LogRequests = true;
 		server.Run();
 	}

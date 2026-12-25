@@ -50,6 +50,8 @@ class H2Server {
 	protected var statistics;
 
 	public var OnRewrite;
+	protected var HTTPPort = 0;
+	protected var TLSPort = 0;
 	public var OnRequest;
 	public var OnEmptyRequest;
 
@@ -413,7 +415,7 @@ class H2Server {
 			query = SubStr(path, pos - 1);
 		var host = header[":authority"];
 		if (host) {
-			if ((add_dir) || (!redirect) || (query))
+			if ((add_dir) || (!redirect))
 				redirect += "/";
 
 			stream.Response(h2, [
@@ -630,8 +632,18 @@ class H2Server {
 			proto = "http";
 		var host = header["host"];
 		if (host) {
-			if ((add_dir) || (!redirect) || (query))
+			if ((add_dir) || (!redirect))
 				redirect += "/";
+			// from the http port to the https one. An address without port, or with another one (a proxy), is not changed
+			if ((!socket.tls) && (this.TLSOnly) && (HTTPPort)) {
+				var port_str = ":$HTTPPort";
+				var name_len = length host - length port_str;
+				if ((name_len > 0) && (SubStr(host, name_len) == port_str)) {
+					host = SubStr(host, 0, name_len);
+					if (TLSPort != 443)
+						host += ":$TLSPort";
+				}
+			}
 			__socket_fast_write(socket, "HTTP/1.1 301 Moved Permanently\r\nLocation: $proto://$host$redirect$query\r\nContent-Length: 0\r\n\r\n");
 			return false;
 		}
@@ -764,6 +776,8 @@ class H2Server {
 	}
 
 	H2Server(string default_root, get_root_by_host = null, public_key = "", private_key = "", port = 80, tls_port = 443, max_age = 604800, timeout = 10, max_connections = 8192, interface = "", ipv6 = true, use_http2 = true) {
+		HTTPPort = port;
+		TLSPort = tls_port;
 		if ((default_root) && (default_root[length default_root - 1] != "/") && (default_root[length default_root - 1] != "\\"))
 			default_root += "/";
 		this.root = default_root;

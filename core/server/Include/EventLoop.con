@@ -277,6 +277,22 @@ class EventLoop {
 		}
 	}
 
+	// Stops watching a descriptor added with addSocket, before it is closed by its owner (it is not closed here)
+	removeSocket(socket) {
+		if (socket <= 0)
+			return false;
+		var e = socketevents["" + socket];
+		if ((!e) || (e.deleted) || (e.socket != socket))
+			return false;
+		e.deleted = true;
+		e.socket = 0;
+		if (PollRemove(pollfd, socket)) {
+			console.error(LOG_THIS, "error in PollRemove");
+			return false;
+		}
+		return true;
+	}
+
 	updateTimeout(timeout = 0) {
 		if ((__currentevent) && (__currentevent.socket > 0)) {
 			var when = 0;
