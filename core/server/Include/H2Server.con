@@ -65,6 +65,21 @@ class H2Server {
 		return loop;
 	}
 
+	// Checked after decoding: "/%2e%2e/" is not removed by http_normalize_path, but it is ".." for the file system.
+	// A zero byte ends the name for the system, but not for the checks made here (extension, mime type)
+	static safeFilename(filename) {
+		if (Pos(filename, "\x00") > 0)
+			return false;
+		if (Pos(filename, "..") > 0) {
+			var arr = StrSplit(StrReplace(filename, "\\", "/"), "/");
+			for (var i = 0; i < length arr; i++) {
+				if (trim(arr[i]) == "..")
+					return false;
+			}
+		}
+		return true;
+	}
+
 	parseFilename(var path, header) {
 		var filename = "";
 		var root;
@@ -97,6 +112,10 @@ class H2Server {
 		} else
 		if (this.OnRewrite)
 			filename = this.OnRewrite("/");
+
+		// not found, for every method and protocol
+		if (!safeFilename(filename))
+			return "";
 
 		if ((!filename) || (filename[length filename - 1] == '/')) {
 			if (this.OnEmptyRequest)
