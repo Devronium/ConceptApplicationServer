@@ -266,6 +266,17 @@ class EventLoop {
 			__currentevent.deleg = deleg;
 	}
 
+	// The current socket is given to another thread. It must leave the poll before that thread can close it:
+	// a process started meanwhile has a copy of the socket, so the system keeps the old entry in the poll, and its
+	// events are then received by the next connection having the same number
+	detach() {
+		if ((__currentevent) && (__currentevent.socket > 0) && (!__currentevent.deleted)) {
+			if (PollRemove(pollfd, __currentevent.socket))
+				console.error(LOG_THIS, "error in PollRemove");
+			__currentevent.deleted = true;
+		}
+	}
+
 	updateTimeout(timeout = 0) {
 		if ((__currentevent) && (__currentevent.socket > 0)) {
 			var when = 0;

@@ -234,7 +234,7 @@ class H2Server {
 			firewall_heavy_block(info[0]);
 			if (firewall_is_blocked(info[0])) {
 				if (this.LogHTTPErrors)
-					console.warn(info[0], info[1], "$method $filename: firewall blocked");
+					console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: firewall blocked");
 				try {
 					socket.Socket.Close(true);
 				} catch (var exc) {
@@ -244,7 +244,7 @@ class H2Server {
 		}
 
 		if (this.LogHTTPErrors)
-			console.warn(info[0], info[1], "$method $filename: $code $text");
+			console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: $code $text");
 	}
 
 	protected __error_h2(h2, stream, code, text, method = "", filename = "") {
@@ -265,7 +265,7 @@ class H2Server {
 			if (firewall_is_blocked(info[0])) {
 				try {
 					if (this.LogHTTPErrors)
-						console.warn(info[0], info[1], "$method $filename: firewall blocked");
+						console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: firewall blocked");
 					h2.Socket.Close(true);
 				} catch (var exc) {
 					// nothing
@@ -274,7 +274,7 @@ class H2Server {
 		}
 
 		if (this.LogHTTPErrors)
-			console.warn(info[0], info[1], "$method $filename: $code $text");
+			console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: $code $text");
 	}
 
 	protected __options_h2(h2, stream, code, text, method = "", filename = "") {
@@ -288,7 +288,7 @@ class H2Server {
 		stream.Write(h2, "", true);
 		if (this.LogHTTPErrors) {
 			var info = h2.Socket.Info;
-			console.warn(info[0], info[1], "$method $filename: $code $text");
+			console.warn(info[0] ?? "unknown", info[1] ?? 0, "$method $filename: $code $text");
 		}
 	}
 

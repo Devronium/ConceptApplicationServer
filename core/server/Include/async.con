@@ -379,7 +379,48 @@ class _webrequest {
 		this.token.default_httponly = httponly;
 	}
 
+	// What is sent to the server must have only strings, numbers and arrays: an object is not known there,
+	// and it would break the other answers sent with it. Objects are sent as arrays
+	static plain(data, var path = null) {
+		switch (typeof data) {
+			case "string":
+			case "numeric":
+				return data;
+			case "class":
+			case "array":
+				break;
+			default:
+				return "";
+		}
+		var ptr = "" + ClsPtr(data);
+		if (!path)
+			path = new [];
+		// contains itself
+		if (path[ptr])
+			return "";
+		path[ptr] = true;
+		var arr = data;
+		if (typeof data == "class")
+			arr = ToArray(data);
+		var res = new [];
+		var keys = GetKeys(arr);
+		for (var i = 0; i < length arr; i++) {
+			var k = keys[i];
+			var e = arr[i];
+			if ((typeof e != "string") && (typeof e != "numeric"))
+				e = _webrequest::plain(e, path);
+			if (k)
+				res[k] = e;
+			else
+				res[i] = e;
+		}
+		path[ptr] = false;
+		return res;
+	}
+
 	header(key, val) {
+		if ((typeof val != "string") && (typeof val != "numeric"))
+			val = _webrequest::plain(val);
 		this.web.__buffer(["q" => id, "do" => "header", "data" => ["key" => key, "value" => val]], id + ":" + key);
 	}
 
@@ -410,6 +451,8 @@ class _webrequest {
 	print(data, set_content_length = false) {
 		if ((set_content_length) && (typeof data == "string"))
 			this.header("Content-Length", length data);
+		if ((typeof data != "string") && (typeof data != "numeric"))
+			data = _webrequest::plain(data);
 		this.web.__buffer(["q" => id, "do" => "print", "data" => data]);
 	}
 
@@ -577,6 +620,9 @@ class _webrequest {
 	setonoutput(deleg) {
 		this.register();
 		this._onoutput = deleg;
+		// the server reports the empty output buffer continuously only to the requests asking for it
+		if (deleg)
+			this.web.__buffer(["q" => id, "do" => "onoutput"]);
 		return deleg;
 	}
 

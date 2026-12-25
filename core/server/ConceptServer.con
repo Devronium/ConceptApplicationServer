@@ -174,6 +174,11 @@ class ConceptCGIChildBase {
 		return res;
 	}
 
+	// HTTP/2: true when the client cancelled the request, the connection can have others
+	StreamCancelled() {
+		return ((stream) && ((stream.Status > 2) || (stream.Status == -4)));
+	}
+
 	// HTTP/2: the connection is not idle while a script works for it (MaxInitialIDLE)
 	KeepAlive(loop) {
 		if ((owner) && (owner.idle_ms > 0)) {
@@ -350,6 +355,7 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 	var[] out_queue;
 	var out_pos = 0;
 	var out_size = 0;
+	var total_sent = 0;
 	var output_sent = false;
 	var overflowed = false;
 	var aborted = false;
@@ -580,6 +586,7 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 	outputsent(res) {
 		std_out_buffer = SubStr(std_out_buffer, res);
 		out_size -= res;
+		total_sent += res;
 		output_sent = true;
 		last_err_time = 0;
 		// the client is still reading
@@ -934,6 +941,11 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 			baseclosesocket();
 			return true;
 		}
+		if (this.StreamCancelled()) {
+			this.reset();
+			baseclosesocket();
+			return true;
+		}
 		try {
 			if (stream) {
 				if (stream.HasData()) {
@@ -1219,6 +1231,10 @@ class ConceptCASChild extends ConceptAsyncChild {
 	protected var was_reset = false;
 
 	var worker;
+	// the script has an onoutput callback
+	protected var output_requested = false;
+	protected var last_output_notify = 0;
+	protected var last_output_size = -1;
 
 	ConceptCASChild(owner, worker, err_buffer, method, Socket, env, buffer, h2 = null, stream = null, default_h2_header = null, headers = null) {
 		super(owner, Socket, buffer, h2, stream, default_h2_header);
@@ -1311,7 +1327,16 @@ class ConceptCASChild extends ConceptAsyncChild {
 	}
 
 	notify_buffer() {
-		this.remotenotify("output", "" + length std_out_buffer, -1);
+		// Every loop only for the scripts which use it. For the others (or an older async.con) after something
+		// was sent and once per second: with many requests waiting, these messages used most of the CPU time
+		if (!output_requested) {
+			var now = time();
+			if ((now == last_output_notify) && (total_sent == last_output_size))
+				return;
+			last_output_notify = now;
+			last_output_size = total_sent;
+		}
+		this.remotenotify("output", "" + length std_out_buffer);
 	}
 
 	onmessage(data) {
@@ -1325,6 +1350,9 @@ class ConceptCASChild extends ConceptAsyncChild {
 					break;
 				case "done":
 					this.done();
+					break;
+				case "onoutput":
+					output_requested = true;
 					break;
 				case "header":
 					var val = data["data"];
@@ -1483,6 +1511,8 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 	}
 
 	Iterate(var ops, can_write = true) {
+		if (this.StreamCancelled())
+			return true;
 		var running = ExecuteIsRunning(pid);
 		if (running) {
 			try {
@@ -3613,6 +3643,7 @@ class ConceptServer extends IniCache {
 								var tls_data = "";
 								if (tls)
 									tls_data = socket.Socket.Save();
+								loop.detach();
 								appworker.AddObject(["job" => 1, "tls" => tls, "socket" => socket.Socket.Socket, "tls_data" => tls_data, "filename" => filename, "headers" => headers, "session" => session]);
 								return REQUEST_DETACH;	
 							}
@@ -3644,6 +3675,7 @@ class ConceptServer extends IniCache {
 							return REQUEST_CGI_ERROR;
 					} else {
 						var worker = this.ChooseWorker();
+						loop.detach();
 						worker.AddObject(new WDataContainer(socket.Socket, filename, headers, query, pending_buffer, headers[":method"], headers["host"] ?? "", headers[":path"], this.getPort(tls), "", headers[":root"], 2));
 					}
 					return REQUEST_DETACH;
@@ -3658,6 +3690,7 @@ class ConceptServer extends IniCache {
 							return REQUEST_CGI_ERROR;
 					} else {
 						worker = this.ChooseWorker();
+						loop.detach();
 						worker.AddObject(new WDataContainer(socket.Socket, filename, headers, query, pending_buffer, headers[":method"], headers["host"] ?? "", headers[":path"], this.getPort(tls), this.cgi, headers[":root"], false));
 					}
 					return REQUEST_DETACH;
@@ -3672,6 +3705,7 @@ class ConceptServer extends IniCache {
 							return REQUEST_CGI_ERROR;
 					} else {
 						worker = this.ChooseWorker();
+						loop.detach();
 						worker.AddObject(new WDataContainer(socket.Socket, filename, headers, query, pending_buffer, headers[":method"], headers["host"] ?? "", headers[":path"], this.getPort(tls), "", headers[":root"], 1));
 					}
 					return REQUEST_DETACH;
@@ -3691,6 +3725,7 @@ class ConceptServer extends IniCache {
 								return REQUEST_CGI_ERROR;
 						} else {
 							worker = this.ChooseWorker();
+							loop.detach();
 							worker.AddObject(new WDataContainer(socket.Socket, filename, headers, query, pending_buffer, headers[":method"], headers["host"] ?? "", headers[":path"], this.getPort(tls), this.cgiother[content_type], headers[":root"], false));
 							return REQUEST_DETACH;
 						}
