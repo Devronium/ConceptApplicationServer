@@ -52,6 +52,8 @@ define CGI_MAX_RESPONSE_BUFFER	0x4000000
 define CGI_OUTPUT_CHUNK		0x40000
 // maximum url encoded form parsed for POST/onpost
 define MAX_FORM_BUFFER		0x800000
+// maximum body of a request sent in chunks (Transfer-Encoding: chunked)
+define MAX_CHUNKED_BODY		0x4000000
 // a client that takes no data for this many seconds is disconnected
 define CGI_WRITE_STALL_SECONDS	60
 // 2Mb limit file read buffer
@@ -185,6 +187,8 @@ class ConceptCGIChildBase {
 
 	static ParseHeaders(h2headers, buffer) {
 		var arr = StrSplit(buffer, "\n");
+		var[] cookies;
+		cookies = new [];
 		for (var i = 0; i < length arr; i++) {
 			var e = arr[i];
 			if (e) {
@@ -192,10 +196,24 @@ class ConceptCGIChildBase {
 				if (pos > 0) {
 					var k = ToLower(trim(SubStr(e, 0, pos - 1)));
 					var val = trim(SubStr(e, pos));
-					h2headers[k] = val;
+					switch (k) {
+						case "status":
+							// "Status: 404 Not Found", HTTP/2 has only the code
+							var code = SubStr(val, 0, 3);
+							if ((length code == 3) && (value code >= 100))
+								h2headers[":status"] = code;
+							break;
+						case "set-cookie":
+							cookies[length cookies] = val;
+							break;
+						default:
+							h2headers[k] = val;
+					}
 				}
 			}
 		}
+		if (cookies)
+			h2headers["set-cookie"] = cookies;
 	}
 
 	Join() {
@@ -714,6 +732,14 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 		return "" + obj;
 	}
 
+	// a line break in a value would start another header
+	static cleanheader(val) {
+		val = "" + val;
+		if ((Pos(val, "\r") > 0) || (Pos(val, "\n") > 0) || (Pos(val, "\x00") > 0))
+			val = StrReplace(StrReplace(StrReplace(val, "\r", " "), "\n", " "), "\x00", "");
+		return val;
+	}
+
 	header(key, val) {
 		timeout = time() + JS_CGI_DONE_TIMEOUT;
 		if ((typeof key != "string") || (!key))
@@ -721,6 +747,15 @@ class ConceptAsyncChild extends ConceptCGIChildBase {
 
 		if (print_started)
 			return false;
+
+		key = trim(ConceptAsyncChild::cleanheader(key));
+		if (typeof val == "array") {
+			var clean = new [];
+			for (var c = 0; c < length val; c++)
+				clean[c] = ConceptAsyncChild::cleanheader(val[c]);
+			val = clean;
+		} else
+			val = ConceptAsyncChild::cleanheader(val);
 
 		if (h2) {
 			key = ToLower(key);
@@ -1103,10 +1138,22 @@ class ConceptJSChild extends ConceptAsyncChild {
 			this.reset();
 	}
 
+	// an exception in a callback of the script ends its request, not the worker with all the others
+	jscall(name, parameters) {
+		if ((!js) || (!js.js))
+			return null;
+		try {
+			return js.js.call(name, parameters);
+		} catch (var exc) {
+			this.critical(exc);
+		}
+		return null;
+	}
+
 	parsepostdata(var data) {
 		if (this.parseform(data, var parsed)) {
 			js.js.variable("POST", parsed);
-			js.js.call("onpost", [parsed]);
+			this.jscall("onpost", [parsed]);
 		}
 	}
 
@@ -1116,22 +1163,23 @@ class ConceptJSChild extends ConceptAsyncChild {
 			if (checkpostdata)
 				this.parsepostdata(data);
 			js.js.BinaryMode = true;
-			js.js.call("ondata", [data]);
-			js.js.BinaryMode = false;
+			this.jscall("ondata", [data]);
+			if ((js) && (js.js))
+				js.js.BinaryMode = false;
 		}
 	}
 
 	notify_buffer() {
-		if (js)
-			js.js.call("onoutput", [length std_out_buffer]);
+		this.jscall("onoutput", [length std_out_buffer]);
 	}
 
 	Iterate(var ops, can_write = true) {
 		// timed out
 		if ((running) && (js) && (time() > timeout)) {
-			if (js.js.call("ontimedout", [ ])) {
+			if (this.jscall("ontimedout", [ ])) {
 				timeout = time() + JS_CGI_DONE_TIMEOUT;
-			} else {
+			} else
+			if (running) {
 				this.print("\nJSScript timeout out\nDid you forget to call done()?\n");
 				running = false;
 			}
@@ -1145,7 +1193,7 @@ class ConceptJSChild extends ConceptAsyncChild {
 
 		if ((js) && ((!ops) || (microseconds() - last_idle_call > 1000000))) {
 			last_idle_call = microseconds();
-			js.js.call("onidle", [ ]);
+			this.jscall("onidle", [ ]);
 		}
 		return false;
 	}
@@ -1332,6 +1380,49 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 	var last_pipe_err_time;
 	var last_pipe_err_time_read;
 	var is_tls;
+	// HTTP/1: the status line is sent after the headers of the script are read ("Status: 404 Not Found")
+	var head_sent = false;
+
+	// position of the empty line after the headers (0 if not found), some scripts end the lines with \n only
+	static HeadEnd(var buf, var len) {
+		len = 2;
+		var pos = Pos(buf, "\n\n");
+		var pos2 = Pos(buf, "\r\n\r\n");
+		if ((pos2 > 0) && ((pos <= 0) || (pos2 < pos))) {
+			len = 4;
+			return pos2;
+		}
+		return pos;
+	}
+
+	// Returns true when std_out_buffer starts with the HTTP/1 response
+	PrepareHead(ended) {
+		var pos = ConceptCGIChild::HeadEnd(std_out_buffer, var len);
+		if ((pos <= 0) && (!ended) && (length std_out_buffer < MAX_RECV_BUFFER))
+			return false;
+
+		var status = "200 OK";
+		var head = "";
+		if (pos > 0) {
+			var lines = StrSplit(SubStr(std_out_buffer, 0, pos - 1), "\n");
+			for (var i = 0; i < length lines; i++) {
+				var line = trim(lines[i]);
+				if (line) {
+					var separator = Pos(line, ":");
+					if ((separator > 0) && (ToLower(trim(SubStr(line, 0, separator - 1))) == "status")) {
+						var val = trim(SubStr(line, separator));
+						if (value SubStr(val, 0, 3) >= 100)
+							status = val;
+					} else
+						head += line + "\r\n";
+				}
+			}
+			std_out_buffer = SubStr(std_out_buffer, pos + len - 1);
+		}
+		std_out_buffer = "HTTP/1.1 $status\r\nServer: " + SERVER_NAME + "\r\n" + head + "\r\n" + std_out_buffer;
+		head_sent = true;
+		return true;
+	}
 
 	ConceptCGIChild(owner, method, Socket, std_out, std_in, pid, buffer, h2 = null, stream = null, default_h2_header = null) {
 		this.owner = owner;
@@ -1438,13 +1529,22 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 				}
 			}
 		}
+		// all the output of the script was read
+		var drained = true;
 		if (std_out) {
 			// pipesocket code (splice/sendfile/TransmitFile)
 			var err = -2;
-			if (!is_tls) {
+			if ((!is_tls) && (head_sent) && (std_out_buffer)) {
+				// what was already read goes first
+				err = -3;
+				drained = false;
+			} else
+			if ((!is_tls) && (head_sent)) {
 				err = pipesocket(std_out, Socket.Socket, MAX_RECV_BUFFER);
 				if (err != -2) {
 					// pipesocket supported
+					if (err)
+						drained = false;
 					if (err < 0) {
 						pipe_err = _errno();
 						if (!pipe_err)
@@ -1464,6 +1564,11 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 				}
 			}
 			// end of pipesocket code
+			if ((!running) && (err < 0) && (err != -3)) {
+				// the script ended and the client is slow: take what is left in the pipe
+				err = -2;
+				drained = true;
+			}
 			if ((err == -2) && (length std_out_buffer < PIPE_MAX_STDOUT_BUFFER)) {
 				var s = microseconds();
 				var bytes_read = 0;
@@ -1479,6 +1584,8 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 							break;
 					}
 				} while (res > 0);
+				if (res > 0)
+					drained = false;
 				// read returns 0 if pipe closed
 				if (res <= 0) {
 					pipe_err = _errno();
@@ -1495,18 +1602,23 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 				}
 			}
 		}
+		if (length std_out_buffer >= PIPE_MAX_STDOUT_BUFFER)
+			drained = false;
+		var head_ready = true;
+		if ((!stream) && (!head_sent))
+			head_ready = this.PrepareHead((!running) && (drained));
 		var tls_pending = this.TLSPending();
-		if (((std_out_buffer) || (tls_pending)) && (can_write)) {
+		if (((std_out_buffer) || (tls_pending)) && (can_write) && (head_ready)) {
 			if (stream) {
 				var stream_write = true;
 				try {
 					if (h2headers) {
-						var header_pos = Pos(std_out_buffer, "\r\n\r\n");
+						var header_pos = ConceptCGIChild::HeadEnd(std_out_buffer, var header_len);
 						if (header_pos > 0) {
 							this.ParseHeaders(h2headers, SubStr(std_out_buffer, 0, header_pos));
 							stream.Response(h2, h2headers);
 							h2headers = null;
-							std_out_buffer = SubStr(std_out_buffer, header_pos + 3);
+							std_out_buffer = SubStr(std_out_buffer, header_pos + header_len - 1);
 						} else {
 							if (!running) {
 								// just dump the output ... no header was received
@@ -1557,7 +1669,16 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 				tls_pending = this.TLSPending();
 			}
 		}
-		if ((!std_out_buffer) && (!tls_pending) && (!running)) {
+		if ((!std_out_buffer) && (!tls_pending) && (!running) && (drained)) {
+			if ((stream) && (h2headers)) {
+				// the script had no output
+				try {
+					stream.Response(h2, h2headers);
+				} catch (exc) {
+					return true;
+				}
+				h2headers = null;
+			}
 			H2Close();
 			return true;
 		}
@@ -1588,6 +1709,150 @@ class ConceptCGIChild extends ConceptCGIChildBase {
 
 	finalize() {
 		Close();
+	}
+}
+
+// HTTP/1 request with Transfer-Encoding: chunked. The body is read and put together here, then the
+// request starts as an usual one, with a Content-Length
+class ConceptChunkedRequest {
+	var owner;
+	var Socket;
+	var job;
+	var reqid;
+
+	var raw;
+	var[] parts;
+	var body_size = 0;
+	var trailer = false;
+	var timeout;
+
+	ConceptChunkedRequest(owner, Socket, job) {
+		this.owner = owner;
+		this.Socket = Socket;
+		this.job = job;
+		this.raw = job.snippet;
+		this.timeout = time() + JS_CGI_DONE_TIMEOUT;
+		SocketSetBlocking(Socket.Socket, false);
+		if (Pos(ToLower("" + job.headers["expect"]), "100-continue") > 0)
+			Socket.Write("HTTP/1.1 100 Continue\r\n\r\n");
+	}
+
+	static IsChunked(headers) {
+		if ((!headers) || (!IsSet(headers, "transfer-encoding")))
+			return false;
+		return (Pos(ToLower("" + headers["transfer-encoding"]), "chunked") > 0);
+	}
+
+	// size of a chunk, -1 if not valid
+	static ChunkSize(line) {
+		var hex = ToLower(trim("" + StrSplit(line, ";")[0]));
+		if ((!hex) || (length hex > 8))
+			return -1;
+		var size = 0;
+		for (var i = 0; i < length hex; i++) {
+			var digit = Pos("0123456789abcdef", hex[i]);
+			if (digit <= 0)
+				return -1;
+			size = size * 16 + digit - 1;
+		}
+		return size;
+	}
+
+	// 0 = needs more data, 1 = all the body is here, or an HTTP error code
+	Parse() {
+		while (true) {
+			var pos = Pos(raw, "\r\n");
+			if (pos <= 0) {
+				if (length raw > 8192)
+					return 400;
+				return 0;
+			}
+			if (trailer) {
+				raw = SubStr(raw, pos + 1);
+				if (pos == 1)
+					return 1;
+				continue;
+			}
+			var size = ConceptChunkedRequest::ChunkSize(SubStr(raw, 0, pos - 1));
+			if (size < 0)
+				return 400;
+			if (body_size + size > MAX_CHUNKED_BODY)
+				return 413;
+			if (!size) {
+				trailer = true;
+				raw = SubStr(raw, pos + 1);
+				continue;
+			}
+			if (length raw < pos + 1 + size + 2)
+				return 0;
+			if (SubStr(raw, pos + 1 + size, 2) != "\r\n")
+				return 400;
+			parts[length parts] = SubStr(raw, pos + 1, size);
+			body_size += size;
+			raw = SubStr(raw, pos + 1 + size + 2);
+		}
+	}
+
+	Iterate(var ops, can_write = true) {
+		try {
+			if (Socket.HasData) {
+				var buf = Socket.Read(MAX_RECV_BUFFER);
+				if (!buf)
+					return true;
+				raw += buf;
+				ops++;
+				timeout = time() + JS_CGI_DONE_TIMEOUT;
+			}
+		} catch (var exc) {
+			// socket closed
+			return true;
+		}
+		var state = this.Parse();
+		if (!state) {
+			if (time() <= timeout)
+				return false;
+			state = 408;
+		}
+		ops++;
+		if (state != 1) {
+			var message = "400 Bad Request";
+			if (state == 413)
+				message = "413 Content Too Large";
+			else
+			if (state == 408)
+				message = "408 Request Timeout";
+			console.warn(LOG_THIS, "chunked request refused: $message");
+			Socket.Write("HTTP/1.1 $message\r\nServer: " + SERVER_NAME + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+			return true;
+		}
+		var body = "";
+		for (var i = 0; i < length parts; i++)
+			body += parts[i];
+		var headers = new [];
+		var keys = GetKeys(job.headers);
+		for (i = 0; i < length keys; i++) {
+			var k = keys[i];
+			if ((k) && (k != "transfer-encoding") && (k != "content-length") && (k != "expect"))
+				headers[k] = job.headers[k];
+		}
+		headers["content-length"] = "" + body_size;
+		job.headers = headers;
+		job.snippet = body;
+		var request_socket = Socket;
+		// not closed by this object anymore
+		Socket = null;
+		owner.StartRequest(request_socket, job);
+		return true;
+	}
+
+	Close() {
+		if (Socket)
+			Socket.Close();
+		Socket = null;
+		owner = null;
+		job = null;
+		raw = "";
+		parts = new [];
 	}
 }
 
@@ -2048,8 +2313,18 @@ pragma used
 		for (var i = 0; i < length children; i++) {
 			var child = children[i];
 			if (child) {
-				if (child.Iterate(res)) {
-					child.Close();
+				var finished = true;
+				try {
+					finished = child.Iterate(res);
+				} catch (var exc) {
+					console.error(LOG_THIS, "request closed after an exception: $exc");
+				}
+				if (finished) {
+					try {
+						child.Close();
+					} catch (exc) {
+						console.error(LOG_THIS, "exception when closing a request: $exc");
+					}
 					// children[i] = null;
 					deleteArrayElement(children, i);
 					i --;
@@ -2062,6 +2337,16 @@ pragma used
 		// if (Placeholders >= 50)
 		// 	this.Clean();
 		return res;
+	}
+
+	StartRequest(Socket, job) {
+		var child = this.Create(Socket, job);
+		if (child) {
+			AddChild(child);
+		} else {
+			Socket.Write("HTTP/1.1 503 Service unavailable\r\nServer: " + SERVER_NAME + "\r\nContent-Type: text/html\r\n\r\n<html><head><title>HTTP 503 Service unavailable</title></head><body><h1>HTTP 503 Service unavailable</h1><br/></body></html>");
+			Socket.Close(true);
+		}
 	}
 
 	static RealPath(path) {
@@ -2104,15 +2389,10 @@ pragma used
 							Socket.Restore(job.tls);
 						} else
 							Socket = new TCPSocket(job.socket);
-						var child = this.Create(Socket, job);
-						if (child) {
-							if (!job.javascript)
-								Socket.Write("HTTP/1.1 200 OK\r\nServer: " + SERVER_NAME + "\r\n");
-							AddChild(child);
-						} else {
-							Socket.Write("HTTP/1.1 503 Service unavailable\r\nServer: " + SERVER_NAME + "\r\nContent-Type: text/html\r\n\r\n<html><head><title>HTTP 503 Service unavailable</title></head><body><h1>HTTP 503 Service unavailable</h1><br/></body></html>");
-							Socket.Close(true);
-						}
+						if (ConceptChunkedRequest::IsChunked(job.headers))
+							AddChild(new ConceptChunkedRequest(this, Socket, job));
+						else
+							this.StartRequest(Socket, job);
 					} catch (var exc) {
 						console.debug(LOG_THIS, "Exc: $exc");
 						delete Socket;
@@ -2142,8 +2422,15 @@ pragma used
 		var empty_iterations;
 		var sleep_value;
 		SharedContext = n[2];
-		while (true)
-			Loop(empty_iterations, sleep_value);
+		while (true) {
+			// this worker has many requests: it must not stop because of one
+			try {
+				Loop(empty_iterations, sleep_value);
+			} catch (var exc) {
+				console.error(LOG_THIS, "exception in $WorkerName: $exc");
+				Sleep(IDLE_SLEEP_MS);
+			}
+		}
 	}
 }
 
