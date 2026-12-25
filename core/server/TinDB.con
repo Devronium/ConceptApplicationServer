@@ -1322,7 +1322,61 @@ pragma used
 		return arr;
 	}
 
-	DoInfo(obj, sock, current_worker, storage_workers, idle_workers) {
+	// the triggers of a database, by collection, as sent to the clients:
+	//	["insert" => "Class.member", ..., "js" => ["insert" => code, ..., "before" => ["insert" => code, ...]]]
+	// just the events which have a trigger. Without with_code, every trigger is given as true
+	static CollectionTriggers(db, with_code = true) {
+		var[] res;
+		res = new [];
+		var data;
+		TinBase::Lock(":triggers");
+		try {
+			data = ReadFile("$db/triggers.bin");
+		} catch (var exc) {
+			TinBase::Unlock(":triggers");
+			throw exc;
+		}
+		TinBase::Unlock(":triggers");
+		if (!data)
+			return res;
+		var stored = UnBinarizeObject(data);
+		if (typeof stored != "array")
+			return res;
+
+		var prefix = db + ".";
+		var keys = GetKeys(stored);
+		for (var i = 0; i < length keys; i++) {
+			var k = keys[i];
+			// a file written by an older version may have the triggers of other databases too
+			if ((k) && (Pos(k, prefix) == 1) && (classof stored[k] == "Triggers")) {
+				var trigger = stored[k];
+				var info = QueryWorkerBase::TriggerEvents(trigger.OnInsert, trigger.OnUpdate, trigger.OnDelete, with_code);
+				var js = QueryWorkerBase::TriggerEvents(trigger.OnJSInsert, trigger.OnJSUpdate, trigger.OnJSDelete, with_code);
+				var before = QueryWorkerBase::TriggerEvents(trigger.OnJSBeforeInsert, trigger.OnJSBeforeUpdate, trigger.OnJSBeforeDelete, with_code);
+				if (length before)
+					js["before"] = before;
+				if (length js)
+					info["js"] = js;
+				if (length info)
+					res[SubStr(k, length prefix)] = info;
+			}
+		}
+		return res;
+	}
+
+	static TriggerEvents(on_insert, on_update, on_delete, with_code) {
+		var[] res;
+		res = new [];
+		if (on_insert)
+			res["insert"] = with_code ? on_insert : true;
+		if (on_update)
+			res["update"] = with_code ? on_update : true;
+		if (on_delete)
+			res["delete"] = with_code ? on_delete : true;
+		return res;
+	}
+
+	DoInfo(obj, sock, current_worker, storage_workers, idle_workers, ctx = null) {
 		var r = new R();
 		r.q = obj.q;
 		var type = "";
@@ -1350,6 +1404,8 @@ pragma used
 		if (type == "collections") {
 			r.p = new [];
 			list = DirectoryList::ListByExt(obj.d + "/", [""], true);
+			// the code only for the users who can set it
+			var triggers = QueryWorkerBase::CollectionTriggers(obj.d, (!ctx) || (ctx.code));
 			for (i = 0; i < length list; i++) {
 				d = list[i];
 				if (d) {
@@ -1368,6 +1424,8 @@ pragma used
 						if (indexes)
 							collection_data["bm25"] = indexes;
 					}
+					if (IsSet(triggers, d))
+						collection_data["triggers"] = triggers[d];
 					if (collection_data)
 						collection_data["name"] = d;
 					else
@@ -1617,7 +1675,7 @@ pragma used
 							obj.ctx_key = ctx.key;
 						}
 						if (obj.o == "INFO") {
-							DoInfo(obj, sock, current_worker, storage_workers, idle_workers);
+							DoInfo(obj, sock, current_worker, storage_workers, idle_workers, ctx);
 							return;
 						} else
 						if (obj.o == "PING") {
