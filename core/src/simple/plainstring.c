@@ -81,7 +81,9 @@ void plainstring_init(struct plainstring *str) {
 }
 
 struct plainstring *plainstring_new(void) {
-    struct plainstring *str = (struct plainstring *)PLAINSTRING_MALLOC(sizeof(struct plainstring));
+    // one byte more than needed, so INLINE_DATA(str) is always inside of this block and it can never be the address
+    // of another one (some allocators keep the blocks side by side). The allocated size is the same, after alignment.
+    struct plainstring *str = (struct plainstring *)PLAINSTRING_MALLOC(sizeof(struct plainstring) + 1);
     plainstring_init(str);
     return str;
 }

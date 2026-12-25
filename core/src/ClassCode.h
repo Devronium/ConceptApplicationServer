@@ -67,8 +67,10 @@ public:
     // Relocation() with a hint kept by the caller: the same instruction usually works with the same class
     inline INTEGER Relocation(INTEGER mid, unsigned short& hint) const {
 #ifndef HASH_RELOCATION
-        if ((RELOCATIONS) && (hint < pMEMBERS_COUNT) && (RELOCATIONS[hint].mid == mid))
-            return RELOCATIONS[hint].lid + 1;
+        // read only once: another thread using the same code can change it
+        const INTEGER index = *(const volatile unsigned short *)&hint;
+        if ((RELOCATIONS) && (index < pMEMBERS_COUNT) && (RELOCATIONS[index].mid == mid))
+            return RELOCATIONS[index].lid + 1;
 #endif
         return RelocationSearch(mid, hint);
     }
@@ -132,4 +134,6 @@ void *delegate_Class(const void *self);
 CLASS_MEMBERS_DOMAIN delegate_Member(const void *self);
 
 #endif // __CLASSCODE
+
+
 
