@@ -5,6 +5,77 @@
 
 POOLED_IMPLEMENTATION(CompiledClass)
 
+void CompiledClass_AllocMembers(struct CompiledClass *self, PIFAlizator *PIF, INTEGER count) {
+#ifndef SIMPLE_MULTI_THREADING
+    if (count <= MEMBERS_MAX_POOLED) {
+        MembersBlock *BLOCK = (MembersBlock *)PIF->MEMBERS_BLOCKS[count];
+        if (!BLOCK) {
+            BLOCK = (MembersBlock *)OBJECT_MALLOC(PIF, sizeof(MembersBlock) + sizeof(VariableDATA *) * count * MEMBERS_BLOCK_SLOTS);
+            BLOCK->NEXT       = NULL;
+            BLOCK->PREV       = NULL;
+            BLOCK->COUNT      = count;
+            BLOCK->FREE_SLOTS = MEMBERS_BLOCK_SLOTS;
+            BLOCK->FIRST_FREE = 0;
+            VariableDATA **slot = MEMBERS_SLOTS(BLOCK);
+            for (int i = 0; i < MEMBERS_BLOCK_SLOTS; i++, slot += count)
+                *(unsigned char *)slot = i + 1;
+            PIF->MEMBERS_BLOCKS[count] = BLOCK;
+        }
+        int           index = BLOCK->FIRST_FREE;
+        VariableDATA  **slot = MEMBERS_SLOTS(BLOCK) + index * count;
+        BLOCK->FIRST_FREE   = *(unsigned char *)slot;
+        self->_CONTEXT      = slot;
+        self->members_slot  = index;
+        if (!--BLOCK->FREE_SLOTS) {
+            // full: out of the list
+            MembersBlock *NEXT = BLOCK->NEXT;
+            PIF->MEMBERS_BLOCKS[count] = NEXT;
+            if (NEXT)
+                NEXT->PREV = NULL;
+        }
+        return;
+    }
+#endif
+    self->_CONTEXT     = (VariableDATA **)FAST_MALLOC(PIF, sizeof(VariableDATA *) * count);
+    self->members_slot = MEMBERS_NO_SLOT;
+}
+
+void CompiledClass_FreeMembers(struct CompiledClass *self, PIFAlizator *PIF) {
+    VariableDATA **slot = self->_CONTEXT;
+    if (!slot)
+        return;
+#ifndef SIMPLE_MULTI_THREADING
+    if (self->members_slot != MEMBERS_NO_SLOT) {
+        int          index  = self->members_slot;
+        int          count  = self->_Class->DataMembersCount;
+        MembersBlock *BLOCK = (MembersBlock *)(slot - index * count) - 1;
+        *(unsigned char *)slot = BLOCK->FIRST_FREE;
+        BLOCK->FIRST_FREE      = index;
+        if (!BLOCK->FREE_SLOTS++) {
+            // it was full: back in the list
+            MembersBlock *NEXT = (MembersBlock *)PIF->MEMBERS_BLOCKS[count];
+            BLOCK->PREV = NULL;
+            BLOCK->NEXT = NEXT;
+            if (NEXT)
+                NEXT->PREV = BLOCK;
+            PIF->MEMBERS_BLOCKS[count] = BLOCK;
+        } else
+        if ((BLOCK->FREE_SLOTS == MEMBERS_BLOCK_SLOTS) && ((BLOCK->NEXT) || (BLOCK->PREV))) {
+            // empty, and it is not the only one with free slots
+            if (BLOCK->PREV)
+                BLOCK->PREV->NEXT = BLOCK->NEXT;
+            else
+                PIF->MEMBERS_BLOCKS[count] = BLOCK->NEXT;
+            if (BLOCK->NEXT)
+                BLOCK->NEXT->PREV = BLOCK->PREV;
+            OBJECT_FREE(PIF, BLOCK);
+        }
+        return;
+    }
+#endif
+    FAST_FREE(PIF, slot);
+}
+
 struct CompiledClass *new_CompiledClass(void *PIF, const ClassCode *CC) {
     if (((PIFAlizator *)PIF)->in_gc) {
         AnsiException *Exc = new AnsiException(ERR639, 0, 639, "", CC->_DEBUG_INFO_FILENAME, CC->NAME, "");
@@ -18,7 +89,7 @@ struct CompiledClass *new_CompiledClass(void *PIF, const ClassCode *CC) {
     //---------------------------------
     INTEGER Count = self->_Class->DataMembersCount;
     if (Count) {
-        self->_CONTEXT = (VariableDATA **)FAST_MALLOC(PIF, sizeof(VariableDATA *) * Count);
+        CompiledClass_AllocMembers(self, (PIFAlizator *)PIF, Count);
         for (INTEGER i = 0; i < Count; i++)
             self->_CONTEXT[i] = 0;
     }
@@ -253,7 +324,7 @@ void CompiledClass_UnlinkObjects(struct CompiledClass *self) {
         }
     }
 
-    FAST_FREE(GET_PIF(self), self->_CONTEXT);
+    CompiledClass_FreeMembers(self, GET_PIF(self));
     self->_CONTEXT = 0;
 }
 
@@ -329,7 +400,7 @@ static void CompiledClass_Release(struct CompiledClass *self, SCStack *STACK_TRA
 #endif
         }
     }
-    FAST_FREE(PIF, self->_CONTEXT);
+    CompiledClass_FreeMembers(self, PIF);
 #ifndef USE_RECURSIVE_MARKINGS
     if (inspectPos) {
         for (unsigned int j = 0; j < inspectPos; j++) {
@@ -388,7 +459,7 @@ static void CompiledClass_Release(struct CompiledClass *self, SCStack *STACK_TRA
                         }
                     }
                 }
-                FAST_FREE(PIF, obj->_CONTEXT);
+                CompiledClass_FreeMembers(obj, PIF);
                 obj->_CONTEXT = NULL;
             }
             FreeClassObject(obj);

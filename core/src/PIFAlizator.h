@@ -213,7 +213,7 @@ typedef struct {
     void          *PREV;
     void          *PIF;
     unsigned char POOL_VARS;
-    unsigned char FIRST_VAR;
+    unsigned char FIRST_VAR; // first free slot, POOL_BLOCK_SIZE if none
 } VARPool;
 
 int ClearVariablesByCLSID(void *PIF, int CLSID);
@@ -365,6 +365,8 @@ public:
 
     void *CLASSPOOL;
     void *CACHEDCLASSPOOL;
+    // blocks for the members of the objects (see CompiledClass.h), by count of members
+    void *MEMBERS_BLOCKS[MEMBERS_MAX_POOLED + 1];
 
     void *ARRAYPOOL;
     void *CACHEDARRAYPOOL;

@@ -465,6 +465,7 @@ PIFAlizator::PIFAlizator(AnsiString INC_DIR, AnsiString LIB_DIR, AnsiString *S, 
     this->CACHEDPOOL         = 0;
     this->CLASSPOOL          = 0;
     this->CACHEDCLASSPOOL    = 0;
+    memset(this->MEMBERS_BLOCKS, 0, sizeof(this->MEMBERS_BLOCKS));
     this->ARRAYPOOL          = 0;
     this->CACHEDARRAYPOOL    = 0;
     this->RootInstance       = 0;
@@ -622,6 +623,16 @@ PIFAlizator::~PIFAlizator(void) {
         C_NEXT = (ClassPool *)C_POOL->NEXT;
         OBJECT_FREE(this, C_POOL);
         C_POOL = C_NEXT;
+    }
+
+    for (int i = 0; i <= MEMBERS_MAX_POOLED; i++) {
+        MembersBlock *M_BLOCK = (MembersBlock *)this->MEMBERS_BLOCKS[i];
+        while (M_BLOCK) {
+            MembersBlock *M_NEXT = M_BLOCK->NEXT;
+            OBJECT_FREE(this, M_BLOCK);
+            M_BLOCK = M_NEXT;
+        }
+        this->MEMBERS_BLOCKS[i] = NULL;
     }
 
     ArrayPool *A_POOL = (ArrayPool *)this->ARRAYPOOL;

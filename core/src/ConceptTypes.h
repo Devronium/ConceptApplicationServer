@@ -254,6 +254,8 @@ typedef struct tsVariableDATA {
     signed char    TYPE;
     signed char    IS_PROPERTY_RESULT;
     signed char    flags;
+    // used only while the slot is free: index of the next free slot of the pool (it fits in the padding)
+    unsigned char  next_free;
     POOLED(tsVariableDATA);
 } VariableDATA;
 
@@ -322,6 +324,8 @@ typedef struct tsRuntimeOptimizedElement {
     OPERATOR_ID_TYPE       Operator_ID;
     signed char            Operator_FLAGS;
     signed char            OperandReserved_TYPE;
+    // where this member was found last time in ClassCode::RELOCATIONS. It is always verified, so any value is safe.
+    unsigned short         relocation_hint;
     POOLED(tsRuntimeOptimizedElement)
 } RuntimeOptimizedElement;
 

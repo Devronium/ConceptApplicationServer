@@ -28,6 +28,11 @@ struct plainstring *plainstring_new_char(char c);
 struct plainstring *plainstring_new_int(int i);
 struct plainstring *plainstring_new_double(double d);
 struct plainstring *plainstring_new_plainstring(const struct plainstring *ps);
+struct plainstring *plainstring_new_buffer(const char *buffer, intptr_t size);
+struct plainstring *plainstring_new_sum(const struct plainstring *s1, const struct plainstring *s2);
+struct plainstring *plainstring_new_char_at(const struct plainstring *this_string, intptr_t index);
+char *plainstring_release(struct plainstring *this_string);
+void plainstring_reserve(struct plainstring *this_string, intptr_t size);
 char plainstring_char(const struct plainstring *this_string, intptr_t index);
 void plainstring_char_plainstring(const struct plainstring *this_string, intptr_t index, struct plainstring *ps);
 

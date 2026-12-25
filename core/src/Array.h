@@ -68,6 +68,8 @@ struct Array {
     int LINKS;
     signed char flags;
     signed char reachable;
+    // used only while the slot is free: index of the next free slot of the pool (it fits in the padding)
+    unsigned char next_free;
 };
 
 ARRAY_COUNT_TYPE Array_AddKey(struct Array *self, const char *KEY, ARRAY_COUNT_TYPE index);
@@ -106,7 +108,7 @@ typedef struct {
     void          *PREV;
     void          *PIF;
     unsigned char POOL_VARS;
-    unsigned char FIRST_VAR;
+    unsigned char FIRST_VAR; // first free slot, ARRAY_POOL_BLOCK_SIZE if none
 } ArrayPool;
 #endif // __ARRAY_H
 

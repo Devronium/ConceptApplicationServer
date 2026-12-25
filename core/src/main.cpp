@@ -125,8 +125,8 @@ void FreeMultipleVars(void **refVARs, int count) {
         if ((refVAR) && (!refVAR->LINKS)) {
             if (refVAR->flags >= 0) {
                 CURRENT = (VARPool *)(((uintptr_t)refVAR) - sizeof(VariableDATA) * (((VariableDATA *)refVAR)->flags) - POOL_OFFSET(VARPool, POOL));
-                if (((VariableDATA *)refVAR)->flags < CURRENT->FIRST_VAR)
-                    CURRENT->FIRST_VAR = ((VariableDATA *)refVAR)->flags;
+                refVAR->next_free  = CURRENT->FIRST_VAR;
+                CURRENT->FIRST_VAR = refVAR->flags;
                 pif = (PIFAlizator *)CURRENT->PIF;
                 pif->free_vars++;
                 ((VariableDATA *)refVAR)->flags = -1;
@@ -159,8 +159,8 @@ void FreeVAR(void *refVAR) {
 
     VARPool *CURRENT = (VARPool *)(((uintptr_t)refVAR) - sizeof(VariableDATA) * (((VariableDATA *)refVAR)->flags) - POOL_OFFSET(VARPool, POOL));
     ((PIFAlizator *)CURRENT->PIF)->free_vars++;
-    if (((VariableDATA *)refVAR)->flags < CURRENT->FIRST_VAR)
-        CURRENT->FIRST_VAR = ((VariableDATA *)refVAR)->flags;
+    ((VariableDATA *)refVAR)->next_free = CURRENT->FIRST_VAR;
+    CURRENT->FIRST_VAR = ((VariableDATA *)refVAR)->flags;
     ((VariableDATA *)refVAR)->flags = -1;
     CURRENT->POOL_VARS++;
     VARPool *PREV = (VARPool *)CURRENT->PREV;
@@ -193,12 +193,10 @@ void FreeVAR(void *refVAR) {
 
 // ---------------------------------------------------------------------------------------------
 // Variable pool allocators - optimized (AllocVAR / AllocMultipleVars)
-//  * "bump" state: every slot below FIRST_VAR is allocated and POOL_VARS counts the free ones, so
-//    POOL_VARS == POOL_BLOCK_SIZE - FIRST_VAR means ALL slots from FIRST_VAR to the end are free.
-//    That is the normal state with LIFO call frames (FreeMultipleVars lowers FIRST_VAR back), and
-//    AllocMultipleVars then hands out a run of slots with no per-slot "is it free?" test.
+//  * the free slots of a pool are linked: FIRST_VAR is the first one, and every free slot has the index of
+//    the next one in next_free. A slot is taken or freed directly, without looking for it.
 //  * AllocMultipleVars serves the whole request from the cached pool when it fits (one inline
-//    pass, counters updated once); fragmented pools use the scanning loop as before.
+//    pass, counters updated once).
 //  * AllocVAR hot path is inline and tiny; first pool / pool walk / new block are out of line.
 //  * the slot after the one handed out is prefetched for writing.
 // ---------------------------------------------------------------------------------------------
@@ -218,20 +216,27 @@ void FreeVAR(void *refVAR) {
  #endif
 #endif
 
-// Takes one free slot from 'pool' (everything below FIRST_VAR is allocated). NULL if none found.
-// Caller has checked POOL_VARS != 0 and updates free_vars / the cache.
-static inline VariableDATA *varpool_take1(VARPool *pool) {
-    int           i = pool->FIRST_VAR;
-    VariableDATA *v = pool->POOL + i;
-    for (; i < POOL_BLOCK_SIZE; i++, v++) {
-        if (v->flags == -1) {
-            v->flags = i;
-            int left        = --pool->POOL_VARS;
-            pool->FIRST_VAR = left ? i + 1 : POOL_BLOCK_SIZE;
-            return v;
-        }
+// Links all the slots of a new block, starting with 'first', in the list of free slots.
+template <class POOLT>
+static inline void pool_link_free(POOLT *pool, int first, int block) {
+    for (int i = first; i < block; i++) {
+        pool->POOL[i].flags     = -1;
+        pool->POOL[i].next_free = i + 1;
     }
-    return NULL;
+    pool->FIRST_VAR = first;
+    pool->POOL_VARS = block - first;
+}
+
+// Takes one free slot from 'pool'. NULL if none. Updates only the pool.
+static inline VariableDATA *varpool_take1(VARPool *pool) {
+    int i = pool->FIRST_VAR;
+    if (i >= POOL_BLOCK_SIZE)
+        return NULL;
+    VariableDATA *v = pool->POOL + i;
+    pool->FIRST_VAR = v->next_free;
+    pool->POOL_VARS--;
+    v->flags = i;
+    return v;
 }
 
 // Takes up to 'want' free slots from 'pool' in one pass; counters of the pool are updated once.
@@ -241,31 +246,17 @@ static inline int varpool_grab(VARPool *pool, void **context, int &offset, int w
     int n     = avail < want ? avail : want;
     if (n <= 0)
         return 0;
-    int           i   = pool->FIRST_VAR;
-    VariableDATA  *v  = pool->POOL + i;
-    void          **out = context + offset;
-    if (avail == POOL_BLOCK_SIZE - i) {
-        // bump: everything from FIRST_VAR on is free, no need to look at the slots
-        for (int k = 0; k < n; k++) {
-            v[k].flags = i + k;
-            out[k]     = &v[k];
-        }
-        i += n;
-    } else {
-        int taken = 0;
-        for (; (taken < n) && (i < POOL_BLOCK_SIZE); i++, v++) {
-            if (v->flags == -1) {
-                v->flags     = i;
-                out[taken++] = v;
-            }
-        }
-        n = taken;
-        if (!n)
-            return 0;
+    int  i     = pool->FIRST_VAR;
+    void **out = context + offset;
+    for (int k = 0; k < n; k++) {
+        VariableDATA *v = pool->POOL + i;
+        v->flags = i;
+        out[k]   = v;
+        i        = v->next_free;
     }
     offset          += n;
     pool->POOL_VARS  = avail - n;
-    pool->FIRST_VAR  = pool->POOL_VARS ? i : POOL_BLOCK_SIZE;
+    pool->FIRST_VAR  = i;
     return n;
 }
 
@@ -311,13 +302,10 @@ static POOL_NOINLINE int varpool_fill(PIFAlizator *P, VARPool *head, VARPool *st
 static POOL_NOINLINE VARPool *varpool_first(PIFAlizator *P) {
     void    *PIF  = P;
     VARPool *POOL = (VARPool *)FAST_MALLOC(PIF, sizeof(VARPool));
-    POOL->POOL_VARS = POOL_BLOCK_SIZE;
-    POOL->FIRST_VAR = 0;
     POOL->NEXT      = NULL;
     POOL->PREV      = NULL;
     POOL->PIF       = PIF;
-    for (int i = 0; i < POOL_BLOCK_SIZE; i++)
-        POOL->POOL[i].flags = -1;
+    pool_link_free(POOL, 0, POOL_BLOCK_SIZE);
     P->POOL       = POOL;
     P->free_vars += POOL_BLOCK_SIZE;
     return POOL;
@@ -345,18 +333,14 @@ static POOL_NOINLINE void varpool_alloc_slow(PIFAlizator *P, void **context, int
             exit(-100);
         }
         int take = count < POOL_BLOCK_SIZE ? count : POOL_BLOCK_SIZE;
-        NEXT_POOL->FIRST_VAR = take;
-        NEXT_POOL->POOL_VARS = POOL_BLOCK_SIZE - take;
+        pool_link_free(NEXT_POOL, take, POOL_BLOCK_SIZE);
         P->free_vars        += NEXT_POOL->POOL_VARS;
         NEXT_POOL->PIF       = PIF;
         VariableDATA *v = NEXT_POOL->POOL;
-        int i;
-        for (i = 0; i < take; i++) {
+        for (int i = 0; i < take; i++) {
             v[i].flags        = i;
             context[offset++] = &v[i];
         }
-        for (; i < POOL_BLOCK_SIZE; i++)
-            v[i].flags = -1;
         count -= take;
 
         NEXT_POOL->PREV = POOL->PREV;
@@ -409,12 +393,9 @@ static POOL_NOINLINE void *varpool_alloc1_slow(PIFAlizator *P) {
         P->out->ClientError(ERR1400 "\n");
         exit(-100);
     }
-    NEXT_POOL->FIRST_VAR = 1;
     NEXT_POOL->PIF       = PIF;
-    NEXT_POOL->POOL_VARS = POOL_BLOCK_SIZE - 1;
+    pool_link_free(NEXT_POOL, 1, POOL_BLOCK_SIZE);
     P->free_vars        += NEXT_POOL->POOL_VARS;
-    for (int i = 1; i < POOL_BLOCK_SIZE; i++)
-        NEXT_POOL->POOL[i].flags = -1;
     NEXT_POOL->PREV = POOL->PREV;
     NEXT_POOL->NEXT = POOL;
     POOL->PREV      = NEXT_POOL;
@@ -512,24 +493,22 @@ int ModuleCollectPending(void *PIF) {
 #endif
 }
 
-// Takes the first free slot of 'pool' at or after FIRST_VAR (everything below FIRST_VAR is allocated).
+// Takes the first free slot of 'pool'.
 // Keeps the cached pool pointing at a pool that still has room: when this one fills up,
 // the cache moves on to the next pool in the list instead of staying on a full pool.
 template <class POOLT, class OBJT, class CNT, class CACHEDT>
 static inline OBJT *pool_take(POOLT *pool, CNT &free_count, CACHEDT &cached, int block) {
-    OBJT *o = pool->POOL + pool->FIRST_VAR;
-    for (int i = pool->FIRST_VAR; i < block; i++, o++) {
-        if (o->flags == -1) {
-            o->flags     = i;
-            o->reachable = 0;
-            int left        = --pool->POOL_VARS;
-            pool->FIRST_VAR = left ? i + 1 : block;
-            if (--free_count)
-                cached = left ? pool : (POOLT *)pool->NEXT;
-            return o;
-        }
-    }
-    return NULL;
+    int i = pool->FIRST_VAR;
+    if (i >= block)
+        return NULL;
+    OBJT *o = pool->POOL + i;
+    pool->FIRST_VAR = o->next_free;
+    o->flags        = i;
+    o->reachable    = 0;
+    int left        = --pool->POOL_VARS;
+    if (--free_count)
+        cached = left ? pool : (POOLT *)pool->NEXT;
+    return o;
 }
 
 // Looks for a free slot starting at the cached pool. If the walk falls off the end of the list,
@@ -593,16 +572,12 @@ void *AllocClassObject(void *PIF) {
     }
 
     ClassPool *POOL = (ClassPool *)P->CLASSPOOL;
-    int       i;
     if (!POOL) {
         POOL            = (ClassPool *)OBJECT_MALLOC(PIF, sizeof(ClassPool));
-        POOL->FIRST_VAR = 0;
-        POOL->POOL_VARS = OBJECT_POOL_BLOCK_SIZE;
         POOL->NEXT      = NULL;
         POOL->PREV      = NULL;
         POOL->PIF       = PIF;
-        for (i = 0; i < OBJECT_POOL_BLOCK_SIZE; i++)
-            POOL->POOL[i].flags = -1;
+        pool_link_free(POOL, 0, OBJECT_POOL_BLOCK_SIZE);
         P->CLASSPOOL           = POOL;
         P->free_class_objects += OBJECT_POOL_BLOCK_SIZE;
     }
@@ -618,12 +593,9 @@ void *AllocClassObject(void *PIF) {
         P->out->ClientError(ERR1400 "\n");
         exit(-100);
     }
-    NEXT_POOL->FIRST_VAR = 1;
     NEXT_POOL->PIF       = PIF;
-    NEXT_POOL->POOL_VARS = OBJECT_POOL_BLOCK_SIZE - 1;
+    pool_link_free(NEXT_POOL, 1, OBJECT_POOL_BLOCK_SIZE);
     P->free_class_objects += NEXT_POOL->POOL_VARS;
-    for (i = 1; i < OBJECT_POOL_BLOCK_SIZE; i++)
-        NEXT_POOL->POOL[i].flags = -1;
     NEXT_POOL->PREV = POOL->PREV;
     NEXT_POOL->NEXT = POOL;
     POOL->PREV      = NEXT_POOL;
@@ -648,8 +620,8 @@ void FreeClassObject(void *refObject) {
     // memset(refObject, 0, sizeof(CompiledClass));
     ((PIFAlizator *)PIF)->object_count--;
     PIF->free_class_objects++;
-    if (((struct CompiledClass *)refObject)->flags < CURRENT->FIRST_VAR)
-        CURRENT->FIRST_VAR = ((struct CompiledClass *)refObject)->flags;
+    ((struct CompiledClass *)refObject)->next_free = CURRENT->FIRST_VAR;
+    CURRENT->FIRST_VAR = ((struct CompiledClass *)refObject)->flags;
     ((struct CompiledClass *)refObject)->flags = -1;
     CURRENT->POOL_VARS++;
     ClassPool *PREV = (ClassPool *)CURRENT->PREV;
@@ -746,16 +718,12 @@ void *AllocArray(void *PIF, bool skip_top) {
     }
 
     ArrayPool *POOL = (ArrayPool *)P->ARRAYPOOL;
-    int       i;
     if (!POOL) {
         POOL            = (ArrayPool *)OBJECT_MALLOC(PIF, sizeof(ArrayPool));
-        POOL->FIRST_VAR = 0;
-        POOL->POOL_VARS = ARRAY_POOL_BLOCK_SIZE;
         POOL->NEXT      = NULL;
         POOL->PREV      = NULL;
         POOL->PIF       = PIF;
-        for (i = 0; i < ARRAY_POOL_BLOCK_SIZE; i++)
-            POOL->POOL[i].flags = -1;
+        pool_link_free(POOL, 0, ARRAY_POOL_BLOCK_SIZE);
         P->ARRAYPOOL    = POOL;
         P->free_arrays += ARRAY_POOL_BLOCK_SIZE;
     }
@@ -771,12 +739,9 @@ void *AllocArray(void *PIF, bool skip_top) {
         P->out->ClientError(ERR1400 "\n");
         exit(-100);
     }
-    NEXT_POOL->FIRST_VAR = 1;
     NEXT_POOL->PIF       = PIF;
-    NEXT_POOL->POOL_VARS = ARRAY_POOL_BLOCK_SIZE - 1;
+    pool_link_free(NEXT_POOL, 1, ARRAY_POOL_BLOCK_SIZE);
     P->free_arrays += NEXT_POOL->POOL_VARS;
-    for (i = 1; i < ARRAY_POOL_BLOCK_SIZE; i++)
-        NEXT_POOL->POOL[i].flags = -1;
     NEXT_POOL->PREV = POOL->PREV;
     NEXT_POOL->NEXT = POOL;
     POOL->PREV      = NEXT_POOL;
@@ -806,8 +771,8 @@ void FreeArray(void *refObject) {
     ALLOC_LOCK
         ((PIFAlizator *)PIF)->object_count--;
     PIF->free_arrays++;
-    if (((struct Array *)refObject)->flags < CURRENT->FIRST_VAR)
-        CURRENT->FIRST_VAR = ((struct Array *)refObject)->flags;
+    ((struct Array *)refObject)->next_free = CURRENT->FIRST_VAR;
+    CURRENT->FIRST_VAR = ((struct Array *)refObject)->flags;
     ((struct Array *)refObject)->flags = -1;
     CURRENT->POOL_VARS++;
     ArrayPool *PREV = (ArrayPool *)CURRENT->PREV;
@@ -1234,8 +1199,12 @@ int CheckReachability(void *PIF, bool skip_top) {
     ((PIFAlizator *)PIF)->in_gc = 0;
     ((PIFAlizator *)PIF)->last_gc_run = ((PIFAlizator *)PIF)->object_count;
 
-    if (res > ((PIFAlizator *)PIF)->dirty_limit / 10)
-        ((PIFAlizator *)PIF)->dirty_limit = 1000;
+    if (res > ((PIFAlizator *)PIF)->dirty_limit / 10) {
+        // a lot of garbage: collect more often, but not more than the size of what is alive justifies,
+        // because every collection walks all of it
+        int limit = ((PIFAlizator *)PIF)->object_count / 16;
+        ((PIFAlizator *)PIF)->dirty_limit = (limit > 1000) ? limit : 1000;
+    }
     return res;
 }
 

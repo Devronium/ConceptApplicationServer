@@ -38,6 +38,8 @@ extern "C" {
 #define POOL_BLOCK_SIZE           127
 #define OBJECT_POOL_BLOCK_SIZE    124
 #define ARRAY_POOL_BLOCK_SIZE     124
+// the members array of the objects with at most this count of members is allocated in blocks (see CompiledClass.h)
+#define MEMBERS_MAX_POOLED        8
 // 8k * sizeof(void *) buffer
 #define BLOCK_STACK_SIZE          8192 //1024
 

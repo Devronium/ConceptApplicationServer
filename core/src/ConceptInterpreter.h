@@ -26,12 +26,12 @@ extern "C" {
 #define CONCEPT_STRING_SET_CSTR(VARIABLE, cstr) { if (VARIABLE->CLASS_DATA) { plainstring_set((struct plainstring *)VARIABLE->CLASS_DATA, cstr); } else { VARIABLE->CLASS_DATA = plainstring_new_str(cstr); } }
 #define CONCEPT_STRING_REPLACE(VARIABLE, VARIABLE2, index) plainstring_replace_char_with_string((struct plainstring *)VARIABLE->CLASS_DATA, (struct plainstring *)VARIABLE2->CLASS_DATA, index)
 #define NEW_CONCEPT_STRING(VARIABLE)            (VARIABLE->CLASS_DATA = plainstring_new())
-#define NEW_CONCEPT_SUM(VARIABLE, A, B)         {VARIABLE->CLASS_DATA = plainstring_new(); plainstring_sum_of_2((struct plainstring *)VARIABLE->CLASS_DATA, (struct plainstring *)A->CLASS_DATA, (struct plainstring *)B->CLASS_DATA); }
+#define NEW_CONCEPT_SUM(VARIABLE, A, B)         (VARIABLE->CLASS_DATA = plainstring_new_sum((struct plainstring *)A->CLASS_DATA, (struct plainstring *)B->CLASS_DATA))
 #define NEW_CONCEPT_STRING2(VARIABLE, VARIABLE2)(VARIABLE->CLASS_DATA = plainstring_new_plainstring((struct plainstring *)VARIABLE2->CLASS_DATA))
 #define NEW_CONCEPT_STRING_CSTR(VARIABLE, cstr) (VARIABLE->CLASS_DATA = plainstring_new_str(cstr))
-#define NEW_CONCEPT_STRING_BUFFER(VARIABLE,b,l) { VARIABLE->CLASS_DATA = plainstring_new();  plainstring_loadbuffer((struct plainstring *)VARIABLE->CLASS_DATA, b, l);}
+#define NEW_CONCEPT_STRING_BUFFER(VARIABLE,b,l) { VARIABLE->CLASS_DATA = plainstring_new_buffer(b, l); }
 
-#define NEW_CONCEPT_STRING_INDEX(VARIABLE, VARIABLE2, index) { VARIABLE->CLASS_DATA = plainstring_new(); plainstring_char_plainstring((struct plainstring *)VARIABLE2->CLASS_DATA, index, (struct plainstring *)VARIABLE->CLASS_DATA); }
+#define NEW_CONCEPT_STRING_INDEX(VARIABLE, VARIABLE2, index) { VARIABLE->CLASS_DATA = plainstring_new_char_at((struct plainstring *)VARIABLE2->CLASS_DATA, index); }
 
 #define CONCEPT_C_STRING(VARIABLE)              (VARIABLE->CLASS_DATA ? plainstring_c_str((struct plainstring *)VARIABLE->CLASS_DATA) : "")
 #define CONCEPT_C_LENGTH(VARIABLE)              (VARIABLE->CLASS_DATA ? plainstring_len((struct plainstring *)VARIABLE->CLASS_DATA) : 0)

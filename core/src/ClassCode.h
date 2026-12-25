@@ -64,6 +64,16 @@ public:
     POOLED(ClassCode)
     void BuildParameterError(PIFAlizator *PIF, int line, int FORMAL_PARAM_COUNT, const ClassMember *pMEMBER_i, SCStack *PREV, int ack_error = 1) const;
 
+    // Relocation() with a hint kept by the caller: the same instruction usually works with the same class
+    inline INTEGER Relocation(INTEGER mid, unsigned short& hint) const {
+#ifndef HASH_RELOCATION
+        if ((RELOCATIONS) && (hint < pMEMBERS_COUNT) && (RELOCATIONS[hint].mid == mid))
+            return RELOCATIONS[hint].lid + 1;
+#endif
+        return RelocationSearch(mid, hint);
+    }
+    INTEGER RelocationSearch(INTEGER mid, unsigned short& hint) const;
+
     int Inherits(INTEGER CLSID) const;
     int GetAbsoluteMemberID(int mid) const;
     int BoundMember(PIFAlizator *PIF, ClassMember *CM, ClassCode *Sender);

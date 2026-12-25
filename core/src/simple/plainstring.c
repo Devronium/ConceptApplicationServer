@@ -20,6 +20,22 @@ static const char *null_string = "";
 
 #define MEMCPY    fast_memcpy
 
+// A short text is kept in the same memory block as the string, after it: one allocation instead of two.
+// Only the plainstring_new_* functions do this. DATA is compared with this address before it is freed or resized.
+#define INLINE_SIZE             24
+#define INLINE_DATA(s)          ((char *)((s) + 1))
+#define FREE_BUFFER(s, ptr)     { if ((ptr) != INLINE_DATA(s)) PLAINSTRING_FREE(ptr); }
+
+static char *plainstring_resize(struct plainstring *this_string, intptr_t size) {
+    if ((this_string->DATA) && (this_string->DATA == INLINE_DATA(this_string))) {
+        char *data = (char *)PLAINSTRING_MALLOC(size);
+        if (data)
+            memcpy(data, this_string->DATA, size < INLINE_SIZE ? size : INLINE_SIZE);
+        return data;
+    }
+    return (char *)PLAINSTRING_REALLOC(this_string->DATA, size);
+}
+
 void *plainstring_core_new(size_t size) {
     return PLAINSTRING_MALLOC(size);
 }
@@ -70,46 +86,84 @@ struct plainstring *plainstring_new(void) {
     return str;
 }
 
-struct plainstring *plainstring_new_str(const char *value) {
-    struct plainstring *str = plainstring_new();
-    if (!str)
-        return str;
-    if ((value) && (value[0]))
-        plainstring_set(str, value);
+// a string with room for len characters (LENGTH is set, the text must be copied by the caller)
+static struct plainstring *plainstring_new_len(intptr_t len) {
+    struct plainstring *str;
+    if (len <= 0)
+        return plainstring_new();
+    if (len < INLINE_SIZE) {
+        str = (struct plainstring *)PLAINSTRING_MALLOC(sizeof(struct plainstring) + INLINE_SIZE);
+        if (!str)
+            return str;
+        str->DATA = INLINE_DATA(str);
+        str->DATA_SIZE = INLINE_SIZE;
+    } else {
+        str = plainstring_new();
+        if (!str)
+            return str;
+        str->DATA_SIZE = ((len + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
+        str->DATA = (char *)PLAINSTRING_MALLOC(str->DATA_SIZE);
+        if (!str->DATA) {
+            str->DATA_SIZE = 0;
+            return str;
+        }
+    }
+    str->EXTRA_DATA = 0;
+    str->LENGTH = len;
+    str->DATA[len] = 0;
     return str;
+}
+
+struct plainstring *plainstring_new_buffer(const char *buffer, intptr_t size) {
+    struct plainstring *str = plainstring_new_len(buffer ? size : 0);
+    if ((str) && (str->LENGTH)) {
+        MEMCPY(str->DATA, buffer, size);
+    }
+    return str;
+}
+
+struct plainstring *plainstring_new_sum(const struct plainstring *s1, const struct plainstring *s2) {
+    intptr_t len1 = ((s1) && (s1->DATA)) ? s1->LENGTH : 0;
+    intptr_t len2 = ((s2) && (s2->DATA)) ? s2->LENGTH : 0;
+    struct plainstring *str = plainstring_new_len(len1 + len2);
+    if ((str) && (str->LENGTH)) {
+        if (len1)
+            memcpy(str->DATA, s1->DATA, len1);
+        if (len2)
+            memcpy(str->DATA + len1, s2->DATA, len2);
+    }
+    return str;
+}
+
+struct plainstring *plainstring_new_str(const char *value) {
+    return plainstring_new_buffer(value, value ? strlen(value) : 0);
 }
 
 struct plainstring *plainstring_new_char(char c) {
-    struct plainstring *str = plainstring_new();
-    if (!str)
-        return str;
-    plainstring_set_char(str, c);
-    return str;
+    return plainstring_new_buffer(&c, 1);
 }
 
 struct plainstring *plainstring_new_int(int i) {
-    struct plainstring *str = plainstring_new();
-    if (!str)
-        return str;
-    plainstring_set_int(str, i);
-    return str;
+    char buffer[MAX_DECIMALS];
+    sprintf(buffer, "%i", i);
+    return plainstring_new_str(buffer);
 }
 
 struct plainstring *plainstring_new_double(double d) {
-    struct plainstring *str = plainstring_new();
-    if (!str)
-        return str;
-    plainstring_set_double(str, d);
-    return str;
+    char buffer[MAX_DECIMALS];
+    cstr_loaddouble(buffer, d);
+    return plainstring_new_str(buffer);
 }
 
 struct plainstring *plainstring_new_plainstring(const struct plainstring *ps) {
-    struct plainstring *str = plainstring_new();
-    if (!str)
-        return str;
-    if (ps)
-        plainstring_loadbuffer(str, ps->DATA, ps->LENGTH);
-    return str;
+    return ps ? plainstring_new_buffer(ps->DATA, ps->LENGTH) : plainstring_new();
+}
+
+// the character from index, or an empty string
+struct plainstring *plainstring_new_char_at(const struct plainstring *this_string, intptr_t index) {
+    if ((this_string) && (this_string->DATA) && (index >= 0) && (index < this_string->LENGTH))
+        return plainstring_new_buffer(&this_string->DATA[index], 1);
+    return plainstring_new();
 }
 
 char plainstring_char(const struct plainstring *this_string, intptr_t index) {
@@ -131,7 +185,7 @@ void plainstring_char_plainstring(const struct plainstring *this_string, intptr_
     }
     if (ps->DATA) {
         if (ps->DATA_SIZE >= 0)
-            PLAINSTRING_FREE(ps->DATA);
+            FREE_BUFFER(ps, ps->DATA);
         ps->DATA = 0;
         ps->DATA_SIZE = 0;
         ps->LENGTH = 0;
@@ -341,11 +395,11 @@ void plainstring_set(struct plainstring *this_string, const char *value) {
             if (len + 1 >= this_string->DATA_SIZE) {
                 this_string->DATA_SIZE  = ((len + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
                 char *orig_data         = this_string->DATA;
-                this_string->DATA       = (char *)PLAINSTRING_REALLOC(this_string->DATA, this_string->DATA_SIZE);
+                this_string->DATA       = plainstring_resize(this_string, this_string->DATA_SIZE);
                 if (!this_string->DATA) {
                     this_string->DATA_SIZE = 0;
                     this_string->LENGTH = 0;
-                    PLAINSTRING_FREE(orig_data);
+                    FREE_BUFFER(this_string, orig_data);
                 }
             }
             if (this_string->DATA) {
@@ -383,7 +437,7 @@ void plainstring_set_plainstring(struct plainstring *this_string, const struct p
 
     if (this_string->DATA) {
         if (this_string->DATA_SIZE - ps->LENGTH > BLOCK_SIZE) {
-            PLAINSTRING_FREE(this_string->DATA);
+            FREE_BUFFER(this_string, this_string->DATA);
             this_string->DATA = 0;
             this_string->DATA_SIZE = 0;
         } else
@@ -395,7 +449,7 @@ void plainstring_set_plainstring(struct plainstring *this_string, const struct p
         this_string->LENGTH = ps->LENGTH;
         if (ps->LENGTH + 1 >= this_string->DATA_SIZE) {
 
-            PLAINSTRING_FREE(this_string->DATA);
+            FREE_BUFFER(this_string, this_string->DATA);
             this_string->DATA_SIZE = ((ps->LENGTH + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
             this_string->DATA = (char *)PLAINSTRING_MALLOC(this_string->DATA_SIZE);
         }
@@ -417,11 +471,11 @@ void plainstring_add(struct plainstring *this_string, const char *value) {
         if (this_string->DATA_SIZE < this_string->LENGTH + 1) {
             this_string->DATA_SIZE = ((this_string->LENGTH + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
             char *orig_data = this_string->DATA;
-            this_string->DATA = (char *)PLAINSTRING_REALLOC(this_string->DATA, this_string->DATA_SIZE);
+            this_string->DATA = plainstring_resize(this_string, this_string->DATA_SIZE);
             if (!this_string->DATA) {
                 this_string->DATA_SIZE = 0;
                 this_string->LENGTH = 0;
-                PLAINSTRING_FREE(orig_data);
+                FREE_BUFFER(this_string, orig_data);
                 return;
             }
             MEMCPY(this_string->DATA + len, value, len_value + 1);
@@ -440,7 +494,7 @@ void plainstring_add_char(struct plainstring *this_string, char c) {
         this_string->DATA[this_string->LENGTH]   = 0;
     } else {
         this_string->DATA_SIZE += BLOCK_SIZE;
-        this_string->DATA = (char *)PLAINSTRING_REALLOC(this_string->DATA, this_string->DATA_SIZE);
+        this_string->DATA = plainstring_resize(this_string, this_string->DATA_SIZE);
         this_string->DATA[this_string->LENGTH++] = c;
         this_string->DATA[this_string->LENGTH] = 0;
     }
@@ -513,7 +567,7 @@ int plainstring_loadfile(struct plainstring *this_string, const char *filename) 
         size = ftell(in);
 #endif
         fseek(in, 0, SEEK_SET);
-        PLAINSTRING_FREE(this_string->DATA);
+        FREE_BUFFER(this_string, this_string->DATA);
 
         this_string->DATA_SIZE  = ((size + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
         this_string->DATA        = (char *)PLAINSTRING_MALLOC(this_string->DATA_SIZE);
@@ -551,10 +605,12 @@ void plainstring_loadbuffer(struct plainstring *this_string, const char *buffer,
     void *PLAINSTRING_FREE_after = NULL;
     plainstring_detachsubbuffer(this_string);
 
-    if ((this_string->DATA) && (buffer == this_string->DATA))
-        PLAINSTRING_FREE_after = this_string->DATA;
-    else
-        PLAINSTRING_FREE(this_string->DATA);
+    if ((this_string->DATA) && (buffer == this_string->DATA)) {
+        if (this_string->DATA != INLINE_DATA(this_string))
+            PLAINSTRING_FREE_after = this_string->DATA;
+    } else {
+        FREE_BUFFER(this_string, this_string->DATA);
+    }
     if (size < 0)
         size = 0;
 
@@ -562,6 +618,7 @@ void plainstring_loadbuffer(struct plainstring *this_string, const char *buffer,
     this_string->LENGTH = size;
     if (!size) {
         this_string->DATA_SIZE = 0;
+        PLAINSTRING_FREE(PLAINSTRING_FREE_after);
         return;
     }
     this_string->DATA_SIZE = ((size + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
@@ -591,12 +648,12 @@ void plainstring_addbuffer(struct plainstring *this_string, const char *buffer, 
             this_string->DATA_SIZE = ((this_string->LENGTH + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
 
             char *orig_data = this_string->DATA;
-            this_string->DATA = (char *)PLAINSTRING_REALLOC(this_string->DATA, this_string->DATA_SIZE);
+            this_string->DATA = plainstring_resize(this_string, this_string->DATA_SIZE);
             if (this_string->DATA) {
                 MEMCPY(this_string->DATA + len, buffer, size);
                 this_string->DATA[this_string->LENGTH] = 0;
             } else {
-                PLAINSTRING_FREE(orig_data);
+                FREE_BUFFER(this_string, orig_data);
                 this_string->LENGTH    = 0;
                 this_string->DATA_SIZE = 0;
             }
@@ -611,7 +668,7 @@ void plainstring_addbuffer(struct plainstring *this_string, const char *buffer, 
 
 void plainstring_linkbuffer(struct plainstring *this_string, char *buffer, intptr_t size) {
     plainstring_detachsubbuffer(this_string);
-    PLAINSTRING_FREE(this_string->DATA);
+    FREE_BUFFER(this_string, this_string->DATA);
     if (size < 0)
         size = 0;
 
@@ -625,7 +682,7 @@ void plainstring_linkbuffer(struct plainstring *this_string, char *buffer, intpt
 
 void plainstring_linksubbuffer(struct plainstring *this_string, char *buffer, intptr_t size) {
     plainstring_detachsubbuffer(this_string);
-    PLAINSTRING_FREE(this_string->DATA);
+    FREE_BUFFER(this_string, this_string->DATA);
     if (size < 0)
         size = 0;
 
@@ -680,14 +737,15 @@ void plainstring_increasebuffer(struct plainstring *this_string, intptr_t size) 
         this_string->DATA_SIZE = (new_len / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
 
         char *orig_data = this_string->DATA;
-        this_string->DATA = (char *)PLAINSTRING_REALLOC(this_string->DATA, this_string->DATA_SIZE);
+        this_string->DATA = plainstring_resize(this_string, this_string->DATA_SIZE);
         if (!this_string->DATA) {
             this_string->DATA_SIZE = ((this_string->LENGTH + size + 1) / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
-            this_string->DATA = (char *)PLAINSTRING_REALLOC(orig_data, this_string->DATA_SIZE);
+            this_string->DATA = orig_data;
+            this_string->DATA = plainstring_resize(this_string, this_string->DATA_SIZE);
             if (!this_string->DATA) {
                 this_string->DATA_SIZE = 0;
                 this_string->LENGTH = 0;
-                PLAINSTRING_FREE(orig_data);
+                FREE_BUFFER(this_string, orig_data);
             }
         }
     }
@@ -705,7 +763,7 @@ void plainstring_asg(struct plainstring *this_string, const struct plainstring *
     intptr_t size = s->LENGTH;
 
     if ((size < this_string->LENGTH) || (!this_string->DATA)) {
-        PLAINSTRING_FREE(this_string->DATA);
+        FREE_BUFFER(this_string, this_string->DATA);
 
         this_string->DATA = 0;
         this_string->LENGTH = 0;
@@ -746,11 +804,11 @@ void plainstring_replace_char_with_string(struct plainstring *this_string, const
         if (len > (uintptr_t)this_string->DATA_SIZE) {
             this_string->DATA_SIZE = (len / BLOCK_SIZE) * BLOCK_SIZE + BLOCK_SIZE;
             char *orig_data        = this_string->DATA;
-            this_string->DATA      = (char *)PLAINSTRING_REALLOC(this_string->DATA, this_string->DATA_SIZE);
+            this_string->DATA      = plainstring_resize(this_string, this_string->DATA_SIZE);
             if (!this_string->DATA) {
                 this_string->DATA_SIZE = 0;
                 this_string->LENGTH = 0;
-                PLAINSTRING_FREE(orig_data);
+                FREE_BUFFER(this_string, orig_data);
             }
         }
         if (this_string->DATA) {
@@ -812,5 +870,24 @@ void plainstring_delete(struct plainstring *this_string) {
 
 void plainstring_deinit(struct plainstring *this_string) {
     plainstring_detachsubbuffer(this_string);
-    PLAINSTRING_FREE(this_string->DATA);
+    FREE_BUFFER(this_string, this_string->DATA);
+}
+
+// The buffer of the string, owned by the caller from now on (free it with plainstring_core_free). The string is reset.
+char *plainstring_release(struct plainstring *this_string) {
+    plainstring_ownsubbuffer(this_string);
+
+    char *data = this_string->DATA;
+    if ((data) && (data == INLINE_DATA(this_string)))
+        data = plainstring_resize(this_string, INLINE_SIZE);
+    if (data)
+        plainstring_init(this_string);
+    return data;
+}
+
+// room for at least size bytes
+void plainstring_reserve(struct plainstring *this_string, intptr_t size) {
+    plainstring_ownsubbuffer(this_string);
+    if (size > this_string->DATA_SIZE)
+        plainstring_increasebuffer(this_string, size - this_string->LENGTH);
 }

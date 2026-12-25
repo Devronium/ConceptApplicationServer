@@ -3110,6 +3110,11 @@ void ConceptInterpreter_AnalizeInstructionPath(struct ConceptInterpreter *self, 
 }
 #endif
 
+// The member that was read is the right operand of the next instruction, and the left one is an object: its class
+// can overload the operator with a parameter by reference - operator=(var a) - so it needs the member, not a copy
+#define NEXT_LEFT_IS_OBJECT(OE) \
+    ((OE[1].OperandRight_ID == OE->Result_ID) && (OE[1].OperandLeft_ID > 0) && (LOCAL_CONTEXT [OE[1].OperandLeft_ID - 1]) && (LOCAL_CONTEXT [OE[1].OperandLeft_ID - 1]->TYPE == VARIABLE_CLASS))
+
 int ConceptInterpreter_StacklessInterpret(PIFAlizator *PIF, GreenThreadCycle *GREEN) {
     char          *STATIC_ERROR = 0;
     ParamList     *FORMAL_PARAMETERS;
@@ -3295,7 +3300,7 @@ int ConceptInterpreter_StacklessInterpret(PIFAlizator *PIF, GreenThreadCycle *GR
                         //-------------------------------------------//
 #ifndef SIMPLE_MULTI_THREADING
                         not_executed = true;
-                        relocation = CCTEMP->_Class->Relocation(OE->OperandRight_ID - 1);
+                        relocation = CCTEMP->_Class->Relocation(OE->OperandRight_ID - 1, OE->relocation_hint);
                         pMEMBER_i = relocation ? CCTEMP->_Class->pMEMBERS [relocation - 1] : 0;
                         if ((pMEMBER_i) && ((CCTEMP->_Class == THIS_REF->OWNER->Defined_In) || (pMEMBER_i->ACCESS == 1))) {
                             if (FORMAL_PARAMETERS) {
@@ -5706,9 +5711,12 @@ sel_label:
                 //-------------------------------------------//
 #ifndef SIMPLE_MULTI_THREADING
                 not_executed = true;
-                relocation = CCTEMP->_Class->Relocation(OE->OperandRight_ID - 1);
+                relocation = CCTEMP->_Class->Relocation(OE->OperandRight_ID - 1, OE->relocation_hint);
                 pMEMBER_i = relocation ? CCTEMP->_Class->pMEMBERS [relocation - 1] : 0;
                 if (pMEMBER_i) {
+                    // reading a variable of the object, the most frequent case
+                    if ((!pMEMBER_i->IS_FUNCTION) && (!FORMAL_PARAMETERS) && ((CCTEMP->_Class == self->OWNER->Defined_In) || (pMEMBER_i->ACCESS == 1)))
+                        goto sel_variable;
 #ifndef NO_TCO
                     // tail call optimization
                     if ((!(pMEMBER_i->IS_STATIC & 0x02)) && (!CATCH_INSTRUCTION_POINTER)) {
@@ -5767,6 +5775,7 @@ sel_label:
                             }
                         } else {
                             if (!pMEMBER_i->IS_FUNCTION) {
+sel_variable:
                                 // not_executed = false;
                                 relocation = CCTEMP->_Class->RELOCATIONS2 [relocation - 1];
                                 RESULT = CCTEMP->_CONTEXT [relocation - 1];
@@ -5779,7 +5788,7 @@ sel_label:
                                     RESULT = CompiledClass_CreateVariable(CCTEMP, relocation - 1, pMEMBER_i);
                                     goto here;
                                 }
-                                if ((!next_is_asg) && (OE->Operator_FLAGS == MAY_COPY_RESULT) && (LOCAL_CONTEXT[OE->Result_ID - 1]->LINKS == 1) && (RESULT->TYPE != VARIABLE_STRING)) {
+                                if ((!next_is_asg) && (OE->Operator_FLAGS == MAY_COPY_RESULT) && (LOCAL_CONTEXT[OE->Result_ID - 1]->LINKS == 1) && (RESULT->TYPE != VARIABLE_STRING) && (!NEXT_LEFT_IS_OBJECT(OE))) {
                                     COPY_VARIABLE(LOCAL_CONTEXT[OE->Result_ID - 1], RESULT, STACK_TRACE);
                                     continue;
                                 }

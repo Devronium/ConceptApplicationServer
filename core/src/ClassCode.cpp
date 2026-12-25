@@ -456,6 +456,25 @@ int ClassCode::GetSerialMembers(CompiledClass *CC, int max_members,
     return 0;
 }
 
+INTEGER ClassCode::RelocationSearch(INTEGER mid, unsigned short& hint) const {
+#ifdef HASH_RELOCATION
+    return Relocation(mid);
+#else
+    if (RELOCATIONS) {
+        INTEGER index;
+        MemberLink *link;
+        FIND_RELOCATION(mid, index, link, pMEMBERS_COUNT);
+        if (link) {
+            // the shared memory pool can be read only
+            if ((index <= 0xFFFF) && (!SHIsPooled()))
+                hint = (unsigned short)index;
+            return link->lid + 1;
+        }
+    }
+    return 0;
+#endif
+}
+
 INTEGER ClassCode::Relocation(INTEGER mid) const {
     if (RELOCATIONS) {
 #ifdef HASH_RELOCATION
@@ -534,7 +553,7 @@ CompiledClass *ClassCode::CreateInstance(PIFAlizator *PIF, VariableDATA *Owner, 
                 return 0;
             }
 #ifndef SIMPLE_MULTI_THREADING
-            if ((FORMAL_PARAM->COUNT == 1) && (CM->FastOptimizedExecute(PIF, res, FORMAL_PARAM, SenderCTX)))
+            if ((FORMAL_PARAM->COUNT == 1) && (CM->OPTIMIZER) && (((struct Optimizer *)CM->OPTIMIZER)->codeCount == 2) && (CM->FastOptimizedExecute(PIF, res, FORMAL_PARAM, SenderCTX)))
                 return res;
 #endif
         } else if (CM->MUST_PARAMETERS_COUNT) {

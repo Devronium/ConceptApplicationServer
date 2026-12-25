@@ -2345,10 +2345,8 @@ INTEGER Invoke(INTEGER INVOKE_TYPE, ...) {
                 }
 
                 if ((target->CLASS_DATA) && (((struct plainstring *)target->CLASS_DATA)->LENGTH) && (((struct plainstring *)target->CLASS_DATA)->DATA)) {
-                    *str = ((struct plainstring *)target->CLASS_DATA)->DATA;
-
-                    // reset string variable
-                    plainstring_init((struct plainstring *)target->CLASS_DATA);
+                    // also resets the string variable
+                    *str = plainstring_release((struct plainstring *)target->CLASS_DATA);
                 } else {
                     *str = NULL;
                 }
@@ -2365,7 +2363,7 @@ INTEGER Invoke(INTEGER INVOKE_TYPE, ...) {
                     break;
                 }
                 if (size > ((struct plainstring*)target->CLASS_DATA)->DATA_SIZE)
-                    plainstring_increasebuffer((struct plainstring*)target->CLASS_DATA, size - ((struct plainstring*)target->CLASS_DATA)->DATA_SIZE);
+                    plainstring_reserve((struct plainstring*)target->CLASS_DATA, size);
             }
             break;
 
