@@ -148,11 +148,12 @@ class SocketIOBase {
 		return true;
 	}
 
-	Send(socket, io = 0) {
+	// key is the key of the connection: the system gives the number of a closed socket to the next connection
+	Send(socket, io = 0, key = 0) {
 		var to_send = BinarizeObject(this);
 		to_send = ToSize(length to_send) + to_send;
 		if (io) {
-			AddWorkerData(io, BinarizeObject([socket, to_send, null, true]), 0, 0, true);
+			AddWorkerData(io, BinarizeObject([socket, to_send, key, true]), 0, 0, true);
 			return length to_send;
 		}
 		return SendBuffer(socket, to_send);
@@ -288,6 +289,8 @@ class ConnectionContext {
 	var challenge = "";
 	var auth = false;
 	var code = true;
+	// databases of the user, null = all
+	var dbs;
 	var key;
 	var subjects;
 	var socket;
@@ -320,6 +323,18 @@ class ConnectionContext {
 			else
 				subjects = null;
 		}
+	}
+
+	HasDatabase(db) {
+		if (!dbs)
+			return true;
+		if (typeof db == "string") {
+			for (var i = 0; i < length dbs; i++) {
+				if ((typeof dbs[i] == "string") && (dbs[i] == db))
+					return true;
+			}
+		}
+		return false;
 	}
 
 	HasSubject(subject) {
@@ -1228,7 +1243,7 @@ pragma used
 								if (sock < 0)
 									return r;
 								if ((!obj.io) || (obj.io != current_worker))
-									r.Send(sock, obj.io);
+									r.Send(sock, obj.io, obj.ctx_key);
 								else
 									r.Send(sock);
 								return true;
@@ -1246,7 +1261,7 @@ pragma used
 						if (sock < 0)
 							return r;
 						if ((!obj.io) || (obj.io != current_worker))
-							r.Send(sock, obj.io);
+							r.Send(sock, obj.io, obj.ctx_key);
 						else
 							r.Send(sock);
 						return true;
@@ -1479,7 +1494,7 @@ pragma used
 
 
 		if ((!obj.io) || (obj.io != current_worker))
-			r.Send(sock, obj.io);
+			r.Send(sock, obj.io, obj.ctx_key);
 		else
 			r.Send(sock);
 	}
@@ -1490,11 +1505,43 @@ pragma used
 		r.p = obj.p;
 
 		if ((!obj.io) || (obj.io != current_worker))
-			r.Send(sock, obj.io);
+			r.Send(sock, obj.io, obj.ctx_key);
 		else
 			r.Send(sock);
 	}
 
+
+	static ValidDatabase(db) {
+		return ((db) && (typeof db == "string") && (Pos(db, "/") <= 0) && (Pos(db, "\\") <= 0) && (db != "..") && (db != "."));
+	}
+
+	// what the user of a connection is not allowed to do: 0 or the error code
+	static CheckRights(ctx, obj) {
+		switch (obj.o) {
+			case "PING":
+			case "PONG":
+			case "oid":
+			case "+":
+			case "-":
+			case "!":
+				// not about a database
+				break;
+			default:
+				if ((!QueryWorkerBase::ValidDatabase(obj.d)) || (!ctx.HasDatabase(obj.d)))
+					return ERR_DB;
+		}
+		if (!ctx.code) {
+			// setting server code or triggers, and running JS sent by the user.
+			// Calling the server functions which are already defined is allowed
+			if ((obj.o == "H") || (obj.o == "*"))
+				return ERR_CODE_RIGHTS;
+			if ((obj.o == ".") && ((typeof obj.p != "array") || (obj.p["js"])))
+				return ERR_CODE_RIGHTS;
+			if ((obj.x) && (obj.x["reduce"]))
+				return ERR_CODE_RIGHTS;
+		}
+		return 0;
+	}
 
 	Dispatch(RequestAuth, ctx, sock, t, var next_worker, var next_a_worker, var next_idle_worker, storage_dbs, storage_workers, aggregation_workers, idle_workers, obj, current_worker, var buf, storage_dbs_w) {
 		var priority = 0;
@@ -1505,19 +1552,22 @@ pragma used
 				priority = p2;
 		}
 		var queue_key = sock;
+		if ((ctx) && (ctx.auth)) {
+			var denied = CheckRights(ctx, obj);
+			if (denied) {
+				var r = new R();
+				r.q = obj.q;
+				r.e = denied;
+				if (denied == ERR_CODE_RIGHTS)
+					r.et = ERR_CODE_RIGHTS_S;
+				else
+					r.et = ERR_DB_S;
+				r.Send(sock);
+				return;
+			}
+		}
 		switch (obj.o) {
 			case "H":
-				if ((ctx) && (!ctx.code)) {
-					var r = new R();
-					r.q = obj.q;
-					r.e = ERR_CODE_RIGHTS;
-					r.et = ERR_CODE_RIGHTS_S;
-					if ((!obj.io) || (obj.io != current_worker))
-						r.Send(sock, obj.io);
-					else
-						r.Send(sock);
-					break;
-				}
 			case "A":
 			case "Q":
 			case "S":
@@ -1546,7 +1596,7 @@ pragma used
 						r.e = ERR_DB;
 						r.et = ERR_DB_S;
 						if ((!obj.io) || (obj.io != current_worker))
-							r.Send(sock, obj.io);
+							r.Send(sock, obj.io, obj.ctx_key);
 						else
 							r.Send(sock);
 					} else
@@ -1556,7 +1606,7 @@ pragma used
 						r.e = ERR_DB;
 						r.et = ERR_DB_S;
 						if ((!obj.io) || (obj.io != current_worker))
-							r.Send(sock, obj.io);
+							r.Send(sock, obj.io, obj.ctx_key);
 						else
 							r.Send(sock);
 					} else {
@@ -1677,7 +1727,7 @@ pragma used
 						console.error(LOG_THIS, "Exception${Q::Where(obj)}: $exc");
 					}
 					if ((!obj.io) || (obj.io != current_worker))
-						r.Send(sock, obj.io);
+						r.Send(sock, obj.io, obj.ctx_key);
 					else
 						r.Send(sock);
 				} else
@@ -1702,7 +1752,7 @@ pragma used
 						console.error(LOG_THIS, "Exception${Q::Where(obj)}: $exc");
 					}
 					if ((!obj.io) || (obj.io != current_worker))
-						r.Send(sock, obj.io);
+						r.Send(sock, obj.io, obj.ctx_key);
 					else
 						r.Send(sock);
 				} else
@@ -1887,6 +1937,12 @@ pragma used
 							ctx.auth = true;
 							if (IsSet(user, "code"))
 								ctx.code = (user["code"] == 1);
+							if (user_db) {
+								if (typeof user_db == "array")
+									ctx.dbs = user_db;
+								else
+									ctx.dbs = [user_db];
+							}
 							r.id = 0;
 							r.p["ok"] = true;
 							r.Send(sock);
@@ -1955,7 +2011,10 @@ pragma used
 						// is postback
 						var socket_key = "" + socket;
 						// check if socket is still valid
-						if (IsSet(buffers, socket_key)) {
+						var socket_ctx = null;
+						if (IsSet(buffers, socket_key))
+							socket_ctx = buffers[socket_key];
+						if ((socket_ctx) && ((!job[2]) || (socket_ctx.key == job[2]))) {
 							var len = SocketIOBase::SendBuffer(socket, remote_obj);
 							if (len != length remote_obj) {
 								// connection was dropped
@@ -2137,6 +2196,21 @@ pragma used
 	}
 }
 
+// db.query of the JS code of a database: always that database, whatever name the code gives
+class JSDatabase {
+	var owner;
+	var dbname;
+
+	JSDatabase(owner, dbname) {
+		this.owner = owner;
+		this.dbname = dbname;
+	}
+
+	query(name, string query_str, parameters = null, callback = null) {
+		return owner.jsquery(this.dbname, query_str, parameters, callback);
+	}
+}
+
 class StorageWorker {
 pragma used
 	var[] managed_dbs;
@@ -2212,18 +2286,39 @@ pragma used
 					AddWorkerData(worker, BinarizeObject([-10]));
 			}
 		} else {
+			console.info(LOG_THIS, "Resetting triggers in worker #${CurrentWorker()}");
+			_triggers = new [];
 			for (i = 0; i < length managed_dbs; i++) {
 				var db = managed_dbs[i];
-				if (db) {
-					console.info(LOG_THIS, "Resetting triggers in worker #${CurrentWorker()}");
-					var t2 = db.ReadTriggers();
-					if (typeof t2 == "array")
-						_triggers = t2;
-					// just once
-					break;
-				}
+				if (db)
+					this.LoadTriggers(db);
 			}
 		}
+	}
+
+	// the triggers stored in a database, by "database.collection". Only its own: a file written
+	// by an older version may have the triggers of other databases too
+	static DatabaseTriggers(db) {
+		var[] res;
+		res = new [];
+		var stored = db.ReadTriggers();
+		if (typeof stored == "array") {
+			var prefix = db.Use + ".";
+			var keys = GetKeys(stored);
+			for (var i = 0; i < length keys; i++) {
+				var k = keys[i];
+				if ((k) && (Pos(k, prefix) == 1) && (stored[k]))
+					res[k] = stored[k];
+			}
+		}
+		return res;
+	}
+
+	LoadTriggers(db) {
+		var stored = StorageWorker::DatabaseTriggers(db);
+		var keys = GetKeys(stored);
+		for (var i = 0; i < length keys; i++)
+			_triggers[keys[i]] = stored[keys[i]];
 	}
 
 	ResetJS(all_workers = false) {
@@ -2295,24 +2390,6 @@ pragma used
 		if ((not_zero) && (!val) )
 			val = 0.0000000001;
 		return val;
-	}
-
-	ForceEval(o, val, o_k, k) {
-		var bin_o = StringToHex(BinarizeObject(o));
-		var code = "import standard.lib.str\nimport standard.C.math\nimport standard.lang.serialize\nimport standard.lib.cripto\nimport standard.math.rand\nimport standard.C.time\n";
-		code += "class Main{Main(){\n";
-		code += "var o = UnBinarizeObject(HexToString(\"$bin_o\"));\n";
-		code += "if (!o)\n";
-		code += "return 0;\n";
-		code += "return StringToHex(BinarizeObject([($val)]));\n";
-		code += "}}\n";
-		var val2 = eval(code, false);
-		if (val2) {
-			val2 = UnBinarizeObject(HexToString(val2));
-			if (val2)
-				return val2[0];
-		}
-		return o_k;
 	}
 
 	tin(dbname, array sql, callback = null) {
@@ -2547,7 +2624,8 @@ pragma used
 
 	SetJSContext(db, js, skip_code = false) {
 		js.variable("___internal__tindb__currentdb", db.Use);
-		js.wrap(jsquery, "___internal__tindb__query");
+		var js_database = new JSDatabase(this, db.Use);
+		js.wrap(js_database.query, "___internal__tindb__query");
 		js.wrap(jsnotify, "___internal__tindb__notify");
 		js.wrap(jsprint, "print");
 		try {
@@ -2639,11 +2717,32 @@ pragma used
 			js.UserData[1] = false;
 			js.UserData[0]--;
 			js.gc();
-			return exc;
+			// a JS error is an array: message, name, stack ...
+			if (typeof exc == "array")
+				exc = exc[0];
+			return "" + exc;
 		}
 		js.UserData[1] = false;
 		js.UserData[0]--;
 		return null;
+	}
+
+	// the syntax error of a trigger, or an empty string. The code is compiled, but it doesn't run
+	JSTriggerSyntax(db, code) {
+		if (!code)
+			return "";
+		if (typeof code != "string")
+			return "JS code expected";
+		try {
+			var js = EnsureJSContext(db);
+			js.timeout(TRIGGER_TIMEOUT_S);
+			js.script("if (false) " + jstrycatch(code));
+		} catch (var exc) {
+			if (typeof exc == "array")
+				exc = exc[0];
+			return "" + exc;
+		}
+		return "";
 	}
 
 	JSCall(ctx, r) {
@@ -2699,11 +2798,7 @@ pragma used
 				}
 				code = "";
 			}
-			if (!_triggers) {
-				var t2 = db.ReadTriggers();
-				if (typeof t2 == "array")
-					_triggers = t2;	
-			}
+			this.LoadTriggers(db);
 		}
 		return db;
 	}
@@ -2773,9 +2868,15 @@ pragma used
 				data["size"] = length data["buffer"];
 			} else {
 				var f = new File("rb");
-				if (f.Open()) {
+				f.Name = filename;
+				if (!f.Open()) {
+					data["error"] = _errno();
+				} else {
 					try {
 						data["size"] = f.Size;
+						// no size: up to the end
+						if (size < 0)
+							size = data["size"] - offset;
 						if (offset > 0) {
 							data["offset"] = offset;
 							if (!f.Seek(offset)) {
@@ -2791,6 +2892,7 @@ pragma used
 						f.Close();
 					} catch (var exc) {
 						console.error(LOG_THIS, "Error reading file $filename (collection $db/$collection): $exc");
+						data["error"] = true;
 					}
 				}
 			}
@@ -2958,6 +3060,7 @@ pragma used
 				var multi_insert = false;
 				var use_sync_worker = syncworker;
 				var operation = obj.o;
+				var t = null;
 				if ((TIN_CLUSTER) && (obj.origp) && (obj.c)) {
 					// a write of another node, carrying whole records: applied by version,
 					// then passed on even if it changed nothing here (the next nodes may
@@ -2979,7 +3082,7 @@ pragma used
 				}
 				switch (operation) {
 					case "Q":
-						var t = db[obj.c];
+						t = db[obj.c];
 						if (t) {
 							if ((obj.f) && (typeof obj.f != "array"))
 								obj.f = null;
@@ -3065,7 +3168,7 @@ pragma used
 										r.p = o;
 										r.id = o['$'];
 										r.e = NOTIFY_MORE_DATA;
-										r.Send(data[1], obj.io);
+										r.Send(data[1], obj.io, obj.ctx_key);
 									}
 								}, [obj, socket], group);
 							}
@@ -3277,10 +3380,9 @@ pragma used
 												if (trigger_error) {
 													r.e = ERR_TRIGGER;
 													r.et = "OnJSUpdate(JS): " + trigger_error;
-													break;
 												}
 											}
-											if (trigger.OnUpdate) {
+											if ((!r.e) && (trigger.OnUpdate)) {
 												deleg = this.GetDelegate(db, obj.d, trigger.OnUpdate, objects, members);
 												if (deleg) {
 													try {
@@ -3324,10 +3426,10 @@ pragma used
 												if (trigger_error) {
 													r.e = ERR_TRIGGER;
 													r.et = "OnInsert(JS): " + trigger_error;
-													break;
 												}
 											}
-											if (trigger.OnInsert) {
+											// the record is stored, so the insert has to be completed after an error too
+											if ((!r.e) && (trigger.OnInsert)) {
 												deleg = this.GetDelegate(db, obj.d, trigger.OnInsert, objects, members);
 												if (deleg) {
 													try {
@@ -3475,10 +3577,6 @@ pragma used
 													else
 													if (IsSet(val, "%"))
 														val = ForceNumber(o_k) % ForceNumber(val["%"], true);
-													else
-													if (IsSet(val, "=")) {
-														val = ForceEval(o, val["="], o_k, k);
-													}
 												}
 
 												if ((typeof o_k != typeof val) || (o_k != val) || (!exists)) {
@@ -3933,58 +4031,73 @@ pragma used
 					case "*":
 						if ((obj.c) && (typeof obj.p == "array")) {
 							key = "${obj.d}.${obj.c}";
-							trigger = _triggers[key];
-							if (!trigger) {
-								trigger = new Triggers();
-								_triggers[key] = trigger;
-							}
-							// insert
-							// update
-							// delete
+							// checked first: a trigger with an error would stop every write
 							if (obj.p["js"]) {
-								if (obj.p["before"]) {
-									if (IsSet(obj.p, "insert"))
-										trigger.OnJSBeforeInsert = obj.p["insert"];
-
-									if (IsSet(obj.p, "update"))
-										trigger.OnJSBeforeUpdate = obj.p["update"];
-
-									if (IsSet(obj.p, "delete"))
-										trigger.OnJSBeforeDelete = obj.p["delete"];
-								} else {
-									if (IsSet(obj.p, "insert"))
-										trigger.OnJSInsert = obj.p["insert"];
-
-									if (IsSet(obj.p, "update"))
-										trigger.OnJSUpdate = obj.p["update"];
-
-									if (IsSet(obj.p, "delete"))
-										trigger.OnJSDelete = obj.p["delete"];
+								var events = ["insert", "update", "delete"];
+								var syntax_error = "";
+								for (i = 0; i < length events; i++) {
+									if ((!syntax_error) && (IsSet(obj.p, events[i])))
+										syntax_error = this.JSTriggerSyntax(db, obj.p[events[i]]);
+								}
+								if (syntax_error) {
+									r.e = ERR_TRIGGER;
+									r.et = "Trigger not created: " + syntax_error;
+									break;
 								}
 							} else {
-								if (IsSet(obj.p, "insert")) {
-									trigger.OnInsert = obj.p["insert"];
-									if (!this.GetDelegate(db, obj.d, trigger.OnInsert, objects, members, r)) {
-										trigger.OnInsert = null;
-										break;
-									}
-								}
-								if (IsSet(obj.p, "update")) {
-									trigger.OnUpdate = obj.p["update"];
-									if (!this.GetDelegate(db, obj.d, trigger.OnUpdate, objects, members, r)) {
-										trigger.OnUpdate = null;
-										break;
-									}
-								}
-								if (IsSet(obj.p, "delete")) {
-									trigger.OnDelete = obj.p["delete"];
-									if (!this.GetDelegate(db, obj.d, trigger.OnDelete, objects, members, r)) {
-										trigger.OnDelete = null;
-										break;
-									}
-								}
+								if ((IsSet(obj.p, "insert")) && (!this.GetDelegate(db, obj.d, obj.p["insert"], objects, members, r)))
+									break;
+								if ((IsSet(obj.p, "update")) && (!this.GetDelegate(db, obj.d, obj.p["update"], objects, members, r)))
+									break;
+								if ((IsSet(obj.p, "delete")) && (!this.GetDelegate(db, obj.d, obj.p["delete"], objects, members, r)))
+									break;
 							}
-							db.StoreTriggers(_triggers);
+							// another worker may be changing the triggers of this database
+							TinBase::Lock(":triggers.change", true);
+							try {
+								var db_triggers = StorageWorker::DatabaseTriggers(db);
+								trigger = db_triggers[key];
+								if (!trigger) {
+									trigger = new Triggers();
+									db_triggers[key] = trigger;
+								}
+								if (obj.p["js"]) {
+									if (obj.p["before"]) {
+										if (IsSet(obj.p, "insert"))
+											trigger.OnJSBeforeInsert = obj.p["insert"];
+
+										if (IsSet(obj.p, "update"))
+											trigger.OnJSBeforeUpdate = obj.p["update"];
+
+										if (IsSet(obj.p, "delete"))
+											trigger.OnJSBeforeDelete = obj.p["delete"];
+									} else {
+										if (IsSet(obj.p, "insert"))
+											trigger.OnJSInsert = obj.p["insert"];
+
+										if (IsSet(obj.p, "update"))
+											trigger.OnJSUpdate = obj.p["update"];
+
+										if (IsSet(obj.p, "delete"))
+											trigger.OnJSDelete = obj.p["delete"];
+									}
+								} else {
+									if (IsSet(obj.p, "insert"))
+										trigger.OnInsert = obj.p["insert"];
+
+									if (IsSet(obj.p, "update"))
+										trigger.OnUpdate = obj.p["update"];
+
+									if (IsSet(obj.p, "delete"))
+										trigger.OnDelete = obj.p["delete"];
+								}
+								db.StoreTriggers(db_triggers);
+							} catch (var trigger_exc) {
+								TinBase::Unlock(":triggers.change", true);
+								throw trigger_exc;
+							}
+							TinBase::Unlock(":triggers.change", true);
+							_triggers[key] = trigger;
 							ResetTriggers(true);
 						} else {
 							r.e = ERR_COLLECTION;
@@ -4100,12 +4213,12 @@ pragma used
 									t.Lock(true);
 									var deleted = DeleteFile(obj.d, obj.c, name);
 									r.p = ["deleted" => deleted, "name" => name];
-									t.Unlock();
+									t.Unlock(true);
 								} else {
 									if ((file_buffer) && (typeof file_buffer == "string")) {
 										t.Lock(true);
 										stored_bytes = StoreFile(obj.d, obj.c, name, offset, file_buffer);
-										t.Unlock();
+										t.Unlock(true);
 									}
 									r.p = ["bytes" => stored_bytes, "name" => name];
 								}
@@ -4135,6 +4248,10 @@ pragma used
 								t.Lock();
 								r.p = GetFileBuffer(obj.d, obj.c, name, offset, size);
 								t.Unlock();
+								if (IsSet(r.p, "error")) {
+									r.e = ERR_IO;
+									r.et = ERR_IO_S;
+								}
 							} else {
 								r.e = ERR_FILENAME;
 								r.et = ERR_FILENAME_S;
@@ -4145,6 +4262,9 @@ pragma used
 						}
 						break;
 				}
+				// an operation stopped by an error must not keep the collection locked
+				if (t)
+					t.ReleaseLock();
 			} catch (var exc) {
 				if (t)
 					t.ReleaseLock();
@@ -4169,7 +4289,7 @@ pragma used
 				else
 					return r;
 			} else
-				r.Send(socket, obj.io);
+				r.Send(socket, obj.io, obj.ctx_key);
 		}
 	}
 
@@ -4727,7 +4847,7 @@ class QueryAggregator {
 				if (obj.cb)
 					AddWorkerData(obj.cb["io"], BinarizeObject([-1, obj.r, 0, "", obj.cb]), priority, 0, true);
 				else
-					obj.r.Send(obj.socket, obj.io);
+					obj.r.Send(obj.socket, obj.io, obj.ctx_key);
 			}
 		}
 	}
