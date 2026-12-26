@@ -31,6 +31,17 @@ class HTTPWSSocket {
 		poll.add(socket.Socket);
 	}
 
+	// the TLS object must not close the descriptor again when it is released:
+	// by then, the same number may belong to another connection, file or thread
+	protected releaseTLS(key) {
+		if (!tls)
+			return;
+		var tls_socket = tls_sockets[key];
+		if (tls_socket)
+			tls_socket.Socket = -1;
+		deleteArrayElement(tls_sockets, key);
+	}
+
 	setSocketData(socket, data) {
 		socket_data["" + socket] = data;
 	}
@@ -70,15 +81,7 @@ class HTTPWSSocket {
 			var k = keys[i];
 			var socket = value k;
 			if ((now - timestamp[k] >= max_timeout) || ((tls) && (!tls_sockets[k].Established) && (now - timestamp[k] >= tls_handshake_timeout))) {
-				poll.remove(socket);
-				SocketClose(socket, true);
-				deleteArrayElement(timestamp, k);
-				deleteArrayElement(buffers, k);
-				deleteArrayElement(out_buffers, k);
-				deleteArrayElement(ws_sockets, k);
-				deleteArrayElement(socket_data, k);
-				if (tls)
-					deleteArrayElement(tls_sockets, k);
+				this.close(socket);
 				console.log(LOG_THIS, "removed socket $socket for inactivity");
 			} else
 			if (IsSet(ws_sockets, k)) {
@@ -110,14 +113,13 @@ class HTTPWSSocket {
 	close(socket) {
 		var key = "" + socket;
 		poll.remove(socket);
+		this.releaseTLS(key);
 		SocketClose(socket, true);
 		deleteArrayElement(timestamp, key);
 		deleteArrayElement(buffers, key);
 		deleteArrayElement(out_buffers, key);
 		deleteArrayElement(ws_sockets, key);
 		deleteArrayElement(socket_data, key);
-		if (tls)
-			deleteArrayElement(tls_sockets, key);
 	}
 
 	headers(var buffer) {
@@ -182,6 +184,10 @@ class HTTPWSSocket {
 	}
 
 	write(socket, data, type = WS_TEXT_FRAME) {
+		// already closed
+		if (!IsSet(ws_sockets, "" + socket))
+			return -1;
+
 		var frame = WSMakeFrame(data, type);
 		if (!frame)
 			return 0;
@@ -274,6 +280,9 @@ class HTTPWSSocket {
 				if (client) {
 					poll.add(client);
 					SocketSetBlocking(client, false);
+					// SocketCreate sets SO_LINGER to 1 second and accepted sockets inherit it:
+					// closing a client that vanished would block the caller for that second
+					SocketSetOption(client, SOL_SOCKET, SO_LINGER, 0);
 					timestamp["" + client] = now;
 				}
 			} else {
@@ -388,7 +397,7 @@ class HTTPWSSocket {
 						}
 					} while (buffer);
 
-					if (buffer)
+					if ((buffer) && (IsSet(ws_sockets, key)))
 						buffers[key] = buffer;
 				} else {
 					if (this.OnData) {

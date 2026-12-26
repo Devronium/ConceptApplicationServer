@@ -199,6 +199,8 @@ private:
 #else
     pthread_mutex_t mutex;
     pthread_cond_t cond;
+    // set by notify(), so that a notification sent before the wait starts is not lost
+    int signaled;
 #endif
 #ifdef EVENT_FD
     int socket_semaphore;
@@ -210,9 +212,20 @@ public:
 #else
         pthread_mutex_init(&mutex, NULL);
         pthread_cond_init(&cond, NULL);
+        signaled = 0;
 #endif
 #ifdef EVENT_FD
         socket_semaphore = 0;
+#endif
+    }
+
+    // Must be called with the queue locked, when the queue is empty and the caller will wait.
+    // Data added after the queue is unlocked sets the flag again, and wait() returns at once.
+    void prepare() {
+#ifndef _WIN32
+        pthread_mutex_lock(&mutex);
+        signaled = 0;
+        pthread_mutex_unlock(&mutex);
 #endif
     }
 
@@ -234,11 +247,15 @@ public:
                 delay.tv_sec++;
             }
             pthread_mutex_lock(&mutex);
-            res = pthread_cond_timedwait(&cond, &mutex, &delay);
+            while ((!signaled) && (!res))
+                res = pthread_cond_timedwait(&cond, &mutex, &delay);
+            signaled = 0;
             pthread_mutex_unlock(&mutex);
         } else {
             pthread_mutex_lock(&mutex);
-            res = pthread_cond_wait(&cond, &mutex);
+            while ((!signaled) && (!res))
+                res = pthread_cond_wait(&cond, &mutex);
+            signaled = 0;
             pthread_mutex_unlock(&mutex);
         }
         return res;
@@ -259,6 +276,7 @@ public:
         SetEvent(cond);
 #else
         pthread_mutex_lock(&mutex);
+        signaled = 1;
         pthread_cond_signal(&cond);
         pthread_mutex_unlock(&mutex);
 #endif
@@ -740,8 +758,11 @@ public:
             input_data.pop();
             input_cond.resetSemaphore();
         }
-        if (locking)
+        if (locking) {
             input_cond_wait = 1;
+            if (!size)
+                input_cond.prepare();
+        }
         QUEUE_UNLOCK(input_lock);
         if ((locking) && (!size)) {
             input_cond.wait(locking);
@@ -766,8 +787,11 @@ public:
             output_data.pop();
             output_cond.resetSemaphore();
         }
-        if (locking)
+        if (locking) {
             output_cond_wait = 1;
+            if (!size)
+                output_cond.prepare();
+        }
         QUEUE_UNLOCK(output_lock);
         if ((locking) && (!size)) {
             output_cond.wait(locking);
@@ -802,8 +826,11 @@ public:
                 pending--;
             } while (pending);
         }
-        if (locking)
+        if (locking) {
             output_cond_wait = 1;
+            if (!size)
+                output_cond.prepare();
+        }
         QUEUE_UNLOCK(output_lock);
         if ((locking) && (!size)) {
             output_cond.wait(locking);
@@ -836,8 +863,11 @@ public:
                 pending--;
             } while (pending);
         }
-        if (locking)
+        if (locking) {
             input_cond_wait = 1;
+            if (!size)
+                input_cond.prepare();
+        }
         QUEUE_UNLOCK(input_lock);
         if ((locking) && (!size)) {
             input_cond.wait(locking);
