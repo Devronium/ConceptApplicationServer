@@ -594,7 +594,7 @@ static const char *NATIVE_LINES[] = {
 "        if (!a) { res = N_INVALID; break; }\n",
 "        i = idx >= 0 ? (idx < a->n ? idx : -1) : (key ? n_findkey(a, key, 0) : -1);\n",
 "        if (i < 0) { res = -30; break; }\n",
-"        { V old = a->v[i]; Str *ok = a->k[i]; long j; if (a->hb) { for (j = i; j + 1 < a->n; j++) a->hb[j] = a->hb[j + 1]; a->hb[a->n - 1] = 0; } for (j = i; j + 1 < a->n; j++) { a->v[j] = a->v[j + 1]; a->k[j] = a->k[j + 1]; } a->n--; dec(old); if (ok) dec(VS(ok)); }\n",
+"        { V old = a->v[i]; Str *ok = a->k[i]; long j; arr_noindex(a); if (a->hb) { for (j = i; j + 1 < a->n; j++) a->hb[j] = a->hb[j + 1]; a->hb[a->n - 1] = 0; } for (j = i; j + 1 < a->n; j++) { a->v[j] = a->v[j + 1]; a->k[j] = a->k[j + 1]; } a->n--; dec(old); if (ok) dec(VS(ok)); }\n",
 "        break; }\n",
 "    case NI_SORT_ARRAY_BY_KEYS: {\n",
 "        Arr *a = va_arg(ap, Arr *); Arr **out = va_arg(ap, Arr **); long i, j; Arr *r; long *ord; if (a) arr_full(a);\n",

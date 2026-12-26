@@ -181,6 +181,10 @@ math, encoding, compression, databases that return arrays) work, modules built o
 * Memory is reference counted like in the interpreter. A cycle between objects is not freed.
 * Arrays are shared on assignment (`b = a` makes both names point to the same array).
 * Reading a missing array index gives 0 without creating the element.
+* `s += x` on a string that no other variable holds adds the text in place, so building a long string step by step is fast. The left side of
+  `+=`, `-=` and so on is read after the right side was evaluated, as in the interpreter.
+* An array with 16 or more elements that is searched by text keys gets an index of its keys (6 to 11 bytes for each key). Smaller arrays, and arrays
+  used only by position, use no extra memory.
 * Numbers are turned into text exactly as the interpreter does (its `dtoa_milo`, shortest round-trip form): `1/3` is `0.3333333333333333`,
   `1000000000000000` stays as written, very large and very small values use `1e21`, `1e-7`.
 * Comparing a string with a number follows the left operand, as in the interpreter: a string on the left compares as text
@@ -221,6 +225,9 @@ parameters, constants, buffers and errors) and the real `standard.coding.base64`
 `++`/`--` use one overload (no parameters) for prefix and postfix. Without an overload `==`/`!=` compare identity, `&&` uses the
 truthiness of the right operand, `||` gives 1, `!` gives 0; anything else is a runtime error. `=` calls `operator=` when the variable
 holds an object with it (the variable stays the object); `=&` ignores it. `var x = ...` is always a plain assignment.
+
+An operator can take its parameter by reference, `operator =(var p) { ... }`: when the right operand is a variable, a member or an array
+element, its new value is stored back there, as for `f(var x)`. Only `operator ||` gets a copy, as in the interpreter.
 
 `obj[i] = value` (also `obj[i] += value`, `obj[i]++`) works through `operator []` as in the interpreter, where the operator returns the
 variable itself: when `operator []` returns a member (`return x;`, `return node->Data;`) or an array element (`return data[key];`, created

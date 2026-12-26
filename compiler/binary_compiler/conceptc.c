@@ -1615,6 +1615,11 @@ static int overload_by_symbol(const char *sym) {
             return i;
     return -1;
 }
+/* Does some class define the operator sym? */
+static int operator_is_overloaded(const char *sym) {
+    int i = overload_by_symbol(sym);
+    return i >= 0 && g_ovhas[i];
+}
 /* Index of the overloadable operator whose method is called mn (e.g. 'operator+'), or -1. */
 static int overload_by_method_name(const char *mn) {
     int i;
@@ -2813,7 +2818,15 @@ static int has_side_effects(Node *n) {
         case N_POST:
             return 1;
         case N_UN:
-            if (!strcmp(n->s, "delete"))
+            if (!strcmp(n->s, "delete") || operator_is_overloaded(n->s))
+                return 1;
+            break;
+        case N_BIN: /* an operator of a class can do anything */
+            if (operator_is_overloaded(n->s))
+                return 1;
+            break;
+        case N_INDEX:
+            if (operator_is_overloaded("[]"))
                 return 1;
             break;
         default:
@@ -3040,6 +3053,16 @@ static unsigned var_param_mask(const char *name) {
                         m |= 1u << k;
     return m;
 }
+/* Does some class define the operator sym with a parameter taken by reference: operator=(var x)? */
+static int operator_takes_var(const char *sym) {
+    static char known[sizeof OVD / sizeof OVD[0]]; /* 0 not looked up yet, 1 no, 2 yes */
+    int i = overload_by_symbol(sym);
+    if (i < 0 || !g_ovhas[i] || !strcmp(sym, "||")) /* the interpreter passes a copy to operator|| */
+        return 0;
+    if (!known[i])
+        known[i] = (var_param_mask(format_alloc("__op_%s", OVD[i].mn)) & 1) ? 2 : 1;
+    return known[i] == 2;
+}
 /* Can x be passed to a 'var' parameter (a variable, a member or an element)? */
 static int is_lvalue(MethodGen *g, Node *x) {
     return (x->k == N_ID && (is_local(g, x->s) || (g->cls && class_has_field(g->cls, x->s)))) || x->k == N_MEMBER || x->k == N_INDEX;
@@ -3052,6 +3075,57 @@ static unsigned delegate_var_mask(MethodGen *g, Node **a, int n) {
         if (is_lvalue(g, a[i]) || (a[i]->k == N_ASG && is_lvalue(g, a[i]->a)))
             m |= 1u << i;
     return m;
+}
+static int local_num_type(MethodGen *g, const char *s);
+/* The right operand of an operator that some class defines with a 'var' parameter: when the operand is a variable, a member or an
+   element, the value that the operator gives to its parameter is stored back there. Use: ref_operand() evaluates the operand,
+   the operator is called between ref_begin() and ref_end(). For any other operand these do nothing special. */
+typedef struct {
+    int on, id;
+    LValue l;
+} RefOperand;
+static CExpr ref_operand(MethodGen *g, RefOperand *r, const char *sym, Node *b) {
+    static int uid;
+    r->on = operator_takes_var(sym) && is_lvalue(g, b) && !(b->k == N_ID && local_num_type(g, b->s));
+    if (!r->on)
+        return gen_expr(g, b, 1);
+    r->id = ++uid;
+    r->l = gen_lvalue(g, b);
+    return lvalue_load(g, &r->l);
+}
+static void ref_begin(MethodGen *g, RefOperand *r) {
+    if (!r->on)
+        return;
+    emit_line(g, "{ V rv%d_; rv%d_.t = -1; g_ovw = &rv%d_;", r->id, r->id, r->id);
+    g->ind++;
+}
+static void ref_end(MethodGen *g, RefOperand *r) {
+    if (!r->on)
+        return;
+    emit_line(g, "g_ovw = NULL;");
+    emit_line(g, "if (rv%d_.t >= 0) {", r->id);
+    g->ind++;
+    lvalue_store(g, &r->l, format_alloc("rv%d_", r->id));
+    g->ind--;
+    emit_line(g, "}");
+    g->ind--;
+    emit_line(g, "}");
+}
+static void ref_release(MethodGen *g, RefOperand *r) {
+    if (r->on)
+        lvalue_release(g, &r->l);
+}
+/* The condition of the fast s += b (see str_app in the runtime), or NULL when there is no such way for this target. */
+static char *string_append_test(LValue *l, CExpr cu, CExpr b, char **place) {
+    if (l->kind == LV_LOC)
+        *place = format_alloc("&%s", l->local);
+    else if (l->kind == LV_MEM && !l->dyn)
+        *place = format_alloc("mem_ptr(%s, %d)", l->obj, l->fid);
+    else if (l->kind == LV_IDX)
+        *place = format_alloc("elm_ptr(%s, %s, %s)", l->obj, l->idx, b.e);
+    else
+        return 0;
+    return format_alloc("str_app(%s, %s, %s)", *place, cu.own ? format_alloc("&%s", cu.e) : "NULL", b.e);
 }
 /* an argument such as (var buffer = "") is the variable itself, assigned before the call: the callee may write to it */
 static Node *hoist_asg(MethodGen *g, Node *x);
@@ -3502,6 +3576,10 @@ static void ti_collect_defs(MethodGen *g, Node *n, TDefs *D) {
         case N_INDEX:
             ti_disqualify_target(g, n->a);
             break;
+        case N_BIN:
+            if (operator_takes_var(n->s))
+                ti_disqualify_target(g, n->b);
+            break;
         case N_UN:
             if (n->s && !strcmp(n->s, "delete")) {
                 ti_disqualify_target(g, n->a);
@@ -3510,6 +3588,8 @@ static void ti_collect_defs(MethodGen *g, Node *n, TDefs *D) {
             }
             break;
         case N_ASG:
+            if (n->s && operator_takes_var(n->s))
+                ti_disqualify_target(g, n->b);
             if (n->s && !strcmp(n->s, "=&")) {
                 ti_disqualify_target(g, n->a);
                 ti_disqualify_source(g, n->b);
@@ -4070,9 +4150,13 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
                 emit_line(g, "if (ov_has(%s, OV_%s)) {", a.e, OVD[oi].mn);
                 g->ind++;
                 {
-                    CExpr b = gen_expr(g, n->b, 1);
+                    RefOperand ro;
+                    CExpr b = ref_operand(g, &ro, op, n->b);
+                    ref_begin(g, &ro);
                     emit_line(g, "%s = ov_bin(OV_%s, %s, %s);", t, OVD[oi].mn, a.e, b.e);
+                    ref_end(g, &ro);
                     release_result(g, b);
+                    ref_release(g, &ro);
                 }
                 g->ind--;
                 emit_line(g, "} else {");
@@ -4120,17 +4204,21 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
             }
             {
                 CExpr a = gen_expr(g, n->a, 1), b;
-                if (!a.own && has_side_effects(n->b))
+                RefOperand ro;
+                if (!a.own && (has_side_effects(n->b) || operator_takes_var(op)))
                     a = make_owned_result(g, a);
-                b = gen_expr(g, n->b, 1);
+                b = ref_operand(g, &ro, op, n->b);
                 t = new_temp(g);
+                ref_begin(g, &ro);
                 if (relational_macro(op)) /* an operator of a class gives its own value (not 0 / 1) when the comparison is used as a value */
                     emit_line(g, "%s = %s.t == T_O ? relv(REL_%s, %s, %s) : mk((double)%s(%s, %s));", t, a.e, relational_macro(op), a.e, b.e,
                         relational_macro(op), a.e, b.e);
                 else
                     emit_arith(g, t, op, a.e, b.e, n->line);
+                ref_end(g, &ro);
                 release_result(g, a);
                 release_result(g, b);
+                ref_release(g, &ro);
                 return make_result(t, 1);
             }
         }
@@ -4179,12 +4267,15 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
                 N_CALL) { /* f() = x: the returned object may have operator= (or operator+= ...); the result is only used for that */
                 int pl = !strcmp(n->s, "=") || !strcmp(n->s, "=&");
                 int oi = pl ? (!strcmp(n->s, "=") ? OVIDX_ASG : -1) : overload_by_symbol(n->s);
-                CExpr cu = gen_expr(g, n->a, 1), b = gen_expr(g, n->b, 1);
+                RefOperand ro;
+                CExpr cu = gen_expr(g, n->a, 1), b;
                 char op[4];
                 size_t k = strlen(n->s) - 1;
-                res = new_temp(g);
-                if (!cu.own && has_side_effects(n->b))
+                if (!cu.own)
                     cu = make_owned_result(g, cu);
+                b = ref_operand(g, &ro, n->s, n->b);
+                res = new_temp(g);
+                ref_begin(g, &ro);
                 if (pl) {
                     if (oi >= 0 && g_ovhas[oi]) {
                         emit_line(g, "if (ov_has(%s, OV_ASG)) %s = ov_bin(OV_ASG, %s, %s); else %s = inc(%s);", cu.e, res, cu.e, b.e, res, b.e);
@@ -4202,8 +4293,10 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
                     } else
                         emit_arith(g, res, op, cu.e, b.e, n->line);
                 }
+                ref_end(g, &ro);
                 release_result(g, cu);
                 release_result(g, b);
+                ref_release(g, &ro);
                 return make_result(res, 1);
             }
             l = gen_lvalue(g, n->a);
@@ -4211,14 +4304,17 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
             l.plain = plain;
             int ovi = plain ? (!strcmp(n->s, "=") && !(n->a->k == N_ID && n->a->n == 1) ? OVIDX_ASG : -1) : overload_by_symbol(n->s);
             if (plain) {
-                CExpr r = gen_expr(g, n->b, 1);
+                RefOperand ro;
+                CExpr r = ref_operand(g, &ro, ovi >= 0 ? n->s : "", n->b);
                 v = make_owned(g, r);
                 if (ovi >= 0 && g_ovhas[ovi]) { /* the variable holds an object that has operator=: call it instead of assigning */
                     CExpr cu = lvalue_load(g, &l);
                     res = new_temp(g);
                     emit_line(g, "if (ov_has(%s, OV_ASG)) {", cu.e);
                     g->ind++;
+                    ref_begin(g, &ro);
                     emit_line(g, "%s = ov_bin(OV_ASG, %s, %s); dec(%s);", res, cu.e, v, v);
+                    ref_end(g, &ro);
                     g->ind--;
                     emit_line(g, "} else {");
                     g->ind++;
@@ -4228,22 +4324,33 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
                     emit_line(g, "}");
                     release_result(g, cu);
                     lvalue_release(g, &l);
+                    ref_release(g, &ro);
                     return make_result(res, 1);
                 }
             } else {
-                CExpr cu = lvalue_load(g, &l), b = gen_expr(g, n->b, 1);
+                RefOperand ro;
+                CExpr cu, b;
+                char *place = 0, *append = 0;
                 char op[4];
                 size_t k = strlen(n->s) - 1;
                 memcpy(op, n->s, k);
                 op[k] = 0;
-                if (!cu.own && has_side_effects(n->b))
-                    cu = make_owned_result(g, cu);
+                b = ref_operand(g, &ro, n->s, n->b);
+                if (!b.own && (l.dyn || (l.kind == LV_IDX && operator_is_overloaded("[]")))) /* reading the target can run code of the program */
+                    b = make_owned_result(g, b);
+                cu = lvalue_load(g, &l); /* after the right side, which can change it, as in the interpreter */
                 v = new_temp(g);
+                if (!strcmp(op, "+"))
+                    append = string_append_test(&l, cu, b, &place);
                 if (ovi >= 0 && g_ovhas[ovi]) { /* an object with operator+= (...): the variable is not changed */
                     res = new_temp(g);
+                    if (append)
+                        emit_line(g, "if (%s) %s = %s; else", append, res, want ? format_alloc("inc(*%s)", place) : "mk(0.0)");
                     emit_line(g, "if (%s.t == T_O) {", cu.e);
                     g->ind++;
+                    ref_begin(g, &ro);
                     emit_line(g, "%s = ov_bin(OV_%s, %s, %s);", res, OVD[ovi].mn, cu.e, b.e);
+                    ref_end(g, &ro);
                     g->ind--;
                     emit_line(g, "} else {");
                     g->ind++;
@@ -4255,7 +4362,27 @@ static CExpr gen_expr(MethodGen *g, Node *n, int want) {
                     release_result(g, cu);
                     release_result(g, b);
                     lvalue_release(g, &l);
+                    ref_release(g, &ro);
                     return make_result(res, 1);
+                }
+                if (append) {
+                    if (want)
+                        res = new_temp(g);
+                    if (want)
+                        emit_line(g, "if (%s) %s = inc(*%s); else {", append, res, place);
+                    else
+                        emit_line(g, "if (!%s) {", append);
+                    g->ind++;
+                    emit_arith(g, v, op, cu.e, b.e, n->line);
+                    if (want)
+                        emit_line(g, "%s = inc(%s);", res, v);
+                    lvalue_store(g, &l, v);
+                    g->ind--;
+                    emit_line(g, "}");
+                    release_result(g, cu);
+                    release_result(g, b);
+                    lvalue_release(g, &l);
+                    return want ? make_result(res, 1) : make_result(0, 0);
                 }
                 emit_arith(g, v, op, cu.e, b.e, n->line);
                 release_result(g, cu);
@@ -4343,12 +4470,18 @@ static char *gen_condition(MethodGen *g, Node *n) {
     }
     if (n->k == N_BIN && relational_macro(n->s)) {
         CExpr a = gen_expr(g, n->a, 1), b;
-        if (!a.own && has_side_effects(n->b))
+        RefOperand ro;
+        if (!a.own && (has_side_effects(n->b) || operator_takes_var(n->s)))
             a = make_owned_result(g, a);
-        b = gen_expr(g, n->b, 1);
-        emit_line(g, "int %s = %s(%s, %s);", c, relational_macro(n->s), a.e, b.e);
+        b = ref_operand(g, &ro, n->s, n->b);
+        if (ro.on)
+            emit_line(g, "int %s;", c);
+        ref_begin(g, &ro);
+        emit_line(g, "%s%s = %s(%s, %s);", ro.on ? "" : "int ", c, relational_macro(n->s), a.e, b.e);
+        ref_end(g, &ro);
         release_result(g, a);
         release_result(g, b);
+        ref_release(g, &ro);
         return c;
     }
     if (n->k == N_UN && !strcmp(n->s, "!") && !g_ovhas[overload_by_symbol("!")]) {
@@ -5838,7 +5971,7 @@ static void pack_literal(Buf *b, int i, int def) { /* the definition (or the dec
         return;
     }
     c_string_literal(&cs, g_lit[i].data, g_lit[i].len);
-    buf_printf(b, "const struct { int rc; size_t len; char d[%lu]; } L%d = { RC_IMMORTAL, %lu, %s };\n", (unsigned long)g_lit[i].len + 1, i,
+    buf_printf(b, "const struct { STR_HEAD char d[%lu]; } L%d = { STR_INIT(%lu), %s };\n", (unsigned long)g_lit[i].len + 1, i,
          (unsigned long)g_lit[i].len, cs.p);
     free(cs.p);
 }
@@ -6157,7 +6290,7 @@ static void generate_c(FILE *f) {
         for (i = 0; i < g_nlit; i++) {
             Buf cs = {0, 0, 0};
             c_string_literal(&cs, g_lit[i].data, g_lit[i].len);
-            fprintf(f, "static const struct { int rc; size_t len; char d[%lu]; } L%d = { RC_IMMORTAL, %lu, %s };\n",
+            fprintf(f, "static const struct { STR_HEAD char d[%lu]; } L%d = { STR_INIT(%lu), %s };\n",
                     (unsigned long)g_lit[i].len + 1, i, (unsigned long)g_lit[i].len, cs.p);
         }
         fprintf(f, "\n/* ---- declarations ---- */\n");

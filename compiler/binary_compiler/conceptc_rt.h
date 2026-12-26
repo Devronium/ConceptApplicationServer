@@ -24,11 +24,21 @@
 
 typedef struct V { int t; union { double n; void *p; } u; } V;
 enum { T_N = 0, T_S = 1, T_A = 2, T_O = 3, T_D = 4 };
-typedef struct Str { int rc; size_t len; char d[1]; } Str;
+/* gr: the room class of a string that += has grown in place (its block has str_cap(gr) bytes), 0 when the block is exact. It takes the
+   padding on 64-bit systems and one byte on 32-bit ones. STR_INIT gives the fields of a string literal, before its text */
+#if UINTPTR_MAX > 0xffffffffu
+#define STR_HEAD int rc; unsigned int gr; size_t len;
+#define STR_INIT(n) RC_IMMORTAL, 0, (n)
+#else
+#define STR_HEAD int rc; size_t len; unsigned char gr;
+#define STR_INIT(n) RC_IMMORTAL, (n), 0
+#endif
+typedef struct Str { STR_HEAD char d[1]; } Str;
 /* An array is either "numeric" (num = 1: only plain numbers without keys, stored as doubles in nv[], v and k unused) or "full"
    (num = 0: tagged values in v[] and optional keys in k[]). A numeric array becomes full (arr_full) the moment something else is stored
    in it, or anything needs v[] / k[]; it never goes back. Numeric arrays take 8 bytes per element instead of 16 + 8 and are much faster. */
-typedef struct Arr { int rc; int gx; long n, cap; V *v; Str **k; double *nv; int num; unsigned char *hb; } Arr;
+/* hx: the index of the keys of a full array with many of them (see arr_find), NULL if there is none; hs: key searches made without it */
+typedef struct Arr { int rc; int gx; long n, cap; V *v; Str **k; union { double *nv; struct KIdx *hx; }; short num; unsigned short hs; unsigned char *hb; } Arr;
 /* hb: NULL for an array without holes (only a full array can have holes; reading never looks at it, so reads stay as fast as before). A hole is an element that was never set (a[5] = 6 on a shorter array leaves the elements before it empty):
    it reads as 0, but echo and the serializers skip it. hb[i] = 1 marks a hole; it has the capacity of the array. */
 typedef V (*Fn)(V self, int argc, V *argv);
@@ -152,7 +162,7 @@ static inline void dec(V v) { if (v.t && *(int *)v.u.p < RC_IMMORTAL && --*(int 
 static Str *str_new(const char *s, size_t n) {
     Str *r = (Str *)malloc(offsetof(Str, d) + n + 1);
     if (!r) rt_err("out of memory");
-    r->rc = 1; r->len = n;
+    r->rc = 1; r->gr = 0; r->len = n;
     if (s) memcpy(r->d, s, n);
     r->d[n] = 0;
     return r;
@@ -306,13 +316,18 @@ enum { OV_ASG, OV_ASU, OV_ADI, OV_AMU, OV_ADV, OV_ARE, OV_AAN, OV_AXO, OV_AOR, O
 static const char *OV_SYM[] = { "=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "<<=", ">>=", "[]", "!", "~", "++", "--",
        "+", "-", "*", "/", "%", "<<", ">>", "<", "<=", ">", ">=", "==", "!=", "&", "^", "|", "&&", "||" };
 static inline int ov_has(V o, int op) { return o.t == T_O && ((Obj *)o.u.p)->cls->ops && ((Obj *)o.u.p)->cls->ops[op]; }
+/* where the caller of an operator wants the new value of its operand, when the operator takes it by reference (a var parameter) and
+   changes it. Set just before the operator is called, used only by that call. */
+GV(TLS V *g_ovw, );
 /* a and b are borrowed; the result is owned */
 static V ov_bin(int op, V a, V b) {
-    V ar[2], r; Fn f;
+    V ar[2], r, *w = g_ovw; Fn f;
+    g_ovw = NULL;
     if (!ov_has(a, op)) { rt_softf("operator %s is not defined for class %s", OV_SYM[op], a.t == T_O ? ((Obj *)a.u.p)->cls->name : "?"); return mk(0); }
     f = ((Obj *)a.u.p)->cls->ops[op];
     ar[0] = inc(b); ar[1] = mk(0.0);
     inc(a); r = f(a, 1, ar); dec(a);
+    if (ar[1].t & 1) { if (w) { if (w->t >= 0) dec(*w); *w = ar[0]; } else dec(ar[0]); }
     return r;
 }
 static V ov_un(int op, V a) {
@@ -438,11 +453,54 @@ static void arr_push_hole(Arr *a) {
     if (!a->hb) { a->hb = (unsigned char *)calloc((size_t)a->cap, 1); if (!a->hb) rt_err("out of memory"); }
     a->hb[a->n - 1] = 1;
 }
+/* The index of the keys: an open hash table with the positions of the elements (+ 1, 0 = free). It covers the first n elements of the
+   array; the ones added later get in at the next search. It is made only for an array with at least KIDX_MIN elements that is searched
+   repeatedly, and it is dropped when elements move. Without memory for it, the search is just linear. */
+#define KIDX_MIN 16
+#define KIDX_WAIT 8
+typedef struct KIdx { long n; size_t used, mask; int s[1]; } KIdx;
+static size_t key_hash(Str *k) {
+    unsigned int h = 2166136261u; size_t i;
+    for (i = 0; i < k->len; i++) h = (h ^ (unsigned char)k->d[i]) * 16777619u;
+    return h ^ (h >> 15);
+}
+static inline int key_eq(Str *a, Str *b) { return a == b || (a->len == b->len && !memcmp(a->d, b->d, b->len)); }
+static void arr_noindex(Arr *a) { if (!a->num) { free(a->hx); a->hx = NULL; a->hs = 0; } }
+/* brings the index up to date; 0: there is no memory for it */
+static int arr_index(Arr *a) {
+    KIdx *x = a->hx; size_t h;
+    while (!x || x->n < a->n) {
+        if (!x || (x->used + 1) * 4 > (x->mask + 1) * 3) { /* a new table, twice as big: filled from the start */
+            size_t c = x ? (x->mask + 1) * 2 : 32;
+            free(x); a->hx = NULL;
+            if (a->n >= 0x7ffffff0L || !(x = (KIdx *)calloc(1, offsetof(KIdx, s) + c * sizeof(int)))) return 0;
+            x->mask = c - 1; a->hx = x;
+        }
+        while (x->n < a->n && (x->used + 1) * 4 <= (x->mask + 1) * 3) {
+            Str *k = a->k[x->n];
+            if (k) {
+                for (h = key_hash(k) & x->mask; x->s[h] && !key_eq(a->k[x->s[h] - 1], k); h = (h + 1) & x->mask) ;
+                if (!x->s[h]) { x->s[h] = (int)x->n + 1; x->used++; } /* of equal keys, the first one is found */
+            }
+            x->n++;
+        }
+    }
+    return 1;
+}
 static long arr_find(Arr *a, Str *k) {
     long i;
     if (a->num) return -1; /* no keys */
+    if (a->n >= KIDX_MIN && (a->hx || ++a->hs > KIDX_WAIT)) {
+        if (arr_index(a)) {
+            KIdx *x = a->hx; size_t h;
+            for (h = key_hash(k) & x->mask; x->s[h]; h = (h + 1) & x->mask)
+                if (key_eq(a->k[x->s[h] - 1], k)) return x->s[h] - 1;
+            return -1;
+        }
+        a->hs = 0;
+    }
     for (i = 0; i < a->n; i++)
-        if (a->k[i] && a->k[i]->len == k->len && !memcmp(a->k[i]->d, k->d, k->len)) return i;
+        if (a->k[i] && key_eq(a->k[i], k)) return i;
     return -1;
 }
 static V arr_lit(void) { return mkp(T_A, arr_new()); }
@@ -571,6 +629,7 @@ static void op_delete(V o, V i) {
     if (x < 0 || x >= a->n) return;
     if (a->hb) { for (j = x; j + 1 < a->n; j++) a->hb[j] = a->hb[j + 1]; a->hb[a->n - 1] = 0; }
     if (a->num) { for (j = x; j + 1 < a->n; j++) a->nv[j] = a->nv[j + 1]; a->n--; return; }
+    arr_noindex(a);
     dec(a->v[x]);
     if (a->k[x] && a->k[x]->rc < RC_IMMORTAL && --a->k[x]->rc == 0) free(a->k[x]);
     for (j = x; j + 1 < a->n; j++) { a->v[j] = a->v[j + 1]; a->k[j] = a->k[j + 1]; }
@@ -637,7 +696,7 @@ static void rel_deep(V v) {
             }
             if (!c.t) {
                 free(a->hb);
-                if (a->num) free(a->nv); else { free(a->v); free(a->k); }
+                if (a->num) free(a->nv); else { free(a->v); free(a->k); free(a->hx); }
                 pool_free(a, sizeof(Arr));
             }
         } else if (v.t == T_O) {
@@ -679,7 +738,7 @@ static void rel_rec(V v, int nest) {
         free(a->hb);
         if (a->num) { free(a->nv); pool_free(a, sizeof(Arr)); break; }
         for (i = 0; i < a->n; i++) { rel_dec(a->v[i], nest); if (a->k[i] && a->k[i]->rc < RC_IMMORTAL && --a->k[i]->rc == 0) free(a->k[i]); }
-        free(a->v); free(a->k); pool_free(a, sizeof(Arr)); break;
+        free(a->v); free(a->k); free(a->hx); pool_free(a, sizeof(Arr)); break;
     }
     case T_O: {
         Obj *o = (Obj *)v.u.p; int i;
@@ -783,6 +842,38 @@ static V op_add(V a, V b) { if (a.t == T_O) return ov_bin(OV_SUM, a, b);
     }
     rt_soft("Invalid operand type for +");
     return mk(0);
+}
+/* s += b on a string that nobody else holds: the text is added in place, so a string that grows step by step is not copied every time.
+   p: where s is (NULL: not known); own: NULL, or the caller's own reference to s, which is given up. 0: not possible, nothing is done.
+   The block grows in steps of about a quarter: 4, 5, 6 and 7 times a power of two. */
+static inline size_t str_cap(unsigned int k) { return (size_t)(4 + (k & 3)) << (k >> 2); }
+static int str_app(V *p, V *own, V b) {
+    Str *s; const char *t; char nb[64]; size_t l, need;
+    if (!p || p->t != T_S || (b.t != T_S && b.t != T_N)) return 0;
+    s = (Str *)p->u.p;
+    if (own ? own->t != T_S || own->u.p != p->u.p || s->rc != 2 : s->rc != 1) return 0;
+    if (b.t == T_S) { t = ((Str *)b.u.p)->d; l = ((Str *)b.u.p)->len; } else { l = (size_t)fmt_num(nb, b.u.n); t = nb; }
+    need = offsetof(Str, d) + s->len + l + 1;
+    if (!s->gr || need > str_cap(s->gr)) {
+        unsigned int k = s->gr ? s->gr : 12; int self = b.t == T_S && b.u.p == p->u.p; Str *n;
+        while (str_cap(k) < need) k++;
+        n = (Str *)realloc(s, str_cap(k));
+        if (!n) rt_err("out of memory");
+        n->gr = k; s = n; p->u.p = n;
+        if (self) t = n->d; /* s += s */
+    }
+    memcpy(s->d + s->len, t, l);
+    s->len += l; s->d[s->len] = 0;
+    if (own) { s->rc = 1; *own = mk(0); }
+    return 1;
+}
+/* where the member fid of o is, or the element i of o when a string is added to it; NULL: use the general way */
+static inline V *mem_ptr(V o, int fid) { int i; if (o.t != T_O) return NULL; i = ((Obj *)o.u.p)->cls->fmap[fid]; return i < 0 ? NULL : &((Obj *)o.u.p)->f[i]; }
+static V *elm_ptr(V o, V i, V b) {
+    Arr *a = (Arr *)o.u.p; long x;
+    if (b.t != T_S || o.t != T_A || a->num) return NULL;
+    if (i.t == T_N) x = (long)i.u.n; else if (i.t == T_S) x = arr_find(a, (Str *)i.u.p); else return NULL;
+    return x >= 0 && x < a->n ? &a->v[x] : NULL;
 }
 static V op_sub(V a, V b) { if (a.t == T_O) return ov_bin(OV_DIF, a, b); return mk(nl(a) - nr(b)); }
 static V op_mul(V a, V b) { if (a.t == T_O) return ov_bin(OV_MUL, a, b); return mk(nl(a) * nr(b)); }
@@ -912,6 +1003,7 @@ static void mset(V o, int fid, V val) { /* val owned, moved in */
     old = ((Obj *)o.u.p)->f[i]; ((Obj *)o.u.p)->f[i] = val; dec(old);
 }
 static CC_COLD void rt_throw(V v) { /* v is owned and moves into the handler */
+    g_ovw = NULL;
     if (g_try) { g_exc = v; g_inraise = 0; g_rdepth = g_try->rd; longjmp(g_try->jb, 1); }
     fflush(stdout);
     if (v.t == T_S) fprintf(stderr, "Runtime error: Uncaught exception: %s\n", ((Str *)v.u.p)->d);
