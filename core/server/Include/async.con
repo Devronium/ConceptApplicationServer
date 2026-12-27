@@ -432,9 +432,11 @@ class _webrequest {
 		delete this._onoutput;
 
 		this._registered = null;
-		this.web.finish(id);
-		this.web.done(id);
-		this.web.__buffer(["q" => id, "do" => "done"]);
+		if (this.web) {
+			this.web.finish(id);
+			this.web.done(id);
+			this.web.__buffer(["q" => id, "do" => "done"]);
+		}
 	}
 
 	// the server closed the request (client gone or timed out) and the application did not finish it:
@@ -762,9 +764,16 @@ class _webrequest {
 	}
 
 	finalize() {
+		// when the garbage collector destroys the request (request and app pointing to each other), its links
+		// to other objects are already cut here: take the worker's web object from globals. Without it, the
+		// request would remain counted forever and the worker would never be idle again
+		if (!this.web)
+			this.web = GLOBALS()["context.web"];
 		this.sync();
-		web.untrack(id);
+		if (this.web)
+			this.web.untrack(id);
 		done();
+		this.web = null;
 		console.info(LOG_THIS, "Request fulfilled in ${microseconds()/1000 - this.timestamp}ms");
 	}
 }
@@ -1079,7 +1088,10 @@ class web {
 		GLOBALS()["context.async"] = true;
 		if (this.path)
 			GLOBALS()["context.root"] = this.path;
+		// needed by _webrequest.finalize()
+		GLOBALS()["context.web"] = this;
 		MainLoop();
+		GLOBALS()["context.web"] = null;
 		this.exit();
 	}
 }

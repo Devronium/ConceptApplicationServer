@@ -112,6 +112,7 @@ static const char *empty_string = "";
 #define INVOKE_ENSURE_STRING_BUFFER           0x83
 #define INVOKE_RESIZE_STRING                  0x84
 #define INVOKE_REUSE_STRING                   0x85
+#define INVOKE_COLLECT_PENDING                0x86
 
 #define     VARIABLE_CONSTANT                 0x00
 #define     VARIABLE_UNDEFINED                0x01
