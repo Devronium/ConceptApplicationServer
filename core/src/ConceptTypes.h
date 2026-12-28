@@ -435,7 +435,7 @@ struct PromiseData {
 #define SERIALIZE_SMALL_VAR_DESCRIPTOR(VD, out)                  \
     /* is a parameter validator ? */                             \
     signed char VD_TYPE = VD->TYPE;                              \
-    signed char VD_DUMMY;                                        \
+    signed char VD_DUMMY = 0;                                    \
     if (VD->TYPE < (signed char)0) {                             \
         char flag = 0x40;                                        \
         concept_fwrite_int(&flag, sizeof(flag), 1, out);         \

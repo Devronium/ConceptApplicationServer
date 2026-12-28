@@ -3664,14 +3664,14 @@ int Optimizer_ComputeSharedSize(concept_FILE *in, int version) {
     FREAD_INT_FAIL(&paramCount, sizeof(paramCount), 1, in);
 
     // already multiple of 4
-    size += paramCount * sizeof(ParamList);
+    size += ARM_ADJUST_SIZE(paramCount * sizeof(ParamList));
 
     for (int i = 0; i < paramCount; i++) {
         ParamList PL;
         PL.COUNT       = 0;
         PL.PARAM_INDEX = 0;
         UNSERIALIZE_PARAM_LIST_SIZE((&PL), in);
-        size += PL.COUNT * sizeof(INTEGER);
+        size += ARM_ADJUST_SIZE(PL.COUNT * sizeof(INTEGER));
     }
 
     FREAD_INT_FAIL(&codeCount, sizeof(codeCount), 1, in);

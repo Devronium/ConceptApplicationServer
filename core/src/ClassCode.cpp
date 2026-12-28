@@ -1155,9 +1155,9 @@ int ClassCode::ComputeSharedSize(concept_FILE *in, int general_members, int vers
     SKIP(sizeof(INTEGER) + sizeof(INTEGER), in);
 
     //RELOCATIONS
-    size += sizeof(MemberLink) * members_count;
+    size += ARM_ADJUST_SIZE(sizeof(MemberLink) * members_count);
     //RELOCATIONS2
-    size += sizeof(CLASS_MEMBERS_DOMAIN) * members_count;
+    size += ARM_ADJUST_SIZE(sizeof(CLASS_MEMBERS_DOMAIN) * members_count);
 
     for (INTEGER jj = 0; jj < members_count; jj++) {
         int index;

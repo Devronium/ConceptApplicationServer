@@ -1745,6 +1745,22 @@ void SetStaticData(void *data) {
 #endif
 }
 
+static void PoolReady(char *filename) {
+    if (SHIsCreated()) {
+        int allocated = 0;
+        int needed    = 0;
+        SHPoolUsage(&allocated, &needed);
+        fprintf(stderr, "Shared memory pool (%s), allocated: %i, needed: %i%s\n", filename, allocated, needed, needed > allocated ? " - TOO SMALL, not shared" : "");
+        fflush(stderr);
+    }
+    if (!SHPoolReady(true)) {
+        // the compiled file was replaced while loading it, running it would crash
+        fprintf(stderr, "Shared memory pool doesn't match %s, please run again\n", filename);
+        fflush(stderr);
+        _exit(-1);
+    }
+}
+
 CONCEPT_DLL_API Concept_CachedInit(char *filename) {
     struct stat buf;
     char        lpBuffer[8192];
@@ -1778,32 +1794,45 @@ CONCEPT_DLL_API Concept_CachedInit(char *filename) {
         return -2;
     fclose(in);
 
-    if (!stat(accel_filename.c_str(), &buf)) {
-        key += ":";
-        key += AnsiString((intptr_t)buf.st_size);
-        key += ":";
-        key += AnsiString((intptr_t)buf.st_mtime);
-    }
+    if (stat(accel_filename.c_str(), &buf))
+        return -2;
 
-    cache_buffer = SHPoolOpen(key.c_str(), 0);
-    SHLockWait(key.c_str());
-    if (cache_buffer) {
-        return 0xFFFF;
-    }
-    if (!cache_buffer) {
-        if (!SHLock(key.c_str()))
-            return -1;
-        int size = PIFAlizator::ComputeSharedSize(accel_filename.c_str());
-        if (size > 0) {
-            // 255 bytes reserved ...
-            size        += 0xFF;
-            cache_buffer = SHPoolAlloc(key.c_str(), size, 0);
-            // don't unlock the semaphore !!
-            if (cache_buffer) {
-                return size;
-            }
+    // the compiler sets the modification time of the source file, so it is not enough to detect a new version
+    AnsiString tag((intptr_t)buf.st_size);
+    tag += ":";
+    tag += AnsiString((intptr_t)buf.st_mtime);
+    tag += ":";
+    tag += AnsiString((intptr_t)buf.st_ctime);
+    tag += ":";
+    tag += AnsiString((intptr_t)buf.st_ino);
+#ifdef __linux__
+    tag += ":";
+    tag += AnsiString((intptr_t)buf.st_ctim.tv_nsec);
+#endif
+
+    cache_buffer = 0;
+    int size     = 0;
+    for (int i = 0; i < 10; i++) {
+        // waits, if another process is loading the same application
+        int res = SHPoolOpen(key.c_str(), tag.c_str(), &cache_buffer);
+        if (res == SH_OPENED)
+            return 0xFFFF;
+        if (res != SH_MISSING)
+            break;
+
+        if (!size) {
+            size = PIFAlizator::ComputeSharedSize(accel_filename.c_str());
+            if (size <= 0)
+                break;
+            // reserved space. SHAlloc never writes after the end of the buffer, even if this is not enough
+            size += size / 8 + 0x10000;
         }
-        SHUnLock();
+        res = SHPoolCreate(key.c_str(), tag.c_str(), size, &cache_buffer);
+        if (res == SH_OPENED)
+            return size;
+        // SH_MISSING: another process created it in the meantime
+        if (res != SH_MISSING)
+            break;
     }
     return -1;
 }
@@ -1812,7 +1841,6 @@ CONCEPT_DLL_API Concept_CachedDone(char *filename) {
     if (cache_buffer) {
         SHPoolFree(cache_buffer);
         cache_buffer = 0;
-        SHUnLock();
     }
     return 0;
 }
@@ -1936,9 +1964,10 @@ CONCEPT_DLL_API Concept_Execute(char *filename, char *inc_dir, char *lib_dir, Fo
 #ifdef TIMMING
         printf("Total time: %i\n", clock() - start);
 #endif
-        // in case we have some cache locking
-        SHUnLock();
+        // the shared memory pool can be used now by the other processes
+        PoolReady(filename);
     } else {
+        SHPoolReady(false);
         NotifyParent(pipe_out, parent, -1, "Compiling");
         PIF.Execute();
         if (!PIF.ErrorCount()) {
@@ -2161,9 +2190,10 @@ CONCEPT_DLL_API_HANDLER Concept_Execute3_Init(char *filename, char *inc_dir, cha
     if ((!debug) && (!PIF->Unserialize(AnsiString(filename) + DEFAULT_BIN_EXTENSION))) {
         NotifyParent(pipe_out, parent, -1, "Optimizing");
         PIF->Optimize(0, true);
-        // in case we have some cache locking
-        SHUnLock();
+        // the shared memory pool can be used now by the other processes
+        PoolReady(filename);
     } else {
+        SHPoolReady(false);
         NotifyParent(pipe_out, parent, -1, "Compiling");
         PIF->Execute();
         if (!PIF->ErrorCount()) {

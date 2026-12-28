@@ -3504,7 +3504,10 @@ int PIFAlizator::ComputeSharedSize(char *filename) {
     const char *cftype = COMPILED_FILE_ID;
     int        size    = (int)strlen(cftype);
 
-    FREAD_FAIL(static_buffer, size, 1, in);
+    if (!concept_fread(static_buffer, size, 1, in)) {
+        concept_fclose(in);
+        return 0;
+    }
     static_buffer [size] = 0;
 
     int version = 1;
@@ -3522,26 +3525,38 @@ int PIFAlizator::ComputeSharedSize(char *filename) {
     // pragma !
     SKIP(1, in);
     INTEGER module_list;
-    FREAD_INT_FAIL(&module_list, sizeof(module_list), 1, in);
+    if (!concept_fread_int(&module_list, sizeof(module_list), 1, in)) {
+        concept_fclose(in);
+        return 0;
+    }
 
     for (INTEGER i = 0; i < module_list; i++) {
         AnsiString::ComputeSharedSize(in, SERIALIZE_16BIT_LENGTH);
     }
 
     INTEGER general_members;
-    FREAD_INT_FAIL(&general_members, sizeof(general_members), 1, in);
+    if (!concept_fread_int(&general_members, sizeof(general_members), 1, in)) {
+        concept_fclose(in);
+        return 0;
+    }
     for (INTEGER i = 0; i < general_members; i++) {
         size += AnsiString::ComputeSharedSize(in, SERIALIZE_16BIT_LENGTH);
     }
 
     INTEGER class_count;
-    FREAD_INT_FAIL(&class_count, sizeof(class_count), 1, in);
+    if (!concept_fread_int(&class_count, sizeof(class_count), 1, in)) {
+        concept_fclose(in);
+        return 0;
+    }
     for (INTEGER ii = 0; ii < class_count; ii++) {
         size += ClassCode::ComputeSharedSize(in, general_members, version);
     }
 
     INTEGER Cached_ENTRY_CLASS = -1;
-    FREAD_INT_FAIL(&Cached_ENTRY_CLASS, sizeof(Cached_ENTRY_CLASS), 1, in);
+    if (!concept_fread_int(&Cached_ENTRY_CLASS, sizeof(Cached_ENTRY_CLASS), 1, in)) {
+        concept_fclose(in);
+        return 0;
+    }
 
     concept_fclose(in);
 

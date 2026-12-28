@@ -36,10 +36,11 @@ int concept_fread_int(void *buf, size_t size, size_t len, CachedFILE *in);
 #define concept_fwrite_int       fwrite
 #endif
 
-#define FREAD_FAIL(buffer, size, elems, fin)  if (!concept_fread(buffer, size, elems, fin)) { concept_fclose(fin); return 0; }
+// used by the ComputeSharedSize functions. The file is closed only by PIFAlizator::ComputeSharedSize, that opened it.
+#define FREAD_FAIL(buffer, size, elems, fin)  if (!concept_fread(buffer, size, elems, fin)) { return 0; }
 
 #ifdef __BIG_ENDIAN__
-#define FREAD_FAIL(buffer, size, elems, fin)  if (!concept_fread_int(buffer, size, elems, fin)) { concept_fclose(fin); return 0; }
+#define FREAD_INT_FAIL(buffer, size, elems, fin)  if (!concept_fread_int(buffer, size, elems, fin)) { return 0; }
 #else
     #define FREAD_INT_FAIL  FREAD_FAIL
 #endif

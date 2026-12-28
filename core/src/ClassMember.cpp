@@ -118,9 +118,11 @@ int ClassMember::ComputeSharedSize(concept_FILE *in, signed char& IS_FUNCTION) {
         SKIP(1, in);
         size += sizeof(AnsiList);
     }
-    VariableDESCRIPTOR VD;
-    UNSERIALIZE_VAR_DESCRIPTOR_SIZE((&VD), in);
-    int vd_size = VD.value.Size();
+    // same format as in Unserialize: the first byte is not used and it can have any value
+    SmallVariableDESCRIPTOR VD;
+    VD.TYPE = VARIABLE_NUMBER;
+    UNSERIALIZE_SMALL_VAR_DESCRIPTOR((&VD), in, false);
+    int vd_size = VD.value.Length();
     if (vd_size) {
         size += vd_size + 1;
     }
