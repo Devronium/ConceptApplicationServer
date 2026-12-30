@@ -937,7 +937,7 @@ INTEGER PIFAlizator::BuildVariable(ClassCode *CC, AnsiParser *P, INTEGER on_line
     char    is_array = 0;
     INTEGER TYPE     = GetType(sPARSE);
     INTEGER _ID      = GetID(sPARSE);
-    char    sign     = 1;
+    signed char sign = 1;
 
     if ((TYPE == TYPE_OPERATOR) && (_ID == KEY_SELECTOR_I)) {
         is_array = 1;
@@ -1211,7 +1211,7 @@ INTEGER PIFAlizator::BuildFunction(ClassCode *CC, AnsiParser *P, INTEGER on_line
         INTEGER WANT_PARAM     = 0;
         INTEGER COUNTS         = 0;
         char    START_DEFAULT  = 0;
-        char    sign           = 1;
+        signed char    sign    = 1;
 
         char    NEXT_IS_TYPE  = 0;
         INTEGER NEXT_IS_CLSID = 0;
