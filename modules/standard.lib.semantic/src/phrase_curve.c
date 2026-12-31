@@ -1,3 +1,8 @@
+/* localtime_r() with -std=c99 */
+#if defined(__STRICT_ANSI__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "phrase_curve.h"
 #include "english_words.h"
 
@@ -22,11 +27,13 @@
 #error "CURVE_POS_* must equal BASIC_WORD_NOUN / BASIC_WORD_VERB"
 #endif
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ====================================================================== */
 /*  Thread safety                                                         */
@@ -125,6 +132,18 @@ static void pc_unlock(void)
     pc_astore(&pc_cfg, 0);
 }
 
+/* Loops worth vectorising even at -O2. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define PC_HOT __attribute__((optimize("O3")))
+#else
+#define PC_HOT
+#endif
+#if defined(_MSC_VER)
+#define PC_RESTRICT __restrict
+#else
+#define PC_RESTRICT restrict
+#endif
+
 typedef enum { L_EN = 0, L_RO = 1, L_FR = 2, L_DE = 3, L_ES = 4, L_HU = 5, L_SV = 6, L_TR = 7, L_NL = 8, L_PT = 9, L_AR = 10,
        L_COUNT = 11 } Lang;
 
@@ -178,7 +197,10 @@ static int is_vowel(char c)
     return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
 }
 
-#define HASH_BITS 13                       /* 8192 slots for ~4000 words */
+#define HASH_BITS 15                       /* 32768 slots for ~10000 words */
+#if ENGLISH_WORD_COUNT > (1 << HASH_BITS) * 3 / 4
+#error "english_words.h has outgrown the word hash: raise HASH_BITS"
+#endif
 #define HASH_SIZE (1u << HASH_BITS)
 #define HASH_MASK (HASH_SIZE - 1u)
 
@@ -321,6 +343,8 @@ static const BasicWord *stem_lookup(const char *buf, size_t len)
 
 /* exact (optional): set to 1 when the word was found as written (dictionary
  * form), 0 when it needed the irregular table or stemming. */
+static const BasicWord *alias_find(Lang L, const char *f, size_t len);
+
 static const BasicWord *find_word_en_q(const char *w, size_t len, int *exact)
 {
     const BasicWord *bw;
@@ -345,7 +369,8 @@ static const BasicWord *find_word_en_q(const char *w, size_t len, int *exact)
         if (strcmp(buf, IRREGULAR[i][0]) == 0)
             return lookup_exact(IRREGULAR[i][1], strlen(IRREGULAR[i][1]));
 
-    return stem_lookup(buf, len);           /* 3. suffix stripping */
+    bw = alias_find(L_EN, buf, len);        /* 3. linked words: explicit, so */
+    return bw ? bw : stem_lookup(buf, len); /*    before 4. suffix stripping  */
 }
 
 static const BasicWord *find_word_en(const char *w, size_t len)
@@ -560,6 +585,10 @@ static unsigned short lang_fold_table[L_COUNT][HASH_SIZE];  /* diacritics remove
  * and only re-normalizes the dictionary word when the hashes are equal. */
 static unsigned lang_exact_h[L_COUNT][HASH_SIZE];
 static unsigned lang_fold_h[L_COUNT][HASH_SIZE];
+/* Homographs: the next entry (index + 1, 0 = end) whose word has the same
+ * folded spelling. The tables above hold the first entry of every chain, the
+ * others are its alternative senses (mare = sea / great / big). */
+static unsigned short lang_next[L_COUNT][ENGLISH_WORD_COUNT];
 static int lang_ready[L_COUNT];
 
 static const BasicWord *lang_lookup(Lang L, const unsigned short *table,
@@ -600,8 +629,17 @@ static void lang_insert(Lang L, unsigned short *table, size_t i, int fold)
             char kb[64];
             const char *o = lang_word(&english_words[table[slot] - 1], L);
             size_t kl = lang_normalize(o, strlen(o), kb, sizeof kb, fold);
-            if (kl == len && memcmp(kb, key, len) == 0)
-                return;                /* keep the first entry */
+            if (kl == len && memcmp(kb, key, len) == 0) {
+                if (fold) {            /* keep the first entry, chain this one */
+                    size_t e = (size_t)table[slot] - 1;
+
+                    while (lang_next[L][e])
+                        e = (size_t)lang_next[L][e] - 1;
+                    if (e != i)
+                        lang_next[L][e] = (unsigned short)(i + 1);
+                }
+                return;
+            }
         }
         slot = (slot + 1) & HASH_MASK;
     }
@@ -699,6 +737,7 @@ static const char *const RO_IRREGULAR[][2] = {
     {"copii", "copil"}, {"copiii", "copil"}, {"femei", "femeie"},
     {"femeile", "femeie"}, {"fete", "fată"}, {"fetele", "fată"},
     {"fetei", "fată"}, {"fetelor", "fată"},
+    {"plati", "plată"}, {"platii", "plată"}, {"platile", "plată"}, {"platilor", "plată"},
     {NULL, NULL}
 };
 
@@ -743,7 +782,7 @@ static const SufRule RO_RULES[] = {
     {"ai",     {"a", NULL},                          0},
     {"au",     {"a", "e", "i", "ea", NULL},          0},
     {"ei",     {"a", "e", "", NULL},                 1},
-    {"ii",     {"", "ie", "i", NULL},                1},
+    {"ii",     {"", "ie", "i", "a", "e", NULL},      1},     /* facturii */
     {"ul",     {"", "u", NULL},                      0},
     {"le",     {"a", "", "e", NULL},                 1},
     {"ea",     {"e", "a", "", "i", NULL},            0},
@@ -1754,24 +1793,27 @@ static const char *const TR_IRREGULAR[][2] = {
     {"kime", "kim"}, {"kimde", "kim"}, {"kimden", "kim"}, {"diyor", "demek"}, {"dedi", "demek"},
     {"demis", "demek"}, {"diyecek", "demek"}, {"yiyor", "yemek"}, {"yedi", "yemek"},
     {"yemis", "yemek"}, {"gidiyor", "gitmek"}, {"gitti", "gitmek"}, {"gidecek", "gitmek"},
+    {"gelecegim", "gelmek"}, {"geleceksin", "gelmek"}, {"gelecegiz", "gelmek"}, {"gelecekler", "gelmek"},
     {"geldi", "gelmek"}, {"geliyor", "gelmek"}, {"gelecek", "gelmek"}, {"gelmis", "gelmek"},
     {"verdi", "vermek"}, {"veriyor", "vermek"}, {"verecek", "vermek"}, {"aldi", "almak"},
     {"aliyor", "almak"}, {"alacak", "almak"}, {"gordu", "görmek"}, {"goruyor", "görmek"},
     {"gorecek", "görmek"}, {"olacak", "olmak"}, {"oldu", "olmak"}, {"oluyor", "olmak"},
     {"olmus", "olmak"}, {"idi", "olmak"}, {"imis", "olmak"}, {"degildi", "değil"},
+    {"basina", "baş"}, {"basinda", "baş"}, {"basindan", "baş"}, {"basini", "baş"},
     {"daha", "daha"}, {"cok", "çok"}, {"iyi", "iyi"}, {NULL, NULL}
 };
 
 /* Turkish suffixes in folded spelling (ı i -> i, ö o, ü u, ş s, ğ g, ç c),
  * longest first. flag 1: the stem is a nominal, 2: a verb stem, 3: either. */
 static const struct { const char *s; int f; } TR_SUF[] = {
-    {"lerden",1}, {"lardan",1}, {"iyorum",2}, {"uyorum",2}, {"lerin",1}, {"larin",1},
+    {"yebil",2}, {"yabil",2}, {"yecek",2}, {"yacak",2}, {"yeceg",2}, {"yacag",2}, {"yiniz",2},
+    {"yunuz",2}, {"lerden",1}, {"lardan",1}, {"iyorum",2}, {"uyorum",2}, {"lerin",1}, {"larin",1},
     {"lerde",1}, {"larda",1}, {"siniz",2}, {"sunuz",2}, {"lere",1}, {"lara",1}, {"leri",1},
     {"lari",1}, {"imiz",3}, {"iniz",3}, {"umuz",3}, {"unuz",3}, {"iyor",2}, {"uyor",2},
     {"ecek",2}, {"acak",2}, {"eceg",2}, {"acag",2}, {"ebil",2}, {"abil",2}, {"meli",2},
     {"mali",2}, {"erek",2}, {"arak",2}, {"ince",2}, {"unca",2}, {"ndan",1}, {"nden",1},
     {"ler",3}, {"lar",3}, {"miz",3}, {"niz",3}, {"muz",3}, {"nuz",3}, {"sin",2}, {"sun",2},
-    {"yor",2}, {"mis",2}, {"mus",2}, {"mez",2}, {"maz",2}, {"dik",2}, {"duk",2}, {"tik",2},
+    {"yor",2}, {"yin",2}, {"yun",2}, {"yip",2}, {"yup",2}, {"mis",2}, {"mus",2}, {"mez",2}, {"maz",2}, {"dik",2}, {"duk",2}, {"tik",2},
     {"tuk",2}, {"ken",2}, {"nda",1}, {"nde",1}, {"nin",1}, {"nun",1}, {"den",1}, {"dan",1},
     {"ten",1}, {"tan",1}, {"yle",1}, {"yla",1}, {"lik",1}, {"luk",1}, {"siz",1}, {"suz",1},
     {"dir",3}, {"tir",3}, {"dur",3}, {"tur",3}, {"iz",3}, {"uz",3}, {"mi",2}, {"mu",2},
@@ -1791,6 +1833,32 @@ static const struct { const char *s; int f; } TR_SUF[] = {
 static int tr_is_vowel(char c)
 {
     return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+}
+
+/* The verb with this stem: stem + mak / mek, a dictionary or a linked word.
+ * front: try -mek first (olmez is olmek, die; olmaz is olmak, be). */
+static const BasicWord *tr_verb(const char *f, size_t sl, int front)
+{
+    static const char *const INF[] = { "mak", "mek" };
+    const BasicWord *bw;
+    char c[64];
+    size_t k;
+
+    if (sl < 2 || sl + 3 >= sizeof c)
+        return NULL;
+    for (k = 0; k < 2; k++) {
+        bw = lang_try(L_TR, f, sl, INF[front ? 1 - k : k]);
+        if (bw)
+            return bw;
+    }
+    memcpy(c, f, sl);
+    for (k = 0; k < 2; k++) {
+        memcpy(c + sl, INF[front ? 1 - k : k], 4);
+        bw = alias_find(L_TR, c, sl + 3);
+        if (bw)
+            return bw;
+    }
+    return NULL;
 }
 
 static const BasicWord *tr_check(const char *f, size_t sl, int flag)
@@ -1817,9 +1885,7 @@ static const BasicWord *tr_check(const char *f, size_t sl, int flag)
                 return bw;
         }
         if (flag & 2) {
-            bw = lang_try(L_TR, b, sl, "mak");
-            if (!bw)
-                bw = lang_try(L_TR, b, sl, "mek");
+            bw = tr_verb(b, sl, 0);
             if (bw)
                 return bw;
         }
@@ -1839,9 +1905,7 @@ static const BasicWord *tr_check(const char *f, size_t sl, int flag)
         }
     }
     if (flag & 2) {
-        bw = lang_try(L_TR, b, sl, "mak");
-        if (!bw)
-            bw = lang_try(L_TR, b, sl, "mek");
+        bw = tr_verb(b, sl, 0);
         if (!bw)
             bw = lang_try(L_TR, b, sl, "emek");           /* bekl + emek */
         if (!bw)
@@ -1863,6 +1927,19 @@ static const BasicWord *tr_strip(const char *f, size_t len, int depth)
 {
     size_t i;
 
+    /* one ending first, two only when that finds nothing: dusman-i is the
+     * enemy, not dus-ma-ni (fall) */
+    for (i = 0; depth == 0 && i < sizeof TR_SUF / sizeof *TR_SUF; i++) {
+        size_t sl = strlen(TR_SUF[i].s);
+        const BasicWord *bw;
+
+        if (len < sl + 2 || (sl == 1 && len < 4) ||
+            memcmp(f + len - sl, TR_SUF[i].s, sl) != 0)
+            continue;
+        bw = tr_check(f, len - sl, TR_SUF[i].f);
+        if (bw)
+            return bw;
+    }
     for (i = 0; i < sizeof TR_SUF / sizeof *TR_SUF; i++) {
         size_t sl = strlen(TR_SUF[i].s), stem;
         const BasicWord *bw;
@@ -1883,9 +1960,135 @@ static const BasicWord *tr_strip(const char *f, size_t len, int depth)
     return NULL;
 }
 
+/* The verb a (folded) stem in front of a negation belongs to: the stem itself,
+ * without the "cannot" vowel (yap-a-, ode-ye-), with a softened d (gid- = git-)
+ * and without the passive / causative endings the dictionary leaves out. */
+static const BasicWord *tr_neg_stem(const char *f, size_t sl, int depth,
+                                    int front)
+{
+    static const char *const VOICE[] = {
+        "dir", "tir", "dur", "tur", "il", "ul", "in", "un", "is", "us", "ir", "ur",
+        "er", "ar", "it", "ut", "n", "l", "t", NULL
+    };
+    char b[64];
+    const BasicWord *bw;
+    size_t i;
+
+    if (sl < 2 || sl + 6 >= sizeof b)
+        return NULL;
+    bw = tr_verb(f, sl, front);
+    if (bw && (bw->part_of_speach & BASIC_WORD_VERB))
+        return bw;
+    if (f[sl - 1] == 'd') {
+        memcpy(b, f, sl);
+        b[sl - 1] = 't';
+        bw = tr_verb(b, sl, front);
+        if (bw && (bw->part_of_speach & BASIC_WORD_VERB))
+            return bw;
+    }
+    if (depth == 0 && sl >= 3 && (f[sl - 1] == 'e' || f[sl - 1] == 'a')) {
+        bw = tr_neg_stem(f, sl - 1, 1, front);
+        if (!bw && sl >= 4 && f[sl - 2] == 'y')
+            bw = tr_neg_stem(f, sl - 2, 1, front);
+        if (bw)
+            return bw;
+    }
+    if (depth < 3)
+        for (i = 0; VOICE[i]; i++) {
+            size_t vl = strlen(VOICE[i]);
+
+            if (sl < vl + 2 || memcmp(f + sl - vl, VOICE[i], vl) != 0)
+                continue;
+            bw = tr_neg_stem(f, sl - vl, depth + 2, front);
+            if (bw)
+                return bw;
+        }
+    return NULL;
+}
+
+/* Turkish says "not" inside the verb: iste-mi-yorum, gel-me-di, yap-a-ma-m,
+ * git-me-yecek. Finds the verb of such a (folded) word and returns
+ *   1 = negated,  2 = "-mem / -mam": negated (gitmem = I do not go) unless
+ *   "need" follows (gitmem lazim = I have to go),  3 = bare "-me / -ma": the
+ *   verbal noun (odeme = payment), or an order (gitme!),  0 = none of them. */
+static int tr_negated(const char *f, size_t len, const BasicWord **verb)
+{
+    static const struct { const char *s; const char *next; } M[] = {
+        /* what follows the stem, and the letters that may come after it
+         * (NULL = any, "" = nothing) */
+        {"miyor", NULL}, {"muyor", NULL},
+        {"meyecek", NULL}, {"mayacak", NULL}, {"meyeceg", NULL}, {"mayacag", NULL},
+        {"meyen", NULL}, {"mayan", NULL}, {"meyey", NULL}, {"mayay", NULL},
+        {"meyel", NULL}, {"mayal", NULL}, {"meyeb", NULL}, {"mayab", NULL},
+        {"meyip", NULL}, {"mayip", NULL}, {"meyin", NULL}, {"mayin", NULL},
+        {"meyiz", NULL}, {"mayiz", NULL}, {"memis", NULL}, {"mamis", NULL},
+        {"memel", NULL}, {"mamal", NULL}, {"mesin", "l"}, {"masin", "l"},
+        {"micek", NULL}, {"micak", NULL}, {"micem", NULL}, {"micam", NULL},
+        {"mucak", NULL}, {"mucam", NULL},
+        {"medi", "mnkglys"}, {"madi", "mnkglys"},
+        {"mese", "mnkly"}, {"masa", "mnkly"}, {"meme", "kmnlsy"}, {"mama", "kmnlsy"},
+        {"mez", "sldmk"}, {"maz", "sldmk"}
+    };
+    size_t i, k;
+    const BasicWord *bw;
+
+    for (i = 2; i + 2 <= len; i++) {
+        const char *r = f + i;
+        size_t rl = len - i;
+        int kind = 0;
+        size_t v;
+
+        if (r[0] != 'm')
+            continue;
+        if ((rl == 3 && (memcmp(r, "mem", 3) == 0 || memcmp(r, "mam", 3) == 0)) ||
+            (rl == 4 && (memcmp(r, "meme", 4) == 0 || memcmp(r, "mama", 4) == 0)))
+            kind = 2;
+        else if (rl == 2 && (r[1] == 'e' || r[1] == 'a'))
+            kind = 3;
+        for (k = 0; k < sizeof M / sizeof *M && !kind; k++) {
+            size_t ml = strlen(M[k].s);
+
+            if (rl >= ml && memcmp(r, M[k].s, ml) == 0 &&
+                (rl == ml || !M[k].next || strchr(M[k].next, r[ml])))
+                kind = 1;
+        }
+        if (!kind)
+            continue;
+        for (v = i; v > 0 && !tr_is_vowel(f[v - 1]); v--)
+            ;
+        if (v == 0 || (f[v - 1] == 'a' && r[1] == 'e') ||      /* vowel harmony */
+            (f[v - 1] == 'e' && r[1] == 'a'))
+            continue;
+        bw = tr_neg_stem(f, i, 0, r[1] == 'e');
+        if (bw) {
+            if (verb)
+                *verb = bw;
+            return kind;
+        }
+    }
+    return 0;
+}
+
 static const BasicWord *tr_stem_lookup(const char *f, size_t len)
 {
-    return len < 3 ? NULL : tr_strip(f, len, 0);
+    static const char *const TENSE[] = {     /* passives: kes-il-ecek, coz-ul-du */
+        "di", "du", "ti", "tu", "mis", "mus", "ecek", "acak", "eceg", "acag",
+        "iyor", "uyor", "sin", "sun", NULL
+    };
+    const BasicWord *bw;
+    size_t i, k;
+
+    if (len < 3)
+        return NULL;
+    bw = tr_strip(f, len, 0);
+    for (i = 0; !bw && TENSE[i]; i++) {
+        size_t sl = strlen(TENSE[i]);
+
+        for (k = 0; k < 4 && !bw && len >= sl + k + 4; k++)   /* up to 3 letters */
+            if (memcmp(f + len - k - sl, TENSE[i], sl) == 0)  /* of the person  */
+                bw = tr_neg_stem(f, len - k - sl, 1, 0);
+    }
+    return bw;
 }
 
 /* Dutch stem alternations: man(n)en -> man, praat -> praten, straten ->
@@ -2407,6 +2610,310 @@ static const BasicWord *lang_fallback(Lang L, const char *f, size_t fl, int *q)
     return NULL;
 }
 
+/* ---------- extra words (aliases) ---------- */
+
+/* Everyday words that the dictionary lacks, or knows only in another sense
+ * (sold = hip), given as another name of an existing headword. Keys are
+ * folded base forms; inflected forms are reached through the suffix rules.
+ * phrase_alias_add() adds more at run time. */
+static const struct { unsigned char L; const char *word, *head; } ALIAS_BUILTIN[] = {
+    { L_RO, "om", "man" }, { L_RO, "suna", "call" },
+    { L_RO, "apel", "call" }, { L_RO, "achita", "pay" },
+    { L_RO, "achitare", "payment" }, { L_RO, "sold", "balance" },
+    { L_RO, "lucra", "work" }, { L_RO, "deschide", "open" },
+    { L_RO, "posturi", "channel" }, { L_RO, "post", "channel" },
+    { L_RO, "as", "would" }, { L_RO, "acasa", "house" },
+    { L_RO, "medic", "doctor" }, { L_RO, "apasa", "push" },
+    { L_RO, "apuca", "catch" }, { L_RO, "incuietoare", "lock" },
+    { L_RO, "carnet", "notebook" }, { L_RO, "neplata", "debt" },
+    { L_RO, "troleu", "trolleybus" }, { L_RO, "bon", "receipt" },
+    { L_RO, "cardiologie", "cardiologist" }, { L_RO, "dermatologie", "dermatologist" },
+    { L_RO, "oftalmologie", "ophthalmologist" }, { L_RO, "ginecologie", "gynecologist" },
+    { L_RO, "pediatrie", "pediatrician" }, { L_RO, "ortopedie", "orthopedist" },
+    { L_RO, "stomatologie", "stomatologist" }, { L_RO, "psihologie", "psychologist" },
+    { L_RO, "radiologie", "xray" }, { L_RO, "ecograf", "ultrasound" },
+    { L_RO, "tomograf", "tomography" }, { L_RO, "lesina", "faint" },
+    { L_RO, "ameti", "dizziness" }, { L_RO, "amplificator", "speaker" },
+    { L_RO, "tv", "television" }, { L_RO, "tel", "telephone" },
+    { L_RO, "bransare", "hookup" }, { L_RO, "racordare", "hookup" },
+    { L_RO, "racord", "hookup" }, { L_RO, "teava", "pipe" },
+    { L_RO, "scurgeri", "leak" }, { L_RO, "electricitate", "electricity" },
+    { L_RO, "penalitate", "penalty" }, { L_RO, "restanta", "arrears" },
+    { L_RO, "internat", "hospitalization" }, { L_RO, "apa-calda", "boiler" },
+    { L_RO, "desface", "open" }, { L_RO, "legitimatie", "identity" },
+    { L_RO, "sigila", "close" }, { L_RO, "actualiza", "update" },
+    { L_RO, "inchiria", "rental" }, { L_RO, "conecta", "connect" },
+    { L_EN, "tv", "television" }, { L_EN, "tyre", "tire" },
+    { L_EN, "cardiology", "cardiologist" }, { L_EN, "dermatology", "dermatologist" },
+    { L_EN, "ophthalmology", "ophthalmologist" }, { L_EN, "gynecology", "gynecologist" },
+    { L_EN, "pediatrics", "pediatrician" }, { L_EN, "orthopedics", "orthopedist" },
+    { L_EN, "radiology", "xray" }, { L_EN, "fibre", "fiber" },
+    { L_EN, "petrol", "gasoline" }, { L_EN, "lorry", "truck" },
+    { L_EN, "flat", "apartment" }, { L_EN, "mum", "mother" },
+    { L_EN, "dad", "father" }, { L_EN, "bye", "goodbye" },
+    { L_EN, "wifi", "wireless" }
+};
+
+/* The same for every language: frequent words and forms that are neither an
+ * entry of english_words.h nor reached by the stemmer (generated file). */
+#include "word_aliases.h"
+#include "word_names.h"
+#include "word_dates.h"
+
+typedef struct {
+    unsigned char  L;
+    unsigned short entry;            /* index into english_words[] */
+    char           key[48];
+} Alias;
+
+static Alias   *alias_v;             /* sorted by (L, key) */
+static size_t   alias_n, alias_cap;
+static size_t   alias_of[L_COUNT];   /* how many per language */
+static unsigned lookup_gen = 1;      /* changes when lookups may change; the
+                                      * per-thread memo below checks it */
+
+static int alias_cmp(unsigned char L, const char *key, const Alias *a)
+{
+    return L != a->L ? (L < a->L ? -1 : 1) : strcmp(key, a->key);
+}
+
+/* Position of (L, key), or where to insert it. */
+static size_t alias_pos(Lang L, const char *key, int *found)
+{
+    size_t lo = 0, hi = alias_n;
+
+    *found = 0;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = alias_cmp((unsigned char)L, key, &alias_v[mid]);
+
+        if (c == 0) {
+            *found = 1;
+            return mid;
+        }
+        if (c < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return lo;
+}
+
+static const BasicWord *alias_find(Lang L, const char *f, size_t len)
+{
+    char key[48];
+    int ok;
+    size_t i;
+
+    if (!alias_of[L] || len == 0 || len >= sizeof key)
+        return NULL;
+    memcpy(key, f, len);
+    key[len] = '\0';
+    i = alias_pos(L, key, &ok);
+    return ok ? &english_words[alias_v[i].entry] : NULL;
+}
+
+static int alias_add_nl(Lang L, const char *word, const char *head)
+{
+    char key[64];
+    const BasicWord *bw = lookup_exact(head, strlen(head));
+    size_t len = lang_normalize(word, strlen(word), key, sizeof key, 1), i;
+    int found;
+
+    if (!bw || len == 0 || len >= sizeof alias_v->key)
+        return -1;
+    i = alias_pos(L, key, &found);
+    if (!found) {
+        if (alias_n == alias_cap) {
+            size_t nc = alias_cap ? alias_cap * 2 : 64;
+            Alias *nv = realloc(alias_v, nc * sizeof *nv);
+
+            if (!nv)
+                return -1;
+            alias_v = nv;
+            alias_cap = nc;
+        }
+        memmove(alias_v + i + 1, alias_v + i, (alias_n - i) * sizeof *alias_v);
+        alias_n++;
+        alias_of[L]++;
+        alias_v[i].L = (unsigned char)L;
+        memcpy(alias_v[i].key, key, len + 1);
+    }
+    alias_v[i].entry = (unsigned short)(bw - english_words);
+    lookup_gen++;
+    return 0;
+}
+
+/* WORD_SENSES (word_aliases.h), sorted by language and folded word. */
+#define READ_MAX (sizeof WORD_SENSES / sizeof *WORD_SENSES)
+static struct { unsigned char L, first; char key[24], norm[32];
+                unsigned short entry; } read_v[READ_MAX];
+static size_t read_n;
+
+static int read_cmp(int L, const char *key, size_t i)
+{
+    return L != read_v[i].L ? L - read_v[i].L : strcmp(key, read_v[i].key);
+}
+
+/* The second readings of a word (folded f; w/len as written): ids into out,
+ * returns how many. *first = the reading that is the usual one, or NULL. A
+ * reading spelled exactly as the word goes before one that only looks like it
+ * without diacritics; a word written with diacritics has only exact ones. */
+static size_t read_find(Lang L, const char *f, const char *w, size_t len,
+                        unsigned *out, size_t max, const BasicWord **first)
+{
+    char norm[64];
+    size_t lo = 0, hi = read_n, n = 0, i;
+    int pass, marked;
+
+    *first = NULL;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (read_cmp(L, f, mid) > 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo >= read_n || read_cmp(L, f, lo) != 0 ||
+        !lang_normalize(w, len, norm, sizeof norm, 0))
+        return 0;
+    marked = strcmp(norm, f) != 0;
+    for (pass = 0; pass < (marked ? 1 : 2); pass++)
+        for (i = lo; i < read_n && read_cmp(L, f, i) == 0; i++) {
+            int same = strcmp(norm, read_v[i].norm) == 0;
+
+            if (same != !pass)
+                continue;
+            if (read_v[i].first && !*first && (same || n == 0))
+                *first = &english_words[read_v[i].entry];
+            if (n < max)
+                out[n++] = read_v[i].entry + 1u;
+        }
+    return n;
+}
+
+static void fix_sub_build(void);
+
+static void read_build(void)
+{
+    size_t i, j;
+
+    read_n = 0;
+    for (i = 0; i < READ_MAX; i++) {
+        const char *w = WORD_SENSES[i].word;
+        const BasicWord *bw = lookup_exact(WORD_SENSES[i].head, strlen(WORD_SENSES[i].head));
+        char key[64], norm[64];
+        size_t k = lang_normalize(w, strlen(w), key, sizeof key, 1);
+        size_t m = lang_normalize(w, strlen(w), norm, sizeof norm, 0);
+
+        if (!bw || !k || !m || k >= sizeof read_v->key || m >= sizeof read_v->norm)
+            continue;
+        for (j = read_n; j > 0 && read_cmp(WORD_SENSES[i].L, key, j - 1) < 0; j--)
+            read_v[j] = read_v[j - 1];
+        read_v[j].L = WORD_SENSES[i].L;
+        read_v[j].first = WORD_SENSES[i].first;
+        read_v[j].entry = (unsigned short)(bw - english_words);
+        memcpy(read_v[j].key, key, k + 1);
+        memcpy(read_v[j].norm, norm, m + 1);
+        read_n++;
+    }
+}
+
+static int alias_sort(const void *a, const void *b)
+{
+    const Alias *x = a, *y = b;
+    int c = alias_cmp(x->L, x->key, y);
+
+    return c ? c : (int)x->entry - (int)y->entry;
+}
+
+static void alias_build(void)
+{
+    const size_t n = sizeof WORD_ALIASES / sizeof *WORD_ALIASES;
+    size_t i;
+
+    /* the big table: all at once, then sorted */
+    alias_v = malloc((n + 256) * sizeof *alias_v);
+    if (alias_v) {
+        alias_cap = n + 256;
+        for (i = 0; i < n; i++) {
+            const BasicWord *bw = lookup_exact(WORD_ALIASES[i].head,
+                                               strlen(WORD_ALIASES[i].head));
+            Alias *a = &alias_v[alias_n];
+            char key[64];
+            size_t len = lang_normalize(WORD_ALIASES[i].word,
+                                        strlen(WORD_ALIASES[i].word), key, sizeof key, 1);
+
+            if (!bw || len == 0 || len >= sizeof a->key)
+                continue;
+            a->L = WORD_ALIASES[i].L;
+            a->entry = (unsigned short)(bw - english_words);
+            memcpy(a->key, key, len + 1);
+            alias_n++;
+        }
+        qsort(alias_v, alias_n, sizeof *alias_v, alias_sort);
+        for (i = 0, alias_cap = n + 256; i + 1 < alias_n; )   /* one meaning each */
+            if (alias_cmp(alias_v[i].L, alias_v[i].key, &alias_v[i + 1]) == 0) {
+                memmove(&alias_v[i + 1], &alias_v[i + 2],
+                        (alias_n - i - 2) * sizeof *alias_v);
+                alias_n--;
+            } else {
+                i++;
+            }
+        for (i = 0; i < alias_n; i++)
+            alias_of[alias_v[i].L]++;
+    }
+    for (i = 0; i < sizeof ALIAS_BUILTIN / sizeof *ALIAS_BUILTIN; i++)
+        (void)alias_add_nl((Lang)ALIAS_BUILTIN[i].L, ALIAS_BUILTIN[i].word,
+                           ALIAS_BUILTIN[i].head);
+}
+
+static unsigned vocab_find(const char *txt, size_t tl);
+
+/* Runs the suffix rules of language L on the folded word f and looks every
+ * candidate base form up among the aliases (vocab == 0, returns entry + 1) or
+ * in the vocabulary (vocab == 1, returns a vector id). 0 = nothing found. */
+static unsigned stem_other(Lang L, const char *f, size_t len, int vocab)
+{
+    const LangInfo *li = &LANG_INFO[L];
+    size_t bi, be, k;
+
+    if (L == L_EN || !li->rules || len < 3 || len >= 60 ||
+        (!vocab && !alias_of[L]))
+        return 0;
+    bi = lang_rule_off[L][(unsigned char)f[len - 1]];
+    be = lang_rule_off[L][(unsigned char)f[len - 1] + 1];
+    for (; bi < be; bi++) {
+        const SufRule *ru = &li->rules[lang_rule_idx[L][bi]];
+        size_t sl = strlen(ru->suf), stem;
+
+        if (len < sl + (vocab ? 4u : 2u) || (sl && memcmp(f + len - sl, ru->suf, sl) != 0))
+            continue;
+        stem = len - sl;
+        for (k = 0; ru->rep[k]; k++) {
+            char c[80];
+            size_t al = strlen(ru->rep[k]);
+            unsigned id = 0;
+
+            if (stem + al >= sizeof c)
+                continue;
+            memcpy(c, f, stem);
+            memcpy(c + stem, ru->rep[k], al + 1);
+            if (vocab) {
+                id = vocab_find(c, stem + al);
+            } else {
+                const BasicWord *bw = alias_find(L, c, stem + al);
+                if (bw)
+                    id = (unsigned)(bw - english_words) + 1;
+            }
+            if (id)
+                return id;
+        }
+    }
+    return 0;
+}
+
 /* quality (optional): 2 = dictionary form (with or without diacritics),
  * 1 = found through irregular table / stemming / compound splitting. */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -2430,7 +2937,7 @@ static const BasicWord *lang_fallback(Lang L, const char *f, size_t fl, int *q)
 #define MEMO_SIZE    (1u << MEMO_BITS)
 #define MEMO_KEY_MAX 40
 typedef struct {
-    unsigned       h;
+    unsigned       h, gen;      /* gen: lookup_gen when it was stored  */
     unsigned short idx1;        /* dictionary entry + 1, 0 = not found */
     unsigned char  len, L, q;   /* len == 0: slot unused               */
     char           key[MEMO_KEY_MAX];
@@ -2460,8 +2967,10 @@ static const BasicWord *find_word_lang(Lang L, const char *w, size_t len,
     m = &lang_memo[x & (MEMO_SIZE - 1u)];
     m1 = &lang_memo[(x & (MEMO_SIZE - 1u)) ^ 1u];      /* 2-way */
     if (!(m->len == len && m->L == (unsigned char)L && m->h == h &&
+          m->gen == lookup_gen &&
           memcmp(m->key, w, len) == 0)) {
         if (m1->len == len && m1->L == (unsigned char)L && m1->h == h &&
+            m1->gen == lookup_gen &&
             memcmp(m1->key, w, len) == 0) {
             m = m1;
         } else {
@@ -2470,6 +2979,7 @@ static const BasicWord *find_word_lang(Lang L, const char *w, size_t len,
             bw = find_word_lang_slow(L, w, len, &q);
             *m1 = *m;                      /* the old entry becomes way 2 */
             tmp.h = h;
+            tmp.gen = lookup_gen;
             tmp.len = (unsigned char)len;
             tmp.L = (unsigned char)L;
             tmp.q = (unsigned char)q;
@@ -2507,8 +3017,31 @@ static const BasicWord *find_word_lang_slow(Lang L, const char *w, size_t len,
     if (!nl || !fl)
         return NULL;
 
-    bw = lang_lookup(L, lang_exact_table[L], norm, nl, 0);   /* exact spelling */
+    {
+        unsigned r[CURVE_ALT_MAX];
+
+        (void)read_find(L, fold, w, len, r, CURVE_ALT_MAX, &bw);   /* its usual meaning */
+    }
+    if (!bw)
+        bw = lang_lookup(L, lang_exact_table[L], norm, nl, 0);  /* exact spelling */
     if (bw) {
+        if (quality)
+            *quality = 2;
+        return bw;
+    }
+    if (L == L_TR && !lang_lookup(L, lang_fold_table[L], fold, fl, 1)) {
+        int k = tr_negated(fold, fl, &bw);          /* istemiyorum = want */
+
+        if (k == 1 || k == 2) {
+            if (quality)
+                *quality = 1;
+            return bw;
+        }
+    }
+    /* A linked word is an explicit statement: it wins over a guess made by
+     * stemming (de "gefahren" = drive, not Gefahr), not over a real entry. */
+    bw = alias_find(L, fold, fl);
+    if (bw && !lang_lookup(L, lang_fold_table[L], fold, fl, 1)) {
         if (quality)
             *quality = 2;
         return bw;
@@ -2534,6 +3067,15 @@ static const BasicWord *find_word_lang_slow(Lang L, const char *w, size_t len,
     bw = lang_resolve_fold(L, fold, fl, &q);                 /* the rest */
     if (!bw)
         bw = lang_fallback(L, fold, fl, &q);
+    if (!bw) {                                               /* extra words */
+        bw = alias_find(L, fold, fl);
+        q = bw ? 2 : 1;
+        if (!bw && !vocab_find(w, len)) {
+            unsigned id = stem_other(L, fold, fl, 0);
+            if (id)
+                bw = &english_words[id - 1];
+        }
+    }
     if (bw && quality)
         *quality = q;
     return bw;
@@ -2675,7 +3217,7 @@ static int is_marker_key(Lang L, const char *key)
     if (L == L_EN)
         return 0;
     for (i = 0; MARKER_WORDS[L][i]; i++)
-        if (strcmp(key, MARKER_WORDS[L][i]) == 0)
+        if (MARKER_WORDS[L][i][0] == key[0] && strcmp(key, MARKER_WORDS[L][i]) == 0)
             return 1;
     return 0;
 }
@@ -2722,6 +3264,112 @@ static int count_fr_elisions(const char *phrase, const char *end)
 static int compound_number(Lang L, const char *tok, size_t tl);
 static int compound_number_f(Lang L, const char *f, size_t fl);
 
+/* What one word says about the language: adds to sc[]. Depends on the word only. */
+static void detect_word(const char *tok, size_t tl, int sc[L_COUNT])
+{
+    size_t i = 0;
+    int ascii = 1, qv, L;
+
+    while (i < tl) {                       /* letters of one language */
+        int l;
+        unsigned raw = utf8_decode(tok + i, tl - i, &l);
+        unsigned cp = lower_cp(raw);
+        i += (size_t)l;
+        if (cp >= 0x80)
+            ascii = 0;
+        if (raw == 0x130 || raw == 0x131 || raw == 0x11E || raw == 0x11F)
+            sc[L_TR] += 3;                     /* İ ı Ğ ğ */
+        else if (raw == 0x15E || raw == 0x15F)
+            sc[L_TR] += 2;                     /* Ş ş (cedilla) */
+        if (cp >= 0x621 && cp <= 0x64A)
+            sc[L_AR] += 2;                     /* Arabic letters */
+        switch (cp) {
+        case 0xE3: case 0xF5:                  /* ã õ */
+            sc[L_PT] += 3; break;
+        case 0x103: case 0x219: case 0x21B:   /* ă ș ț */
+            sc[L_RO] += 3; break;
+        case 0xE2:                             /* â */
+            sc[L_RO] += 1; sc[L_PT] += 1; break;
+        case 0xEE:                             /* î */
+            sc[L_RO] += 1; sc[L_FR] += 1; break;
+        case 0xEB: case 0xEF:                  /* ë ï */
+            sc[L_FR] += 1; sc[L_NL] += 1; break;
+        case 0xE7:                             /* ç */
+            sc[L_FR] += 1; sc[L_TR] += 1; sc[L_PT] += 1; break;
+        case 0xE0: case 0xE8: case 0xEA: case 0xF4:
+        case 0xFB: case 0xF9: case 0x153: case 0xFF:
+            sc[L_FR] += 1; break;              /* à è ê ô û ù œ ÿ */
+        case 0xDF:                             /* ß */
+            sc[L_DE] += 3; break;
+        case 0xE4:                             /* ä */
+            sc[L_DE] += 1; sc[L_SV] += 1; break;
+        case 0xE5:                             /* å */
+            sc[L_SV] += 3; break;
+        case 0xF6:                             /* ö */
+            sc[L_DE] += 1; sc[L_HU] += 1; sc[L_SV] += 1; sc[L_TR] += 1; break;
+        case 0xFC:                             /* ü */
+            sc[L_DE] += 1; sc[L_HU] += 1; sc[L_TR] += 1; break;
+        case 0xF1:                             /* ñ */
+            sc[L_ES] += 3; break;
+        case 0x151: case 0x171:                /* ő ű */
+            sc[L_HU] += 4; break;
+        }
+    }
+
+    if (ascii && tl < 32) {
+        if (lookup_exact(tok, tl))
+            sc[L_EN] += 2;
+        else if (find_word_en(tok, tl))
+            sc[L_EN] += 1;
+    }
+    {
+        char fb[64];
+        size_t fbl = lang_normalize(tok, tl, fb, sizeof fb, 1);
+        char mk[24];
+        int has_mk = marker_key(tok, tl, mk);
+
+        for (L = L_RO; L < L_COUNT; L++) {
+            if (find_word_lang((Lang)L, tok, tl, &qv))
+                sc[L] += qv == 2 ? 2 : 1;
+            if (has_mk && is_marker_key((Lang)L, mk))
+                sc[L] += 2;
+            if (fbl && compound_number_f((Lang)L, fb, fbl) > 0)   /* huszonegy ... */
+                sc[L] += 2;
+        }
+    }
+}
+
+/* The same words come back in every text: their votes are kept, in a small table
+ * per thread, or in a large one for the time of a call that reads many texts
+ * (detect_begin() ... detect_end()). */
+#define DETECT_BITS 9
+#define DETECT_BITS_CALL 14
+#define DETECT_KEY  26
+typedef struct {
+    unsigned      h, gen;
+    unsigned char len;                         /* 0 = unused */
+    unsigned char v[L_COUNT];
+    char          key[DETECT_KEY];
+} DetectMemo;
+static PC_TLS DetectMemo detect_memo[1u << DETECT_BITS];
+static PC_TLS DetectMemo *detect_call;
+
+static DetectMemo *detect_begin(size_t texts)
+{
+    if (texts <= 100 || detect_call)
+        return NULL;
+    detect_call = calloc((size_t)1 << DETECT_BITS_CALL, sizeof *detect_call);
+    return detect_call;
+}
+
+static void detect_end(DetectMemo *m)
+{
+    if (m) {
+        detect_call = NULL;
+        free(m);
+    }
+}
+
 const char *phrase_detect_language(const char *phrase)
 {
     static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu", "sv", "tr", "nl", "pt", "ar" };
@@ -2737,79 +3385,33 @@ const char *phrase_detect_language(const char *phrase)
     end = phrase + strlen(phrase);
     p = phrase;
     while (next_token(&p, end, 0, &tok, &tl)) {
-        size_t i = 0;
-        int ascii = 1, qv;
+        int v[L_COUNT] = { 0 };
+        DetectMemo *m;
+        unsigned h;
 
         if (has_digit(tok, tl))
             continue;                          /* numbers say nothing */
-
-        while (i < tl) {                       /* letters of one language */
-            int l;
-            unsigned raw = utf8_decode(tok + i, tl - i, &l);
-            unsigned cp = lower_cp(raw);
-            i += (size_t)l;
-            if (cp >= 0x80)
-                ascii = 0;
-            if (raw == 0x130 || raw == 0x131 || raw == 0x11E || raw == 0x11F)
-                sc[L_TR] += 3;                     /* İ ı Ğ ğ */
-            else if (raw == 0x15E || raw == 0x15F)
-                sc[L_TR] += 2;                     /* Ş ş (cedilla) */
-            if (cp >= 0x621 && cp <= 0x64A)
-                sc[L_AR] += 2;                     /* Arabic letters */
-            switch (cp) {
-            case 0xE3: case 0xF5:                  /* ã õ */
-                sc[L_PT] += 3; break;
-            case 0x103: case 0x219: case 0x21B:   /* ă ș ț */
-                sc[L_RO] += 3; break;
-            case 0xE2:                             /* â */
-                sc[L_RO] += 1; sc[L_PT] += 1; break;
-            case 0xEE:                             /* î */
-                sc[L_RO] += 1; sc[L_FR] += 1; break;
-            case 0xEB: case 0xEF:                  /* ë ï */
-                sc[L_FR] += 1; sc[L_NL] += 1; break;
-            case 0xE7:                             /* ç */
-                sc[L_FR] += 1; sc[L_TR] += 1; sc[L_PT] += 1; break;
-            case 0xE0: case 0xE8: case 0xEA: case 0xF4:
-            case 0xFB: case 0xF9: case 0x153: case 0xFF:
-                sc[L_FR] += 1; break;              /* à è ê ô û ù œ ÿ */
-            case 0xDF:                             /* ß */
-                sc[L_DE] += 3; break;
-            case 0xE4:                             /* ä */
-                sc[L_DE] += 1; sc[L_SV] += 1; break;
-            case 0xE5:                             /* å */
-                sc[L_SV] += 3; break;
-            case 0xF6:                             /* ö */
-                sc[L_DE] += 1; sc[L_HU] += 1; sc[L_SV] += 1; sc[L_TR] += 1; break;
-            case 0xFC:                             /* ü */
-                sc[L_DE] += 1; sc[L_HU] += 1; sc[L_TR] += 1; break;
-            case 0xF1:                             /* ñ */
-                sc[L_ES] += 3; break;
-            case 0x151: case 0x171:                /* ő ű */
-                sc[L_HU] += 4; break;
-            }
+        if (tl > DETECT_KEY) {
+            detect_word(tok, tl, sc);
+            continue;
         }
-
-        if (ascii && tl < 32) {
-            if (lookup_exact(tok, tl))
-                sc[L_EN] += 2;
-            else if (find_word_en(tok, tl))
-                sc[L_EN] += 1;
+        h = hash_bytes(tok, tl);
+        h ^= h >> 15;
+        h *= 0x85EBCA6Bu;
+        h ^= h >> 13;
+        m = detect_call ? &detect_call[h & ((1u << DETECT_BITS_CALL) - 1u)]
+                        : &detect_memo[h & ((1u << DETECT_BITS) - 1u)];
+        if (!(m->len == tl && m->h == h && m->gen == lookup_gen && memcmp(m->key, tok, tl) == 0)) {
+            detect_word(tok, tl, v);
+            m->h = h;
+            m->gen = lookup_gen;
+            m->len = (unsigned char)tl;
+            memcpy(m->key, tok, tl);
+            for (L = 0; L < L_COUNT; L++)
+                m->v[L] = (unsigned char)(v[L] > 255 ? 255 : v[L]);
         }
-        {
-            char fb[64];
-            size_t fbl = lang_normalize(tok, tl, fb, sizeof fb, 1);
-            char mk[24];
-            int has_mk = marker_key(tok, tl, mk);
-
-            for (L = L_RO; L < L_COUNT; L++) {
-                if (find_word_lang((Lang)L, tok, tl, &qv))
-                    sc[L] += qv == 2 ? 2 : 1;
-                if (has_mk && is_marker_key((Lang)L, mk))
-                    sc[L] += 2;
-                if (fbl && compound_number_f((Lang)L, fb, fbl) > 0)   /* huszonegy ... */
-                    sc[L] += 2;
-            }
-        }
+        for (L = 0; L < L_COUNT; L++)
+            sc[L] += m->v[L];
     }
     for (q = phrase; q + 1 < end; q++)         /* ¿ ¡ open Spanish questions */
         if ((unsigned char)q[0] == 0xC2 &&
@@ -2890,8 +3492,11 @@ static int is_stopword(const char *w)
     return 0;
 }
 
+static int entry_is_aux(const BasicWord *bw);
+
 /* Per dictionary entry facts that never change, computed on first use:
- * 0 = not computed yet, else bit 0 = computed, bit 1 = stop word. */
+ * 0 = not computed yet, else bit 0 = computed, bit 1 = stop word, bit 2 =
+ * auxiliary verb. */
 static unsigned char entry_stop[ENGLISH_WORD_COUNT];
 
 static int entry_is_stopword(const BasicWord *bw)
@@ -2899,7 +3504,8 @@ static int entry_is_stopword(const BasicWord *bw)
     unsigned char *e = &entry_stop[bw - english_words];
 
     if (!*e)
-        *e = (unsigned char)(1 | (is_stopword(bw->word) ? 2 : 0));
+        *e = (unsigned char)(1 | (is_stopword(bw->word) ? 2 : 0) |
+                             (entry_is_aux(bw) ? 4 : 0));
     return (*e & 2) != 0;
 }
 
@@ -2958,6 +3564,770 @@ static unsigned char word_domain_slow(const BasicWord *bw)
     return 0;                                   /* "general" / unknown */
 }
 
+/* ---------- alternative senses ---------- */
+
+static int sense_add(unsigned *out, size_t *n, const BasicWord *bw, const BasicWord *b)
+{
+    unsigned id = (unsigned)(b - english_words) + 1;
+    size_t k;
+
+    if (b == bw || entry_is_stopword(b))
+        return 0;
+    for (k = 0; k < *n; k++)
+        if (out[k] == id)
+            return 0;
+    if (*n < CURVE_ALT_MAX)
+        out[(*n)++] = id;
+    return 1;
+}
+
+/* The other dictionary entries the written word may stand for (entry + 1, 0 =
+ * none): homographs of the entry that was found, the base form of an
+ * irregular form with the same spelling (fiu = son / be) and aliases. A word
+ * written with diacritics only gets homographs spelled exactly alike. Function
+ * words have no other senses: they would match everywhere (nu = no ~ si). */
+static void find_senses(Lang L, const char *tok, size_t tl, const BasicWord *bw,
+                        int exact, unsigned out[CURVE_ALT_MAX])
+{
+    char fold[64], norm[64], kb[64];
+    size_t fl, nl = 0, n = 0, i;
+    int marked = 0;
+    const BasicWord *b, *al;
+
+    memset(out, 0, CURVE_ALT_MAX * sizeof *out);
+    if (!bw || tl == 0 || tl >= 60 || entry_is_stopword(bw))
+        return;
+    for (i = 0; i < tl; i++) {
+        if (tok[i] >= '0' && tok[i] <= '9')
+            return;
+        if (tok[i] == ' ')                 /* a number written in words */
+            return;
+        if ((unsigned char)tok[i] >= 0x80)
+            marked = 1;
+    }
+    fl = lang_normalize(tok, tl, fold, sizeof fold, 1);
+    if (!fl)
+        return;
+    {
+        unsigned r[CURVE_ALT_MAX];
+        size_t k = read_find(L, fold, tok, tl, r, CURVE_ALT_MAX, &b), j;
+
+        for (j = 0; j < k; j++)
+            sense_add(out, &n, bw, &english_words[r[j] - 1]);
+        if (b == bw) {          /* the entry spelled like the word comes second */
+            const BasicWord *o;
+
+            kb[0] = '\0';
+            lang_normalize(tok, tl, norm, sizeof norm, 0);
+            o = L == L_EN ? NULL : lang_lookup(L, lang_exact_table[L], norm, strlen(norm), 0);
+            if (o)
+                sense_add(out, &n, bw, o);
+        }
+    }
+    al = alias_find(L, fold, fl);
+    if (!al && !marked && !exact) {
+        unsigned id = stem_other(L, fold, fl, 0);
+        al = id ? &english_words[id - 1] : NULL;
+    }
+    if (al == bw)      /* found only as an alias: the homographs of the entry's */
+        return;        /* own name are not senses of this word (avarie -> pana) */
+    if (L == L_EN) {
+        for (i = 0; IRREGULAR[i][0]; i++)
+            if (strcmp(fold, IRREGULAR[i][0]) == 0) {
+                b = lookup_exact(IRREGULAR[i][1], strlen(IRREGULAR[i][1]));
+                if (b)
+                    sense_add(out, &n, bw, b);
+            }
+    } else {
+        const char *s = lang_word(bw, L);
+        const char *const *ie;
+        size_t kl = lang_normalize(s, strlen(s), kb, sizeof kb, 1);
+
+        if (marked)
+            nl = lang_normalize(s, strlen(s), norm, sizeof norm, 0);
+        b = kl ? lang_lookup(L, lang_fold_table[L], kb, kl, 1) : NULL;
+        while (b) {
+            size_t e = (size_t)(b - english_words);
+            int same = 1;
+
+            if (marked) {
+                s = lang_word(b, L);
+                kl = lang_normalize(s, strlen(s), kb, sizeof kb, 0);
+                same = kl == nl && memcmp(kb, norm, nl) == 0;
+            }
+            /* dau = give; "da" is also yes, but yes has no such form */
+            if (same && !exact && (bw->part_of_speach & 3) == BASIC_WORD_VERB &&
+                !(b->part_of_speach & BASIC_WORD_VERB))
+                same = 0;
+            if (same)
+                sense_add(out, &n, bw, b);
+            b = lang_next[L][e] ? &english_words[lang_next[L][e] - 1] : NULL;
+        }
+        ie = lang_irr_find(L, fold, fl);
+        if (ie && (b = lang_lookup_any(L, ie[1])) != NULL)
+            sense_add(out, &n, bw, b);
+    }
+    b = al;
+    if (b && !sense_add(out, &n, bw, b))
+        return;
+    if (b && n == CURVE_ALT_MAX)           /* an alias is never crowded out */
+        out[CURVE_ALT_MAX - 1] = (unsigned)(b - english_words) + 1;
+}
+
+/* ---------- function words per language, negation ---------- */
+
+static int in_list(const char *const *l, const char *f)
+{
+    for (; *l; l++)
+        if (**l == *f && strcmp(*l, f) == 0)
+            return 1;
+    return 0;
+}
+
+/* Function words that cannot go into the shared FN_WORDS list because they
+ * are content words elsewhere (German "die" / English "die"). Folded. */
+static const char *const FN_LANG[L_COUNT][48] = {
+    /* en */ { "ll", "re", "ve", "don", "not", NULL },
+    /* ro */ { "ul", "ului", "imi", "iti", "isi", "ati", "va", "ne", "le", NULL },
+    /* fr */ { "c", "ai", "sur", NULL },
+    /* de */ { "die", "den", "zum", "zur", "vom", "ins", "beim", "habe", "hat", "bin", NULL },
+    /* es */ { "al", "nos", NULL },
+    /* hu */ { "is", "de", "van", "vannak", "nekem", "hogy", NULL },
+    /* sv */ { "och", "att", "det", "den", "de", "jag", "du", "vi", "ni", "han", "hon",
+               "inte", "ar", "var", "en", "ett", "pa", "av", "till", "som", "med", "for",
+               "om", "har", "kan", "min", "mitt", "mina", "mig", "dig", "sig", "i", NULL },
+    /* tr */ { "ve", "bir", "bu", "o", "de", "da", "mi", "mu", "ile", "icin", "ben", "sen",
+               "biz", "siz", "var", "yok", "degil", "ne", "ama", "ki", NULL },
+    /* nl */ { "het", "een", "de", "en", "van", "ik", "je", "jij", "u", "we", "wij", "ze",
+               "zij", "hij", "niet", "op", "te", "met", "voor", "aan", "er", "dat", "die",
+               "dit", "deze", "is", "zijn", "ben", "heb", "hebt", "heeft", "naar", "om",
+               "ook", "maar", "mijn", "uw", "bij", "uit", NULL },
+    /* pt */ { "nao", "uma", "um", "os", "as", "o", "a", "do", "da", "dos", "das", "no",
+               "na", "nos", "nas", "em", "com", "por", "para", "que", "e", "eu", "voce",
+               "ele", "ela", "meu", "minha", "foi", "sao", "esta", "estou", "se", "ao",
+               "pelo", "pela", "de", NULL },
+    /* ar */ { "\xD9\x81\xD9\x8A", "\xD9\x85\xD9\x86", "\xD8\xB9\xD9\x84\xD9\x89",
+               "\xD8\xB9\xD9\x86", "\xD9\x87\xD9\x88", "\xD9\x87\xD9\x8A",
+               "\xD8\xA7\xD9\x86", "\xD9\x87\xD9\x84", "\xD9\x85\xD8\xA7",
+               "\xD9\x84\xD8\xA7", "\xD9\x84\xD9\x85", "\xD9\x84\xD9\x86", NULL }
+};
+
+/* Words that negate the verb of their clause. NEG_POST languages put them
+ * after the verb ("ich zahle nicht"). Folded. */
+static const char *const NEG_VERB[L_COUNT][24] = {
+    /* en */ { "not", "never", "cannot", "cant", "wont", "dont", "doesnt", "didnt", "isnt",
+               "arent", "wasnt", "werent", "wouldnt", "couldnt", "shouldnt", "havent",
+               "hasnt", NULL },
+    /* ro */ { "nu", "nici", "n", "nam", "nai", "nau", "nar", NULL },
+    /* fr */ { "ne", "n", "pas", "jamais", NULL },
+    /* de */ { "nicht", "nie", "niemals", NULL },
+    /* es */ { "no", "nunca", NULL },
+    /* hu */ { "nem", "ne", "soha", NULL },
+    /* sv */ { "inte", "aldrig", NULL },
+    /* tr */ { "degil", "degilim", "degilsin", "degiliz", "degilsiniz", "degiller",
+               "degildi", "degildim", "degilmis", "degildir", "degilse", NULL },
+    /* nl */ { "niet", "nooit", NULL },
+    /* pt */ { "nao", "nunca", NULL },
+    /* ar */ { "\xD9\x84\xD8\xA7", "\xD9\x84\xD9\x85", "\xD9\x84\xD9\x86",
+               "\xD9\x84\xD9\x8A\xD8\xB3", NULL }
+};
+/* Negative determiners: "I have no internet", "ich habe kein Internet". */
+static const char *const NEG_DET[L_COUNT][8] = {
+    { "no", NULL }, { "niciun", "nicio", NULL }, { "aucun", "aucune", NULL },
+    { "kein", "keine", "keinen", "keinem", "keiner", NULL },
+    { "ningun", "ninguna", NULL }, { NULL }, { "ingen", "inget", "inga", NULL },
+    { NULL }, { "geen", NULL }, { "nenhum", "nenhuma", NULL }, { NULL }
+};
+/* Verbs that only carry another word: be, have, do, can, will ... (English
+ * headwords, so the list serves every language). */
+static const char *const AUX_HEAD[] = {
+    "be", "am", "is", "are", "was", "were", "been", "have", "has", "had", "do",
+    "did", "done", "may", "might", "can", "could", "will", "would", "shall",
+    "should", "must", "let", NULL
+};
+/* "but": what follows starts afresh. */
+static const char *const BUT_HEAD[] = { "but", "however", "\xC3\xAEns\xC4\x83", "ci", NULL };
+
+static int entry_is_aux(const BasicWord *bw)
+{
+    return in_list(AUX_HEAD, bw->word);
+}
+
+static int is_function_text(const char *t);
+static int is_keep_word(const char *t);
+
+/* ---------- proper names (word_names.h) ---------- */
+
+#define NAME_ID     0x40000000u  /* vector ids of names start here: no vector */
+#define NAME_KEY    64
+#define NAME_WORDS  4            /* longest name, in words                    */
+#define NAME_OWN    16           /* first bit of the kinds added at run time   */
+#define NAME_KINDS  32
+
+typedef struct {
+    unsigned char L, weak;
+    unsigned      type;
+    char         *key;           /* folded, words separated by one blank      */
+    char         *canon;         /* the name to return                        */
+    const char   *region;
+} NameEnt;
+
+static NameEnt *name_v;
+static size_t   name_n, name_cap;
+static char     name_kind[NAME_KINDS][32];  /* folded names of own kinds       */
+static int      name_nkind;
+
+typedef struct {
+    const NameEnt *e;            /* first of n entries with the same key       */
+    size_t         n, pick;      /* pick: the one written like this            */
+    const char    *end;          /* end of the name in the text                */
+    const char    *core;         /* the same without 'dan, -ul                 */
+    unsigned       types;
+    int            weak, words;  /* weak: 1 "~", 2 "^", 3 "!" (word_names.h)   */
+    int            dict;         /* the dictionary has it as a name as well    */
+    int            infl;         /* found without its case ending              */
+} NameHit;
+
+/* What the words before say about the next one. */
+typedef struct {
+    char     prev[NAME_KEY];
+    unsigned last;               /* kinds of the name just before, 0 = none    */
+    int      person;             /* tokens left in which a person is expected  */
+    int      start;              /* 1 = at the start of a sentence             */
+    const char *pend;            /* end of the previous token                  */
+} NameTrk;
+
+static int name_cmp(int L, const char *key, const NameEnt *e)
+{
+    return L != e->L ? L - e->L : strcmp(key, e->key);
+}
+
+/* One bit per hash of a key (and of the beginning "drobeta " of a longer one):
+ * most words are no name, and one bit says so without searching the list. */
+#define NAME_BITS 18
+static unsigned char name_bit[1u << (NAME_BITS - 3)];
+
+static unsigned name_hash(int L, const char *key, size_t n)
+{
+    unsigned h = hash_bytes(key, n) ^ ((unsigned)L * 0x9E3779B9u);
+
+    h ^= h >> 15;
+    h *= 0x85EBCA6Bu;
+    return (h ^ (h >> 13)) & ((1u << NAME_BITS) - 1u);
+}
+
+static int name_maybe(int L, const char *key, size_t n)
+{
+    unsigned h = name_hash(L, key, n);
+
+    return name_bit[h >> 3] >> (h & 7u) & 1;
+}
+
+static void name_mark(int L, const char *key)
+{
+    size_t i;
+
+    for (i = 0; ; i++)
+        if (!key[i] || key[i] == ' ') {
+            size_t n = key[i] ? i + 1 : i;
+            unsigned h = name_hash(L, key, n);
+
+            name_bit[h >> 3] |= (unsigned char)(1u << (h & 7u));
+            if (!key[i])
+                break;
+        }
+}
+
+static size_t name_lower(int L, const char *key)
+{
+    size_t lo = 0, hi = name_n;
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (name_cmp(L, key, &name_v[mid]) > 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Folded key of a name: hyphens and apostrophes read as blanks. */
+static size_t name_key(const char *w, size_t len, char *out, size_t cap)
+{
+    const char *p = w, *end = w + len, *t;
+    size_t tl, o = 0;
+
+    while (next_token(&p, end, 0, &t, &tl)) {
+        size_t k;
+
+        if (o + 2 >= cap)
+            return 0;
+        if (o)
+            out[o++] = ' ';
+        k = lang_normalize(t, tl, out + o, cap - o, 1);
+        if (!k)
+            return 0;
+        o += k;
+    }
+    if (o >= cap)
+        return 0;
+    out[o] = '\0';
+    return o;
+}
+
+static int name_push(int L, unsigned type, const char *w, size_t len,
+                     const char *region)
+{
+    const char *gt = memchr(w, '>', len);
+    char key[NAME_KEY];
+    NameEnt e;
+    size_t i;
+
+    memset(&e, 0, sizeof e);
+    if (len > 1 && (w[0] == '~' || w[0] == '^' || w[0] == '!')) {
+        e.weak = w[0] == '~' ? 1 : w[0] == '^' ? 2 : 3;
+        w++;
+        len--;
+    }
+    if (!name_key(w, gt ? (size_t)(gt - w) : len, key, sizeof key))
+        return -1;
+    if (name_n == name_cap) {
+        size_t c = name_cap ? name_cap * 2 : 4096;
+        NameEnt *v = realloc(name_v, c * sizeof *v);
+
+        if (!v)
+            return -1;
+        name_v = v;
+        name_cap = c;
+    }
+    e.L = (unsigned char)L;
+    e.type = type;
+    e.region = region;
+    i = strlen(key) + 1;
+    e.key = malloc(i);
+    if (gt) {
+        len -= (size_t)(gt + 1 - w);
+        w = gt + 1;
+    }
+    e.canon = malloc(len + 1);
+    if (!e.key || !e.canon) {
+        free(e.key);
+        free(e.canon);
+        return -1;
+    }
+    memcpy(e.key, key, i);
+    memcpy(e.canon, w, len);
+    e.canon[len] = '\0';
+    name_mark(L, e.key);
+    name_v[name_n++] = e;
+    return 0;
+}
+
+static int name_order(const void *a, const void *b)
+{
+    const NameEnt *x = a, *y = b;
+    int c = name_cmp(x->L, x->key, y);
+
+    if (!c)                                 /* towns first, see name_id_of() */
+        c = (x->type < y->type) - (x->type > y->type);
+    return c ? c : strcmp(x->canon, y->canon);
+}
+
+static void name_build(void)
+{
+    size_t i;
+
+    if (name_n)
+        return;
+    for (i = 0; i < sizeof WORD_NAMES / sizeof *WORD_NAMES; i++) {
+        const char *p = WORD_NAMES[i].names;
+
+        while (*p) {
+            size_t n = strcspn(p, "|");
+
+            (void)name_push(WORD_NAMES[i].L, WORD_NAMES[i].type, p, n,
+                            WORD_NAMES[i].region);
+            p += n + (p[n] == '|');
+        }
+    }
+    qsort(name_v, name_n, sizeof *name_v, name_order);
+}
+
+/* Bits of a kind written as in a template ("judet", "city"), 0 = unknown.
+ * *person: 1 = a whole name, 2 = the surname, 3 = the first names. */
+static unsigned name_type(const char *t, size_t len, int *person)
+{
+    static const struct { const char *w; unsigned type; } K[] = {
+        {"judet", 2}, {"judetul", 2}, {"county", 2}, {"region", 2}, {"regiune", 2}, {"state", 2},
+        {"departement", 2}, {"province", 2}, {"provincia", 2}, {"bundesland", 2}, {"kanton", 2},
+        {"megye", 2}, {"lan", 2}, {"il", 2}, {"estado", 2}, {"distrito", 2}, {"provincie", 2},
+        {"localitate", 4}, {"localitatea", 4}, {"oras", 4}, {"orasul", 4}, {"municipiu", 4},
+        {"city", 4}, {"town", 4}, {"ville", 4}, {"stadt", 4}, {"ort", 4}, {"ciudad", 4},
+        {"cidade", 4}, {"varos", 4}, {"stad", 4}, {"sehir", 4}, {"place", 6}, {"loc", 6},
+        {"prenume", 1}, {"prenumele", 1}, {"first name", 1}, {"firstname", 1}, {"prenom", 1},
+        {"vorname", 1}, {"keresztnev", 1}, {"fornamn", 1}, {"voornaam", 1}, {"on ad", 1},
+        {"nombre de pila", 1}, {"nome proprio", 1},
+        {"nume de familie", 0x201}, {"nume familie", 0x201}, {"familie", 0x201},
+        {"surname", 0x201}, {"last name", 0x201}, {"lastname", 0x201}, {"nom de famille", 0x201},
+        {"nachname", 0x201}, {"apellido", 0x201}, {"apellidos", 0x201}, {"sobrenome", 0x201},
+        {"apelido", 0x201}, {"vezeteknev", 0x201}, {"efternamn", 0x201}, {"soyad", 0x201},
+        {"soyadi", 0x201}, {"achternaam", 0x201},
+        {"nume", 0x101}, {"numele", 0x101}, {"persoana", 0x101}, {"name", 0x101},
+        {"person", 0x101}, {"nom", 0x101}, {"nombre", 0x101}, {"nev", 0x101}, {"namn", 0x101},
+        {"isim", 0x101}, {"ad", 0x101}, {"naam", 0x101}, {"nome", 0x101}
+    };
+    char f[NAME_KEY], *u;
+    size_t i;
+
+    *person = 0;
+    {
+        char tmp[NAME_KEY];
+
+        if (len >= sizeof tmp)
+            return 0;
+        memcpy(tmp, t, len);
+        tmp[len] = '\0';
+        for (u = tmp; *u; u++)
+            if (*u == '_')
+                *u = ' ';
+        if (!name_key(tmp, len, f, sizeof f))
+            return 0;
+    }
+    for (i = 0; i < (size_t)name_nkind; i++)
+        if (strcmp(name_kind[i], f) == 0)
+            return (unsigned)NAME_OWN << i;
+    for (i = 0; i < sizeof K / sizeof *K; i++)
+        if (strcmp(K[i].w, f) == 0) {
+            *person = K[i].type & 0x100 ? 1 : K[i].type & 0x200 ? 2 : K[i].type == 1 ? 3 : 0;
+            return K[i].type & 0xFFu;
+        }
+    return 0;
+}
+
+int phrase_name_add(const char *type, const char *name, const char *lang)
+{
+    unsigned t;
+    int person, rc = -1;
+    Lang L;
+    size_t n;
+
+    if (!type || !name || !*type || !(n = strlen(name)) || strchr(name, '|'))
+        return -1;
+    pc_init();
+    L = lang && *lang ? resolve_lang(name, lang) : L_EN;
+    if (*type == '@')
+        type++;
+    pc_lock();
+    t = name_type(type, strlen(type), &person);
+    if (!t && name_nkind < NAME_KINDS - 4 - 1) {
+        char f[NAME_KEY];
+        size_t k = name_key(type, strlen(type), f, sizeof f), i;
+
+        for (i = 0; i < k; i++)
+            if (f[i] == '_')
+                f[i] = ' ';
+        if (k && k < sizeof name_kind[0]) {
+            memcpy(name_kind[name_nkind], f, k + 1);
+            t = (unsigned)NAME_OWN << name_nkind++;
+        }
+    }
+    if (t) {
+        size_t at = name_n;
+
+        rc = name_push(L, t, name, n, NULL);
+        if (rc == 0) {                      /* keep the order */
+            NameEnt e = name_v[at];
+
+            while (at > 0 && name_order(&e, &name_v[at - 1]) < 0) {
+                name_v[at] = name_v[at - 1];
+                at--;
+            }
+            name_v[at] = e;
+        }
+    }
+    pc_unlock();
+    return rc;
+}
+
+/* The entries with this key, in the base form or with a case ending. */
+static const NameEnt *name_find(Lang L, const char *key, size_t *n)
+{
+    /* ending, what it stands for; tried when the word as it is is no name */
+    static const struct { unsigned char L; const char *s, *r; } END[] = {
+        {L_RO, "iului", "i"}, {L_RO, "ului", ""}, {L_RO, "ului", "u"}, {L_RO, "iul", "i"},
+        {L_RO, "ul", ""}, {L_RO, "ei", "a"}, {L_RO, "ei", "ea"}, {L_RO, "iei", "ia"},
+        {L_RO, "lui", ""},
+        {L_EN, "s", ""}, {L_DE, "s", ""}, {L_SV, "s", ""}, {L_NL, "s", ""},
+        {L_HU, "ban", ""}, {L_HU, "ben", ""}, {L_HU, "bol", ""}, {L_HU, "ba", ""}, {L_HU, "be", ""},
+        {L_HU, "on", ""}, {L_HU, "en", ""}, {L_HU, "nak", ""}, {L_HU, "nek", ""}, {L_HU, "ra", ""},
+        {L_HU, "re", ""}, {L_HU, "rol", ""}, {L_HU, "tol", ""}, {L_HU, "val", ""}, {L_HU, "vel", ""},
+        {L_HU, "ott", ""}, {L_HU, "ett", ""}, {L_HU, "hoz", ""}, {L_HU, "hez", ""}, {L_HU, "i", ""},
+        {L_HU, "n", ""}, {L_HU, "t", ""}, {L_HU, "ot", ""}, {L_HU, "et", ""},
+        {L_TR, "dan", ""}, {L_TR, "den", ""}, {L_TR, "tan", ""}, {L_TR, "ten", ""}, {L_TR, "da", ""},
+        {L_TR, "de", ""}, {L_TR, "ta", ""}, {L_TR, "te", ""}, {L_TR, "ya", ""}, {L_TR, "ye", ""},
+        {L_TR, "nin", ""}, {L_TR, "nun", ""}, {L_TR, "in", ""}, {L_TR, "un", ""}, {L_TR, "li", ""},
+        {L_TR, "lu", ""}, {L_TR, "a", ""}, {L_TR, "e", ""}, {L_TR, "yi", ""}, {L_TR, "i", ""}
+    };
+    size_t len = strlen(key), i = name_maybe(L, key, len) ? name_lower(L, key) : name_n, k;
+    char b[NAME_KEY];
+
+    if (i < name_n && name_cmp(L, key, &name_v[i]) == 0) {
+        for (k = i; k < name_n && name_cmp(L, key, &name_v[k]) == 0; k++)
+            ;
+        *n = k - i;
+        return &name_v[i];
+    }
+    for (k = 0; k < sizeof END / sizeof *END; k++) {
+        size_t sl, rl;
+
+        if (END[k].L != L)
+            continue;
+        sl = strlen(END[k].s);
+        rl = strlen(END[k].r);
+        if (len < sl + 3 || strcmp(key + len - sl, END[k].s) != 0 ||
+            len - sl + rl >= sizeof b)
+            continue;
+        memcpy(b, key, len - sl);
+        memcpy(b + len - sl, END[k].r, rl + 1);
+        if (!name_maybe(L, b, len - sl + rl))
+            continue;
+        i = name_lower(L, b);
+        if (i < name_n && name_cmp(L, b, &name_v[i]) == 0 && strlen(b) >= 3) {
+            size_t j;
+
+            for (j = i; j < name_n && name_cmp(L, b, &name_v[j]) == 0; j++)
+                ;
+            *n = j - i;
+            return &name_v[i];
+        }
+    }
+    if (L == L_AR) {                        /* wa-, bi-, li- in front */
+        static const char *const PRE[] = { "\xD9\x88", "\xD8\xA8", "\xD9\x84" };
+
+        for (k = 0; k < 3; k++)
+            if (len > 6 && memcmp(key, PRE[k], 2) == 0) {
+                i = name_lower(L, key + 2);
+                if (i < name_n && name_cmp(L, key + 2, &name_v[i]) == 0) {
+                    size_t j;
+
+                    for (j = i; j < name_n && name_cmp(L, key + 2, &name_v[j]) == 0; j++)
+                        ;
+                    *n = j - i;
+                    return &name_v[i];
+                }
+            }
+    }
+    return NULL;
+}
+
+/* The longest name that starts at the token tok. */
+static int name_at(Lang L, const char *tok, const char *end, NameHit *h)
+{
+    const char *p = tok, *t, *stop[NAME_WORDS];
+    char key[NAME_KEY];
+    size_t tl, o = 0, at[NAME_WORDS];
+    int n = 0;
+
+    memset(h, 0, sizeof *h);
+    while (n < NAME_WORDS && next_token(&p, end, 0, &t, &tl)) {
+        size_t k;
+
+        if (n && (t - stop[n - 1] > 3 || (*stop[n - 1] != ' ' && *stop[n - 1] != '-' &&
+                                          *stop[n - 1] != '\'' &&
+                                          (unsigned char)*stop[n - 1] != 0xE2)))
+            break;
+        if (n) {
+            size_t i;
+
+            if (o + 2 >= sizeof key)
+                break;
+            key[o++] = ' ';                 /* does any name go on here? */
+            key[o] = '\0';
+            i = name_maybe(L, key, o) ? name_lower(L, key) : name_n;
+            if (i >= name_n || name_v[i].L != L || strncmp(name_v[i].key, key, o) != 0) {
+                key[--o] = '\0';
+                break;
+            }
+        }
+        k = lang_normalize(t, tl, key + o, sizeof key - o, 1);
+        if (!k || o + k >= sizeof key)
+            break;
+        o += k;
+        key[o] = '\0';
+        at[n] = o;
+        stop[n++] = t + tl;
+    }
+    while (n > 0) {
+        size_t cnt = 0, i;
+        const NameEnt *e;
+
+        key[at[n - 1]] = '\0';
+        e = name_find(L, key, &cnt);
+        if (e) {
+            h->e = e;
+            h->n = cnt;
+            h->infl = strcmp(key, e->key) != 0;
+            h->end = h->core = stop[n - 1];
+            h->words = n;
+            for (i = 0; i < cnt; i++) {
+                h->types |= e[i].type;
+                if (e[i].weak && h->weak != 1)
+                    h->weak = e[i].weak;
+            }
+            /* Ankara'dan, Cluj-ul */
+            if (((L == L_TR && (*h->end == '\'' || (unsigned char)*h->end == 0xE2)) ||
+                 (L == L_RO && *h->end == '-')) && h->end < end) {
+                const char *q = h->end;
+
+                if (next_token(&q, end, 0, &t, &tl) && t - h->end <= 3 && tl <= 5 &&
+                    (L == L_TR || (t[0] == 'u' && t[1] == 'l')))
+                    h->end = t + tl;
+            }
+            return 1;
+        }
+        n--;
+    }
+    return 0;
+}
+
+static int name_upper(const char *p, const char *end)
+{
+    int l;
+    unsigned cp = utf8_decode(p, (size_t)(end - p), &l);
+
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) ||
+           (cp >= 0x100 && cp < 0x138 && !(cp & 1)) || (cp >= 0x139 && cp < 0x149 && (cp & 1)) ||
+           (cp >= 0x14A && cp < 0x178 && !(cp & 1)) || cp == 0x178 ||
+           (cp >= 0x179 && cp < 0x17F && (cp & 1)) || (cp >= 0x218 && cp < 0x21C && !(cp & 1));
+}
+
+static const char *const NAME_REGION_WORD[] = {
+    "judetul", "judet", "judetului", "jud", "county", "state", "region", "regiunea",
+    "departement", "province", "bundesland", "provincia", "comunidad", "lan", "ili",
+    "provincie", "distrito", "estado", "\xD9\x85\xD8\xAD\xD8\xA7\xD9\x81\xD8\xB8\xD8\xA9", NULL };
+static const char *const NAME_CITY_WORD[] = {
+    "orasul", "oras", "orasului", "municipiul", "localitatea", "comuna", "satul", "statiunea",
+    "city", "town", "ville", "stadt", "ciudad", "staden", "sehri", "stad", "cidade",
+    "\xD9\x85\xD8\xAF\xD9\x8A\xD9\x86\xD8\xA9", NULL };
+static const char *const NAME_PREP[L_COUNT][10] = {        /* before a place */
+    { "from", "to", "near", "in", "at", NULL },
+    { "din", "in", "la", "spre", "langa", "catre", "prin", NULL },
+    { "a", "de", "en", "vers", NULL }, { "in", "aus", "nach", "bei", "von", NULL },
+    { "en", "de", "a", "desde", NULL }, { NULL }, { "i", "fran", "till", NULL }, { NULL },
+    { "in", "uit", "naar", "te", "van", NULL }, { "em", "de", "no", "na", "do", "da", "para", NULL },
+    { "\xD9\x81\xD9\x8A", "\xD9\x85\xD9\x86", "\xD8\xA5\xD9\x84\xD9\x89", "\xD8\xA7\xD9\x84\xD9\x89", NULL }
+};
+static const char *const NAME_PERSON_WORD[] = {
+    "numesc", "numeste", "numesti", "cheama", "domnul", "doamna", "domnisoara", "dl", "dna",
+    "prenumele", "prenume", "nume", "numele", "name", "mr", "mrs", "ms", "mister", "called",
+    "appelle", "nom", "prenom", "monsieur", "madame", "heisse", "herr", "frau", "vorname",
+    "llamo", "llama", "nombre", "senor", "senora", "hivnak", "nevem", "neve", "heter", "namn",
+    "adim", "ismim", "adi", "bey", "heet", "naam", "meneer", "mevrouw", "chamo", "nome",
+    "senhor", "senhora", "\xD8\xA7\xD8\xB3\xD9\x85\xD9\x8A", "\xD8\xA7\xD8\xB3\xD9\x85", NULL };
+
+/* 1 when what stands here is a name; *h describes it. Names that are also
+ * common words (Alba = white, Soare = sun) need a hint in front of them or a
+ * capital letter inside the sentence. Advances *t over the token either way. */
+static int name_here(Lang L, NameTrk *t, const char *text, const char *tok, size_t tl,
+                     const char *end, NameHit *h)
+{
+    char f[NAME_KEY];
+    const char *g;
+    int ok = 0;
+
+    t->start = t->pend == NULL;
+    for (g = t->pend ? t->pend : text; g < tok; g++)
+        if (strchr(".!?\n:", *g)) {
+            t->start = 1;
+            t->last = 0;
+            t->person = *g == ':' ? t->person : 0;
+            t->prev[0] = '\0';
+        } else if (*g == ',' || *g == ';') {
+            t->last = 0;
+            t->prev[0] = '\0';
+        }
+    if (name_n && name_at(L, tok, end, h) && h->types != NAME_LAST) {
+        int q = 0, cap = !t->start && L != L_DE && name_upper(tok, end) , place, strong, person;
+        const BasicWord *bw = NULL;
+
+        char a[NAME_KEY], b[NAME_KEY], k[NAME_KEY];
+
+        if (h->words == 1)
+            bw = find_word_lang(L, tok, (size_t)(h->core - tok), &q);
+        h->dict = bw && bw->word[0] >= 'A' && bw->word[0] <= 'Z' && bw->word[1];
+        q = bw && !h->dict && q == (L == L_EN ? 1 : 2);
+        /* function words (pt "para" is not Para), and Arabic names, most of
+         * which are words */
+        if (h->weak == 3)
+            h->weak = q = 0;
+        else if (bw && !h->weak && !h->dict &&
+            (L == L_AR || entry_is_stopword(bw) || (h->infl && h->words == 1)))
+            h->weak = 2;
+        strong = in_list(NAME_REGION_WORD, t->prev) || in_list(NAME_CITY_WORD, t->prev);
+        place = (h->types & (NAME_REGION | NAME_CITY)) &&
+                (strong || (h->weak != 1 && in_list(NAME_PREP[L], t->prev)));
+        person = (h->types & NAME_FIRST) && (t->person > 0 || (t->last & NAME_FIRST));
+        if (L == L_TR && !h->weak && (h->types & (NAME_REGION | NAME_CITY)) &&
+            h->end > h->core)
+            place = 1;                             /* Ankara'dan */
+        ok = (h->types & ~(NAME_OWN - 1u)) ||      /* the caller's own */
+             cap || place || person || (!h->weak && !q);
+        /* The accents that are written must be those of the name: "carei" is
+         * Carei, "cărei" is not; "Constanța" with them is not "constantă". */
+        if (h->words == 1 && lang_normalize(tok, (size_t)(h->core - tok), a, sizeof a, 0) &&
+            name_key(tok, (size_t)(h->core - tok), k, sizeof k) && strcmp(a, k) != 0) {
+            size_t n, c;
+            int same = -1;                         /* -1 = nothing to compare */
+
+            for (n = 0; n < h->n && same != 1; n++) {
+                if (!name_key(h->e[n].canon, strlen(h->e[n].canon), k, sizeof k) ||
+                    strcmp(k, h->e->key) != 0 ||
+                    !lang_normalize(h->e[n].canon, strlen(h->e[n].canon), b, sizeof b, 0))
+                    continue;
+                for (c = 0; a[c] && a[c] == b[c]; c++)
+                    ;
+                same = h->infl ? c + 2 >= strlen(b) : strcmp(a, b) == 0;
+                if (same)
+                    h->pick = n;                   /* Vasilică, not Vasilica */
+            }
+            if (same == 0)
+                ok = 0;
+            else if (same == 1 && !h->infl && !h->weak && bw &&
+                     lang_normalize(lang_word(bw, L), strlen(lang_word(bw, L)), b, sizeof b, 0) &&
+                     strcmp(a, b) != 0)
+                ok = 1;
+        }
+    }
+    if (ok) {
+        t->last = h->types;
+        t->pend = h->end;
+        t->prev[0] = '\0';
+        if (t->person > 0)
+            t->person--;
+        return 1;
+    }
+    if (!lang_normalize(tok, tl, f, sizeof f, 1))
+        f[0] = '\0';
+    memcpy(t->prev, f, sizeof f);
+    t->last = 0;
+    t->pend = tok + tl;
+    if (in_list(NAME_PERSON_WORD, f))
+        t->person = 3;
+    else if (t->person > 0)
+        t->person--;
+    return 0;
+}
+
+/* The same id for every way to write a name. */
+static unsigned name_id_of(const NameHit *h, char *key, size_t cap)
+{
+    if (!name_key(h->e->canon, strlen(h->e->canon), key, cap))
+        return NAME_ID;
+    return NAME_ID | (hash_bytes(key, strlen(key)) & 0x3FFFFFFFu);
+}
+
 /* Control points collected from a phrase. word[k] is a malloc'd copy of the
  * word(s) of the phrase that produced point k (as written in the phrase). */
 typedef struct {
@@ -2967,9 +4337,22 @@ typedef struct {
     unsigned char *kind;     /* CURVE_KIND_* of every point */
     unsigned char *pos;      /* CURVE_POS_* bits of every point */
     unsigned int  *eid;      /* vector id of every point (see Curve.eid) */
+    unsigned int  *alt;      /* CURVE_ALT_MAX other senses per point     */
+    unsigned char *flag;     /* CURVE_FLAG_* of every point              */
     char         **word;
     size_t         n, cap, known;
     int            err;
+    Lang           L;
+    /* negation tracking (see track_negation) */
+    const char    *prev_end; /* end of the previous token                */
+    size_t         clause0;  /* first point of the current clause        */
+    int            pend;     /* a negator waits for its verb: tokens left */
+    int            aux;      /* CURVE_FLAG_AUXPOS / AUXNEG for the next   */
+                             /* content word, 0 = none                   */
+    int            clause_neg;
+    NameTrk        nt;       /* names: what came before                  */
+    int            heard;    /* PHRASE_HEARD                             */
+    int            cue;      /* what the previous token asks for: CUE_*  */
 } Ctrl;
 
 static void ctrl_free(Ctrl *c)
@@ -2985,6 +4368,8 @@ static void ctrl_free(Ctrl *c)
     free(c->kind);
     free(c->pos);
     free(c->eid);
+    free(c->alt);
+    free(c->flag);
     free(c->word);
     memset(c, 0, sizeof *c);
 }
@@ -2999,9 +4384,11 @@ static int ctrl_init(Ctrl *c, size_t cap)
     c->kind = malloc(cap * sizeof *c->kind);
     c->pos = malloc(cap * sizeof *c->pos);
     c->eid = malloc(cap * sizeof *c->eid);
+    c->alt = malloc(cap * CURVE_ALT_MAX * sizeof *c->alt);
+    c->flag = malloc(cap * sizeof *c->flag);
     c->word = calloc(cap, sizeof *c->word);
     if (!c->pts || !c->w || !c->dom || !c->kind || !c->pos || !c->eid ||
-        !c->word) {
+        !c->alt || !c->flag || !c->word) {
         ctrl_free(c);
         return -1;
     }
@@ -3018,7 +4405,350 @@ static unsigned char word_kind(const BasicWord *bw)
     return CURVE_KIND_OTHER;
 }
 
-static unsigned vocab_find(const char *txt, size_t tl);
+/* Turkish, where the verb comes last and carries the negation itself:
+ * returns 1 = this word is negated, 0 = it is not. `next` is the text after
+ * the word (the phrase is zero terminated). */
+static int tr_word_negated(const char *f, const char *next)
+{
+    static const char *const NEED[] = { "gerek", "laz", "\xC5\x9F" "art", "sart",
+                                        "i\xC3\xA7in", "icin", "iste", "m\xC3\xBCmk", NULL };
+    size_t len = strlen(f), i;
+    int k;
+
+    if (lang_lookup(L_TR, lang_fold_table[L_TR], f, len, 1))
+        return 0;                          /* an entry of its own: yemez */
+    k = tr_negated(f, len, NULL);
+    if (k == 3)
+        return *next == '!';
+    if (k == 2) {
+        while (*next == ' ' || *next == '\t')
+            next++;
+        for (i = 0; NEED[i]; i++)
+            if (strncmp(next, NEED[i], strlen(NEED[i])) == 0)
+                return 0;
+    }
+    return k != 0;
+}
+
+/* Polarity of a Turkish token. Helper words follow what they carry ("iptal
+ * etme-yin", "internetim yok", "mutlu degilim"), so the last content word
+ * before them in the clause gets the flag. */
+static int track_negation_tr(Ctrl *c, const char *f, const char *next,
+                             const BasicWord *bw, int fl)
+{
+    static const char *const THERE[] = { "var", "vardi", "vardir", "varmis", NULL };
+    static const char *const NOT_THERE[] = { "yok", "yoktu", "yoktur", "yokmus", NULL };
+    int degil = in_list(NEG_VERB[L_TR], f), none = in_list(NOT_THERE, f);
+    int there = in_list(THERE, f);
+    int isaux = bw && !degil && !none && !there &&
+                ((entry_is_stopword(bw), entry_stop[bw - english_words] & 4) ||
+                 strncmp(f, "gerek", 5) == 0 || strncmp(f, "lazim", 5) == 0);
+    int neg = degil || none || (!there && tr_word_negated(f, next));
+    size_t k, l;
+
+    if (degil || none || there)
+        fl |= CURVE_FLAG_FUNCTION | CURVE_FLAG_KEEP;
+    if (degil || none || there || isaux) {
+        for (k = c->n; k > c->clause0; k--) {
+            const BasicWord *pb = c->eid[k - 1] && c->eid[k - 1] <= ENGLISH_WORD_COUNT
+                                  ? &english_words[c->eid[k - 1] - 1] : NULL;
+
+            if ((c->flag[k - 1] & (CURVE_FLAG_AUX | CURVE_FLAG_FUNCTION)) ||
+                (pb && entry_is_stopword(pb)))
+                continue;
+            c->flag[k - 1] = (unsigned char)((c->flag[k - 1] & ~CURVE_FLAG_AUXPOS) |
+                              (neg || (c->flag[k - 1] & CURVE_FLAG_AUXNEG)
+                               ? CURVE_FLAG_AUXNEG : CURVE_FLAG_AUXPOS));
+            if (degil && (c->pos[k - 1] & CURVE_POS_VERB))
+                c->flag[k - 1] |= CURVE_FLAG_NEG;
+            return fl | (isaux ? CURVE_FLAG_AUX : 0);
+        }
+        return isaux && neg ? fl | CURVE_FLAG_NEG : fl;    /* "etmedi" alone */
+    }
+    if (neg)
+        return fl | CURVE_FLAG_NEG;
+    /* the copula on a word that is no verb: mutluyum = I am happy; after a
+     * consonant only on adjectives (musaitim), else it is "my" (evim) */
+    l = strlen(f);
+    if (bw && l > 5 && !in_list(NEG_VERB[L_TR], f) &&
+        !lang_lookup(L_TR, lang_fold_table[L_TR], f, l, 1)) {
+        const char *e = f + l - 2;
+        int per = strcmp(e, "im") == 0 || strcmp(e, "um") == 0 ||
+                  strcmp(e, "iz") == 0 || strcmp(e, "uz") == 0;
+        int y = per && f[l - 3] == 'y' && tr_is_vowel(f[l - 4]);
+
+        if ((y && !(bw->part_of_speach & BASIC_WORD_VERB)) ||
+            (y && l > 7 && f[l - 5] == 'd') ||                 /* evdeyim */
+            (per && !y && !(bw->part_of_speach & (BASIC_WORD_VERB | BASIC_WORD_NOUN))))
+            fl |= CURVE_FLAG_AUXPOS;
+    }
+    return fl;
+}
+
+/* Follows the negation of the phrase, token by token (also the tokens that
+ * POLY_SKIP_STOPWORDS drops), and returns the CURVE_FLAG_* bits of this one.
+ *
+ * A negator applies to the verb of its clause only ("nu vreau robot" negates
+ * the wanting, not the robot). An auxiliary (have, be, can ...) passes its
+ * polarity on to the word it carries, so that "nu am internet" and "am
+ * internet" differ on "internet" while "probleme cu internetul", which has no
+ * verb, agrees with both. Clauses end at punctuation and at "but". */
+static int track_negation(Ctrl *c, const char *txt, size_t tl,
+                          const BasicWord *bw)
+{
+    static const unsigned char POST[L_COUNT] = { 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0 };
+    char f[64];
+    const char *g;
+    size_t k;
+    int fl = 0, neg, isaux, content;
+
+    if (!lang_normalize(txt, tl, f, sizeof f, 1))
+        f[0] = '\0';
+    for (g = c->prev_end; g && g < txt; g++)
+        if (strchr(".,;:!?\n()", *g) ||
+            ((unsigned char)g[0] == 0xD8 && txt - g > 1 &&
+             ((unsigned char)g[1] == 0x8C || (unsigned char)g[1] == 0x9F)))
+            break;
+    if (!c->prev_end || g < txt || (bw && in_list(BUT_HEAD, bw->word))) {
+        c->clause0 = c->n;
+        c->pend = c->aux = c->clause_neg = 0;
+    }
+    neg = in_list(NEG_VERB[c->L], f);
+    if (c->L == L_EN && tl == 1 && f[0] == 't' && c->prev_end && txt > c->prev_end &&
+        (txt[-1] == '\'' || (txt - c->prev_end >= 3 &&
+                            memcmp(txt - 3, "\xE2\x80\x99", 3) == 0)))
+        neg = 1;                                     /* don't, can't */
+    c->prev_end = txt + tl;
+
+    if (is_function_text(f) || in_list(FN_LANG[c->L], f))
+        fl |= CURVE_FLAG_FUNCTION;
+    if (neg || is_keep_word(f))
+        fl |= CURVE_FLAG_KEEP;
+    if (bw && c->L != L_EN && entry_is_stopword(bw) &&
+        alias_find(c->L, f, strlen(f)) == bw)    /* hogy = that, keine = no */
+        fl |= CURVE_FLAG_FUNCTION | (is_keep_word(bw->word) ? CURVE_FLAG_KEEP : 0);
+    if (c->L == L_TR)
+        return track_negation_tr(c, f, txt + tl, bw, fl);
+    if (neg) {
+        int carried = 0;
+
+        if (c->clause_neg && POST[c->L])
+            return fl;                               /* ne ... pas */
+        c->clause_neg = 1;
+        if (c->aux) {                                /* do not X */
+            c->aux = CURVE_FLAG_AUXNEG;
+            carried = 1;
+        }
+        if (POST[c->L]) {
+            for (k = c->clause0; k < c->n; k++)
+                if (c->flag[k] & CURVE_FLAG_AUXPOS) {
+                    c->flag[k] = (unsigned char)((c->flag[k] & ~CURVE_FLAG_AUXPOS) |
+                                                 CURVE_FLAG_AUXNEG);
+                    carried = 1;
+                }
+            for (k = c->clause0; k < c->n && !carried; k++)
+                if (((c->pos[k] & CURVE_POS_VERB) ||
+                     (c->dom[k] == DOMAIN_UNKNOWN && k > c->clause0)) &&
+                    !(c->flag[k] & (CURVE_FLAG_AUX | CURVE_FLAG_FUNCTION))) {
+                    c->flag[k] |= CURVE_FLAG_NEG;
+                    return fl;
+                }
+            if (carried && !c->aux)
+                return fl;
+        }
+        c->pend = 4;
+        return fl;
+    }
+    if (in_list(NEG_DET[c->L], f)) {
+        if (c->aux)
+            c->aux = CURVE_FLAG_AUXNEG;
+        return fl;
+    }
+    isaux = bw && (entry_stop[bw - english_words] & 4);
+    if (isaux) {
+        fl |= CURVE_FLAG_AUX;
+        c->aux = c->pend ? CURVE_FLAG_AUXNEG : CURVE_FLAG_AUXPOS;
+        if (c->pend)
+            fl |= CURVE_FLAG_NEG;
+        c->pend = 0;
+        return fl;
+    }
+    content = !(fl & CURVE_FLAG_FUNCTION) && !(bw && entry_is_stopword(bw));
+    if (content) {
+        fl |= c->aux;
+        c->aux = 0;
+        if (c->pend) {
+            if (!bw || (bw->part_of_speach & BASIC_WORD_VERB)) {
+                fl |= CURVE_FLAG_NEG;
+                c->pend = 0;
+            } else {
+                c->pend--;
+            }
+        }
+    }
+    return fl;
+}
+
+/* ---------- the sense a word has in its phrase ---------- */
+/*
+ * Two steps. The word before says what part of speech comes next ("a venit" =
+ * has come, "un venit" = an income, "o problema mare" = big, "la mare" = the
+ * sea): sense_by_grammar(), Romanian and English. Then, in every language,
+ * the senses that are left are compared with the other words of the phrase:
+ * senses_by_topic().
+ */
+enum { CUE_NONE, CUE_VERB, CUE_PART, CUE_NOUN, CUE_ADJ };
+
+#ifndef CTX_PRIOR
+#define CTX_PRIOR   0.06    /* head start of the usual sense                 */
+#endif
+#ifndef CTX_DROP
+#define CTX_DROP    0.14    /* a sense this far behind the best one is dropped */
+#endif
+#ifndef CTX_MIN
+#define CTX_MIN     0.30    /* the phrase must say this much about the topic */
+#endif
+
+static int cue_after(Lang L, const char *f, int cue, const BasicWord *bw, int fn)
+{
+    static const char *const RO_PART[] = { "a", "am", "ai", "au", "ati", "as", "ar",
+        "fost", NULL };
+    static const char *const RO_VERB[] = { "sa", "va", "vor", "voi", "vom", "veti", "se",
+        "imi", "iti", "isi", "ma", "te", "nu", "eu", "noi", "ei", "ele", "cine", NULL };
+    static const char *const RO_NOUN[] = { "un", "la", "pe", "din", "cu", "pentru",
+        "fara", "acest", "aceasta", "aceste", "acesti", "niste", "orice", "fiecare",
+        "prin", "spre", "despre", "langa", "alt", "alta", "in", "sub", "unui", "unei",
+        "doi", "doua", "trei", NULL };
+    static const char *const RO_BE[] = { "este", "e", "era", "esti", "foarte", "prea",
+        "destul", "cea", "cel", NULL };
+    static const char *const RO_THROUGH[] = { "mai", "tot", "si", "cam", "inca", NULL };
+    static const char *const EN_VERB[] = { "to", "will", "can", "cannot", "could",
+        "would", "should", "must", "not", "i", "you", "we", "they", "he", "she", "it",
+        "please", "who", "ll", NULL };
+    static const char *const EN_NOUN[] = { "the", "a", "an", "my", "your", "his", "our",
+        "their", "this", "these", "those", "of", "on", "in", "with", "for", "at", NULL };
+    static const char *const EN_THROUGH[] = { "also", "just", "still", "always", "never", NULL };
+    size_t n = strlen(f);
+
+    if (L == L_RO) {
+        if (in_list(RO_THROUGH, f))
+            return cue;
+        if (in_list(RO_PART, f))
+            return CUE_PART;
+        if (n > 2 && n < 8) {                          /* m-a, s-au, ne-am, l-ati */
+            const char *h = strchr(f, '-');
+
+            if (h && in_list(RO_PART, h + 1))
+                return CUE_PART;
+        }
+        if (in_list(RO_VERB, f))
+            return CUE_VERB;
+        if (in_list(RO_NOUN, f))
+            return CUE_NOUN;
+        if (in_list(RO_BE, f))
+            return CUE_ADJ;
+        /* an adjective follows its noun: "problema mare" */
+        if (bw && !fn && (bw->part_of_speach & 3) == BASIC_WORD_NOUN)
+            return CUE_ADJ;
+    } else if (L == L_EN) {
+        if (in_list(EN_THROUGH, f))
+            return cue;
+        if (in_list(EN_VERB, f))
+            return CUE_VERB;
+        if (in_list(EN_NOUN, f))
+            return CUE_NOUN;
+    }
+    return CUE_NONE;
+}
+
+static int sense_fits(const BasicWord *b, int cue)
+{
+    int pos = b->part_of_speach & (BASIC_WORD_NOUN | BASIC_WORD_VERB);
+
+    if (cue == CUE_ADJ)
+        return pos == 0;
+    return (pos & (cue == CUE_NOUN ? BASIC_WORD_NOUN : BASIC_WORD_VERB)) != 0;
+}
+
+/* The entry the word stands for after `cue`; the senses in alt[] that do not
+ * fit are removed. bw itself when nothing fits better. */
+static const BasicWord *sense_by_grammar(Lang L, const char *f, const char *w,
+                                         size_t wl, const BasicWord *bw, int cue,
+                                         unsigned alt[CURVE_ALT_MAX])
+{
+    size_t n = strlen(f), i, k;
+    const BasicWord *b = NULL;
+
+    if (L == L_RO) {
+        if (n > 4 && (strcmp(f + n - 2, "ul") == 0 || strcmp(f + n - 3, "lui") == 0 ||
+                      strcmp(f + n - 3, "lor") == 0))
+            cue = CUE_NOUN;                           /* venitul = the income */
+        else if (cue == CUE_PART && (n < 3 || (f[n - 1] != 't' && f[n - 1] != 's')))
+            cue = CUE_NONE;                           /* am rate = I have ... */
+    } else if (cue == CUE_PART) {
+        cue = CUE_VERB;
+    }
+    if (cue == CUE_NONE)
+        return bw;
+    if (cue == CUE_VERB && (bw->part_of_speach & BASIC_WORD_NOUN)) {
+        /* "I will book", "cer o amanare": the verb reading of a noun */
+        const BasicWord *first;
+        unsigned r[CURVE_ALT_MAX];
+        size_t nr = read_find(L, f, w, wl, r, CURVE_ALT_MAX, &first);
+
+        for (i = 0; i < nr && !b && first != bw; i++)
+            if (sense_fits(&english_words[r[i] - 1], cue))
+                b = &english_words[r[i] - 1];
+    }
+    if (!b && !sense_fits(bw, cue)) {
+        for (i = 0; i < CURVE_ALT_MAX && alt[i] && !b; i++)
+            if (sense_fits(&english_words[alt[i] - 1], cue))
+                b = &english_words[alt[i] - 1];
+        if (!b && L == L_RO && (cue == CUE_PART || cue == CUE_VERB)) {
+            /* trecut = past; as a form of a trece = pass */
+            b = lang_stem_lookup(L, f, n);
+            if (b && (!sense_fits(b, cue) || entry_is_stopword(b)))
+                b = NULL;
+        }
+        if (!b)
+            return bw;
+    }
+    for (i = k = 0; i < CURVE_ALT_MAX; i++) {          /* keep what fits */
+        unsigned a = alt[i];
+
+        if (a && sense_fits(&english_words[a - 1], cue) &&
+            (!b || a != (unsigned)(b - english_words) + 1))
+            alt[k++] = a;
+    }
+    while (k < CURVE_ALT_MAX)
+        alt[k++] = 0;
+    return b ? b : bw;
+}
+
+/* 1 when the word opens its clause and an object follows (Romanian leaves the
+ * subject out): "cer o amanare" = I ask for ..., not the sky. */
+static int verb_opens(const Ctrl *c, const char *txt, size_t tl)
+{
+    static const char *const OBJ[] = { " o ", " un ", " niste ", " sa ", " s\xC4\x83 ",
+                                       " ca ", " c\xC4\x83 ", " doar ", NULL };
+    const char *g = txt + tl;
+    size_t i;
+
+    if (c->prev_end) {
+        const char *q;
+
+        for (q = c->prev_end; q < txt && !strchr(".,;:!?\n", *q); q++)
+            ;
+        if (q == txt)
+            return 0;
+    }
+    for (i = 0; OBJ[i]; i++)
+        if (strncmp(g, OBJ[i], strlen(OBJ[i])) == 0)
+            return 1;
+    return 0;
+}
+
+static void senses_by_topic(Ctrl *c);
 
 /* Appends the point of dictionary entry `bw`; txt/tl is the word as written
  * in the phrase. A NULL `bw` is a word that is not in the dictionary: it
@@ -3034,14 +4764,40 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     unsigned char dm, kd, pm;
     unsigned int ei = 0;
     char *ws;
+    int fg;
+    unsigned alt[CURVE_ALT_MAX] = { 0 };
+    char f[64];
 
-    if (c->err || (bw && skip_stop && entry_is_stopword(bw)))
+    if (c->err)
+        return;
+    if (!lang_normalize(txt, tl, f, sizeof f, 1))
+        f[0] = '\0';
+    {
+        const char *g;                      /* a new clause: no cue */
+
+        for (g = c->prev_end; g && g < txt; g++)
+            if (strchr(".,;:!?\n()", *g))
+                c->cue = CUE_NONE;
+    }
+    if (bw && f[0] && !is_function_text(f) && !in_list(FN_LANG[c->L], f) &&
+        !entry_is_stopword(bw)) {
+        find_senses(c->L, txt, tl, bw, exact, alt);
+        if (c->L == L_RO && c->cue == CUE_NONE && alt[0] && verb_opens(c, txt, tl))
+            c->cue = CUE_VERB;                         /* "cer o amanare" */
+        bw = sense_by_grammar(c->L, f, txt, tl, bw, c->cue, alt);
+    }
+    fg = track_negation(c, txt, tl, bw);
+    c->cue = cue_after(c->L, f, c->cue, bw, fg & CURVE_FLAG_FUNCTION);
+    if ( bw && skip_stop && entry_is_stopword(bw))
         return;
     if (bw) {
         ei = (unsigned int)(bw - english_words + 1);
         pt.x = bw->x;
         pt.y = bw->y;
-        wt = word_weight(bw, exact);
+        /* "in", "la", "am": the noun a function word may also be (in =
+         * linen) must not make it heavy */
+        wt = (fg & CURVE_FLAG_FUNCTION) && !(fg & CURVE_FLAG_KEEP)
+             ? CURVE_WEIGHT_OTHER : word_weight(bw, exact);
         dm = word_domain(bw);
         kd = word_kind(bw);
         pm = bw->part_of_speach & (CURVE_POS_NOUN | CURVE_POS_VERB);
@@ -3054,13 +4810,21 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
         kd = CURVE_KIND_OTHER;
         pm = 0;
         ei = vocab_find(txt, tl);         /* 0 when the vocabulary lacks it */
+        if (!ei && c->L != L_EN) {        /* lucrati -> lucra */
+            char f[64];
+            size_t n = lang_normalize(txt, tl, f, sizeof f, 1);
+
+            if (n)
+                ei = stem_other(c->L, f, n, 1);
+        }
         if (ei)
             c->known++;
     }
     /* merge consecutive identical points (keep the heavier weight / kind;
      * the label becomes "first second") */
     if (c->n > 0 && c->pts[c->n - 1].x == pt.x && c->pts[c->n - 1].y == pt.y &&
-        c->eid[c->n - 1] == ei) {
+        c->eid[c->n - 1] == ei && (bw || ei) &&   /* unknown words stay apart */
+        !((c->flag[c->n - 1] ^ fg) & CURVE_FLAG_POLARITY)) {
         size_t last = c->n - 1, ol = strlen(c->word[last]);
         char *nw = realloc(c->word[last], ol + tl + 2);
 
@@ -3095,8 +4859,58 @@ static void push_point(Ctrl *c, const char *txt, size_t tl,
     c->kind[c->n] = kd;
     c->pos[c->n] = pm;
     c->eid[c->n] = ei;
+    if (fg & (CURVE_FLAG_FUNCTION | CURVE_FLAG_AUX))
+        memset(alt, 0, sizeof alt);
+    if (c->heard)
+        fg |= CURVE_FLAG_HEARD;
+    memcpy(c->alt + c->n * CURVE_ALT_MAX, alt, sizeof alt);
+    c->flag[c->n] = (unsigned char)fg;
     c->word[c->n] = ws;
     c->n++;
+}
+
+/* A proper name: compared by itself, not by meaning. Returns 0 when the token
+ * is none; *pp moves behind it. */
+static int push_name(Ctrl *c, const char *phrase, const char *tok, size_t tl,
+                     const char *end, const char **pp)
+{
+    NameHit h;
+    char key[NAME_KEY];
+    unsigned id;
+    size_t n;
+    int fg;
+
+    if (c->err || !name_here(c->L, &c->nt, phrase, tok, tl, end, &h) ||
+        h.dict)                         /* Londra = London in any language */
+        return 0;
+    fg = track_negation(c, tok, (size_t)(h.end - tok), NULL) &
+         ~(CURVE_FLAG_NEG | CURVE_FLAG_FUNCTION | CURVE_FLAG_KEEP);
+    if (c->heard)
+        fg |= CURVE_FLAG_HEARD;
+    c->cue = CUE_NONE;
+    id = name_id_of(&h, key, sizeof key);
+    *pp = h.end;
+    if (c->n && c->eid[c->n - 1] == id && !((c->flag[c->n - 1] ^ fg) & CURVE_FLAG_POLARITY))
+        return 1;                                 /* "Cluj, Cluj" */
+    n = strlen(h.e->canon) + 1;
+    c->word[c->n] = malloc(n);
+    if (!c->word[c->n]) {
+        c->err = 1;
+        return 1;
+    }
+    memcpy(c->word[c->n], h.e->canon, n);
+    c->pts[c->n].x = CURVE_UNKNOWN_X;
+    c->pts[c->n].y = CURVE_UNKNOWN_Y;
+    c->w[c->n] = CURVE_WEIGHT_NOUN;
+    c->dom[c->n] = DOMAIN_UNKNOWN;
+    c->kind[c->n] = CURVE_KIND_NOUN;
+    c->pos[c->n] = CURVE_POS_NOUN;
+    c->eid[c->n] = id;
+    c->flag[c->n] = (unsigned char)fg;
+    memset(c->alt + c->n * CURVE_ALT_MAX, 0, CURVE_ALT_MAX * sizeof *c->alt);
+    c->n++;
+    c->known++;
+    return 1;
 }
 
 /* ---------- numbers ---------- */
@@ -3369,17 +5183,166 @@ static int compound_number_f(Lang L, const char *f, size_t fl)
     return 0;
 }
 
+/* ---------- multi-word entries ("certificat-de-naștere") ---------- */
+
+/* Entries written with hyphens are found as one token only when the phrase
+ * has the hyphens too. In running text ("certificatul de nastere") every
+ * content word of such an expression gets the entry as one more sense; the
+ * words keep their own meaning. */
+#define EXPR_PARTS 4                             /* content words considered */
+typedef struct { unsigned key; unsigned short entry; } ExprRef;
+static ExprRef *expr_v[L_COUNT];                 /* sorted by key            */
+static size_t   expr_n[L_COUNT];
+
+static int expr_cmp(const void *a, const void *b)
+{
+    const ExprRef *x = a, *y = b;
+
+    if (x->key != y->key)
+        return x->key < y->key ? -1 : 1;
+    return (int)x->entry - (int)y->entry;
+}
+
+/* The content words of a hyphenated entry, folded, into `buf`; 0 when it is
+ * not an expression of 2..EXPR_PARTS content words. */
+static int expr_split(Lang L, const char *s, char *buf, size_t cap,
+                      const char *part[EXPR_PARTS], size_t len[EXPR_PARTS])
+{
+    int n = 0;
+    size_t used = 0;
+
+    while (*s) {
+        const char *h = s + strcspn(s, "-'");
+        size_t fl;
+
+        if (used + 64 > cap)
+            return 0;
+        fl = h > s ? lang_normalize(s, (size_t)(h - s), buf + used, 64, 1) : 0;
+        if (fl > 2 && !is_function_text(buf + used) &&
+            !in_list(FN_LANG[L], buf + used)) {
+            if (n == EXPR_PARTS)
+                return 0;
+            part[n] = buf + used;
+            len[n++] = fl;
+            used += fl + 1;
+        }
+        s = *h ? h + 1 : h;
+    }
+    return n >= 2 ? n : 0;
+}
+
+static unsigned expr_key(const char *f, size_t n)
+{
+    return hash_bytes(f, n < 4 ? n : 4);
+}
+
+static void expr_build(Lang L)
+{
+    size_t i, n = 0;
+
+    for (i = 0; i < RO_ONLY_START; i++)
+        n += strchr(lang_word(&english_words[i], L), '-') != NULL;
+    if (!n || !(expr_v[L] = malloc(n * sizeof **expr_v)))
+        return;
+    for (i = n = 0; i < RO_ONLY_START; i++) {
+        const char *s = lang_word(&english_words[i], L), *part[EXPR_PARTS];
+        char buf[EXPR_PARTS * 64 + 64];
+        size_t len[EXPR_PARTS];
+
+        if (!strchr(s, '-') || !expr_split(L, s, buf, sizeof buf, part, len))
+            continue;
+        expr_v[L][n].key = expr_key(part[0], len[0]);
+        expr_v[L][n++].entry = (unsigned short)(i + 1);
+    }
+    expr_n[L] = n;
+    qsort(expr_v[L], n, sizeof **expr_v, expr_cmp);
+}
+
+/* Is the folded word w a form of the expression word p? Short words must be
+ * equal, longer ones may differ in the ending (masina / masinii). */
+static int expr_same(const char *p, size_t pl, const char *w, size_t wl)
+{
+    size_t k = 0;
+
+    while (k < pl && k < wl && p[k] == w[k])
+        k++;
+    if (k == pl && k == wl)
+        return 1;
+    return pl >= 5 && k >= 4 && k + 2 >= pl && wl <= k + 5;
+}
+
+static void mark_expressions(Ctrl *c)
+{
+    size_t i, m = 0, n = c->n;
+    size_t *ix;
+    char (*f)[64];
+
+    if (!expr_n[c->L] || n < 2)
+        return;
+    ix = malloc(n * sizeof *ix);
+    f = malloc(n * sizeof *f);
+    for (i = 0; ix && f && i < n; i++) {         /* the content words, folded */
+        size_t l = strlen(c->word[i]);
+
+        if (l < 60 && !(c->flag[i] & (CURVE_FLAG_FUNCTION | CURVE_FLAG_AUX)) &&
+            lang_normalize(c->word[i], l, f[m], 64, 1) > 2)
+            ix[m++] = i;
+    }
+    for (i = 0; i + 1 < m; i++) {
+        size_t lo = 0, hi = expr_n[c->L], fl = strlen(f[i]);
+        unsigned key = expr_key(f[i], fl);
+        const ExprRef *v = expr_v[c->L];
+
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+
+            if (v[mid].key < key)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (; lo < expr_n[c->L] && v[lo].key == key; lo++) {
+            const char *part[EXPR_PARTS];
+            char buf[EXPR_PARTS * 64 + 64];
+            size_t len[EXPR_PARTS];
+            int np = expr_split(c->L, lang_word(&english_words[v[lo].entry - 1], c->L),
+                                buf, sizeof buf, part, len), k;
+
+            if (i + (size_t)np > m)
+                continue;
+            for (k = 0; k < np; k++)
+                if (!expr_same(part[k], len[k], f[i + k], strlen(f[i + k])))
+                    break;
+            if (k < np)
+                continue;
+            for (k = 0; k < np; k++) {
+                unsigned *a = c->alt + ix[i + k] * CURVE_ALT_MAX;
+                int s = 0;
+
+                while (s < CURVE_ALT_MAX - 1 && a[s] && a[s] != v[lo].entry)
+                    s++;
+                a[s] = v[lo].entry;
+            }
+        }
+    }
+    free(ix);
+    free(f);
+}
+
 /* Splits phrase into words, looks them up and fills *c (points, weights,
  * domains, kinds and word texts). c->n may be 0. Returns 0, or -1 on error
  * (nothing to free then). */
-static int collect_points(const char *phrase, Lang lang, int skip_stop,
+static int collect_points(const char *phrase, Lang lang, int flags,
                           Ctrl *c)
 {
     const char *p = phrase;
+    int skip_stop = flags & POLY_SKIP_STOPWORDS;
 
     pc_init();                     /* tables, caches, vectors, vocabulary */
     if (ctrl_init(c, strlen(phrase) / 2 + 1) != 0)
         return -1;
+    c->L = lang;
+    c->heard = (flags & PHRASE_HEARD) != 0;
 
     if (lang == L_EN) {
         while (*p) {
@@ -3394,6 +5357,9 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                     push_point(c, start, (size_t)(p - start), bw, 1, skip_stop);
                     continue;
                 }
+                if (push_name(c, phrase, start, (size_t)(p - start),
+                              phrase + strlen(phrase), &p))
+                    continue;
                 bw = find_word_en_q(start, (size_t)(p - start), &ex);
                 v = numeral_value(bw);
                 if (is_tens(v)) {              /* "twenty-one", "forty two" */
@@ -3435,6 +5401,8 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
                     continue;
                 }
             }
+            if (push_name(c, phrase, tok, tl, end, &p))
+                continue;
             bw = find_word_lang(lang, tok, tl, &q);
             if (!bw || ((lang == L_SV || lang == L_NL) && q != 2)) {
                                                  /* einundzwanzig, vingt-deux */
@@ -3524,7 +5492,9 @@ static int collect_points(const char *phrase, Lang lang, int skip_stop,
         ctrl_free(c);
         return -1;
     }
-    if (c->known == 0) {   /* no dictionary word at all: nothing to draw */
+    senses_by_topic(c);
+    mark_expressions(c);
+    if (c->known == 0 && !c->heard) {   /* no dictionary word at all: nothing to draw */
         size_t k;
         for (k = 0; k < c->n; k++) {
             free(c->word[k]);
@@ -3561,6 +5531,8 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
         out->kind = c.kind;
         out->pos = c.pos;
         out->eid = c.eid;
+        out->alt = c.alt;
+        out->flag = c.flag;
         out->word = c.word;
         out->n = 1;
         out->n_ctrl = 1;
@@ -3622,6 +5594,8 @@ int phrase_to_curve(const char *phrase, Curve *out, const char *lang)
     out->kind = c.kind;                      /* per control point */
     out->pos = c.pos;
     out->eid = c.eid;
+    out->alt = c.alt;
+    out->flag = c.flag;
     out->word = c.word;
     free(c.pts);
     free(c.w);
@@ -3651,11 +5625,11 @@ int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
     }
 
     l = resolve_lang(phrase, lang);
-    if (collect_points(phrase, l, flags & POLY_SKIP_STOPWORDS, &c) != 0)
+    if (collect_points(phrase, l, flags & (POLY_SKIP_STOPWORDS | PHRASE_HEARD), &c) != 0)
         return -1;
     if (c.n == 0 && (flags & POLY_SKIP_STOPWORDS)) {   /* only stop words */
         ctrl_free(&c);
-        if (collect_points(phrase, l, 0, &c) != 0)
+        if (collect_points(phrase, l, flags & PHRASE_HEARD, &c) != 0)
             return -1;
     }
     if (c.n == 0) {
@@ -3668,6 +5642,8 @@ int phrase_to_polyline(const char *phrase, Curve *out, const char *lang,
     out->kind = c.kind;
     out->pos = c.pos;
     out->eid = c.eid;
+    out->alt = c.alt;
+    out->flag = c.flag;
     out->word = c.word;
     out->n = c.n;
     out->n_ctrl = c.n;
@@ -3689,6 +5665,8 @@ void curve_free(Curve *c)
     free(c->kind);
     free(c->pos);
     free(c->eid);
+    free(c->alt);
+    free(c->flag);
     free(c->word);
     memset(c, 0, sizeof *c);
 }
@@ -4023,6 +6001,12 @@ static double legacy_polyline_similarity(const Curve *a, const Curve *b)
 #define CURVE_OPPOSE_COS       0.60  /* direction cosine below -this         */
 #define CURVE_OPPOSE_DIST      500.0 /* and at least this far apart          */
 #define CURVE_LEFTOVER_SIM     0.35  /* "has no counterpart": best s below   */
+#define CURVE_ALT_SCALE        0.95  /* a sense other than the first one     */
+#define CURVE_NEG_SIM          0.50  /* pairs at least this similar are      */
+                                     /* checked for opposite polarity        */
+#ifndef CURVE_NEG_SHARE
+#define CURVE_NEG_SHARE        0.50  /* a negated verb counts as this share  */
+#endif                               /* of the phrase being contradicted     */
 #ifndef CURVE_CONTRAST_STRENGTH
 #define CURVE_CONTRAST_STRENGTH 2.0
 #endif
@@ -4036,9 +6020,16 @@ typedef struct {
     const char *txt;         /* word as written, or NULL                  */
     double r, ux, uy;        /* distance and direction from chart centre  */
     int fn;                  /* 1 = function word                         */
-    char key[24];            /* folded lowercase text of the word         */
+    char key[48];            /* folded lowercase text of the word         */
     unsigned long long la, lb; /* cross-sense links this word is an end of */
+    unsigned long long tp;     /* topics (WORD_TOPICS) it belongs to       */
     unsigned int eid;        /* vector id: entry + 1, or a vocabulary id (see Curve.eid) */
+    const unsigned int *alt; /* other senses, NULL = none (see Curve.alt) */
+    unsigned char flag;      /* CURVE_FLAG_*                              */
+    unsigned char verb;      /* 1 = can be a verb (unknown words too)     */
+    unsigned char edge;      /* 1 = may not start or end a segment        */
+    unsigned char nn, vv;    /* noun / verb for the segment condition; both */
+                             /* 1 when the parts of speech are not known  */
 } Wd;
 
 static const char *const FN_WORDS[] = {
@@ -4071,7 +6062,9 @@ static const char *const FN_WORDS[] = {
 
 static int fn_cmp(const void *k, const void *e)
 {
-    return strcmp((const char *)k, *(const char *const *)e);
+    const char *a = (const char *)k, *b = *(const char *const *)e;
+
+    return *a != *b ? (unsigned char)*a - (unsigned char)*b : strcmp(a, b);
 }
 
 /* 1 when the word as written is a function word (English or Romanian). */
@@ -4103,6 +6096,70 @@ static LinkPos link_pos[64];
 static size_t link_n;
 static int link_ready;
 
+/* The words of WORD_TOPICS by chart position, sorted. */
+typedef struct { int x, y; unsigned long long m; } TopicPos;
+
+static TopicPos topic_pos[256];
+static size_t topic_n;
+
+static size_t topic_lower(int x, int y)
+{
+    size_t lo = 0, hi = topic_n;
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+
+        if (topic_pos[mid].x < x || (topic_pos[mid].x == x && topic_pos[mid].y < y))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void topic_build(void)
+{
+    size_t t, i;
+
+    topic_n = 0;
+    for (t = 0; t < sizeof WORD_TOPICS / sizeof *WORD_TOPICS && t < 64; t++) {
+        const char *p = WORD_TOPICS[t].words;
+
+        while (*p) {
+            size_t n = strcspn(p, "|");
+            const BasicWord *w = find_word_en(p, n);
+
+            p += n + (p[n] == '|');
+            if (!w)
+                continue;
+            i = topic_lower(w->x, w->y);
+            if (i >= topic_n || topic_pos[i].x != w->x || topic_pos[i].y != w->y) {
+                if (topic_n >= sizeof topic_pos / sizeof *topic_pos)
+                    return;
+                memmove(topic_pos + i + 1, topic_pos + i, (topic_n - i) * sizeof *topic_pos);
+                topic_pos[i].x = w->x;
+                topic_pos[i].y = w->y;
+                topic_pos[i].m = 0;
+                topic_n++;
+            }
+            topic_pos[i].m |= 1ULL << t;
+        }
+    }
+}
+
+/* Similarity that a common topic gives, 0 = none in common. */
+static double topic_sim(unsigned long long a, unsigned long long b)
+{
+    unsigned long long m = a & b;
+    double s = 0.0;
+    size_t t;
+
+    for (t = 0; m; t++, m >>= 1)
+        if ((m & 1ULL) && WORD_TOPICS[t].sim > s)
+            s = WORD_TOPICS[t].sim;
+    return s;
+}
+
 static void link_build(void)
 {
     size_t i;
@@ -4122,6 +6179,7 @@ static void link_build(void)
         link_pos[link_n].sim = english_word_links[i].sim;
         link_n++;
     }
+    topic_build();
     link_ready = 1;
 }
 
@@ -4157,6 +6215,59 @@ static void fold_key(const char *t, char *key, size_t cap)
     key[n] = '\0';
 }
 
+/* Cross-sense links the word is an end of. */
+static void wd_links(Wd *w)
+{
+    size_t li;
+
+    w->la = w->lb = w->tp = 0;
+    if (w->dom == DOMAIN_UNKNOWN)
+        return;
+    if (!link_ready)
+        link_build();
+    li = topic_lower((int)w->x, (int)w->y);
+    if (li < topic_n && topic_pos[li].x == (int)w->x && topic_pos[li].y == (int)w->y)
+        w->tp = topic_pos[li].m;
+    for (li = 0; li < link_n; li++) {
+        if (link_pos[li].ax == (int)w->x && link_pos[li].ay == (int)w->y)
+            w->la |= 1ULL << li;
+        if (link_pos[li].bx == (int)w->x && link_pos[li].by == (int)w->y)
+            w->lb |= 1ULL << li;
+    }
+}
+
+/* Distance and direction of the word from the middle of the chart. */
+static void wd_pole(Wd *w)
+{
+    double dx = w->x - CURVE_CHART_CENTER;
+    double dy = w->y - CURVE_CHART_CENTER;
+    double r = sqrt(dx * dx + dy * dy);
+
+    w->r = w->dom == DOMAIN_UNKNOWN ? 0.0 : r;
+    w->ux = r > 1e-9 ? dx / r : 0.0;
+    w->uy = r > 1e-9 ? dy / r : 0.0;
+}
+
+/* The word taken in its k-th alternative sense; 0 when there is none. */
+static int wd_sense(const Wd *a, size_t k, Wd *o)
+{
+    const BasicWord *b;
+
+    if (!a->alt || k >= CURVE_ALT_MAX || !a->alt[k])
+        return 0;
+    b = &english_words[a->alt[k] - 1];
+    *o = *a;
+    o->eid = a->alt[k];
+    o->x = b->x;
+    o->y = b->y;
+    o->dom = word_domain(b);
+    wd_links(o);
+    wd_pole(o);
+    return 1;
+}
+
+static int is_blocked_edge(const Curve *c, size_t k);
+
 /* Fills w[0..n_ctrl) with the control points of c. Returns 0 when the curve
  * does not have the layout produced by phrase_to_curve() /
  * phrase_to_polyline() (hand-built curves); the caller then falls back to
@@ -4183,32 +6294,33 @@ static int extract_words(const Curve *c, Wd *w)
         w[k].eid = c->eid ? c->eid[k] : 0;
         w[k].txt = c->word ? c->word[k] : NULL;
         w[k].imp = base * base;
-        w[k].la = w[k].lb = 0;
-        if (w[k].dom != DOMAIN_UNKNOWN) {
-            size_t li;
-            if (!link_ready)
-                link_build();
-            for (li = 0; li < link_n; li++) {
-                if (link_pos[li].ax == (int)w[k].x && link_pos[li].ay == (int)w[k].y)
-                    w[k].la |= 1ULL << li;
-                if (link_pos[li].bx == (int)w[k].x && link_pos[li].by == (int)w[k].y)
-                    w[k].lb |= 1ULL << li;
-            }
-        }
+        wd_links(&w[k]);
+        w[k].alt = c->alt && c->alt[k * CURVE_ALT_MAX]
+                   ? c->alt + k * CURVE_ALT_MAX : NULL;
+        w[k].flag = c->flag ? c->flag[k] : 0;
+        w[k].verb = (w[k].dom == DOMAIN_UNKNOWN && w[k].eid < NAME_ID) ||
+                                                       /* may be a verb */
+                    (c->pos && (c->pos[k] & CURVE_POS_VERB));
         w[k].key[0] = '\0';
-        if (w[k].txt)
-            fold_key(w[k].txt, w[k].key, sizeof w[k].key);
-        w[k].fn = w[k].txt && is_function_text(w[k].txt);
+        if (w[k].txt) {
+            /* any script; fold_key() alone would leave nothing of an Arabic
+             * word, which then would not even match itself */
+            size_t tl = strlen(w[k].txt);
+
+            if (tl >= sizeof w[k].key ||
+                !lang_normalize(w[k].txt, tl, w[k].key, sizeof w[k].key, 1))
+                fold_key(w[k].txt, w[k].key, sizeof w[k].key);
+        }
+        w[k].fn = c->flag ? (c->flag[k] & CURVE_FLAG_FUNCTION) != 0
+                          : w[k].txt && is_function_text(w[k].txt);
         if (w[k].fn)
             w[k].imp *= CURVE_FUNCTION_SCALE;
-        {
-            double dx = w[k].x - CURVE_CHART_CENTER;
-            double dy = w[k].y - CURVE_CHART_CENTER;
-            double r = sqrt(dx * dx + dy * dy);
-            w[k].r = w[k].dom == DOMAIN_UNKNOWN ? 0.0 : r;
-            w[k].ux = r > 1e-9 ? dx / r : 0.0;
-            w[k].uy = r > 1e-9 ? dy / r : 0.0;
-        }
+        w[k].edge = c->word && is_blocked_edge(c, k);
+        /* auxiliaries ("am", "sunt", "is") are verbs; function words are
+         * never the noun ("nu" is listed as a noun in the dictionary) */
+        w[k].nn = !c->pos || (!w[k].fn && (c->pos[k] & CURVE_POS_NOUN));
+        w[k].vv = !c->pos || (c->pos[k] & CURVE_POS_VERB);
+        wd_pole(&w[k]);
     }
     return 1;
 }
@@ -4277,6 +6389,7 @@ static uint32_t crc32_buf(const unsigned char *p, size_t n)
 
 static void vocab_unload_nl(void)
 {
+    lookup_gen++;                  /* called by every load / unload */
     free(voc_keys);
     free(voc_off);
     free(voc_q);
@@ -4650,6 +6763,12 @@ static void pc_init_slow(void)
             lang_build((Lang)L);
     if (!link_ready)
         link_build();                        /* needs the hash table */
+    alias_build();
+    read_build();
+    name_build();
+    fix_sub_build();
+    for (L = 0; L < L_COUNT; L++)
+        expr_build((Lang)L);
     for (i = 0; i < ENGLISH_WORD_COUNT; i++) {   /* per-entry caches */
         (void)entry_is_stopword(&english_words[i]);
         (void)word_domain(&english_words[i]);
@@ -4664,16 +6783,52 @@ void phrase_curve_init(void)
     pc_init();
 }
 
+int phrase_alias_add(const char *word, const char *headword, const char *lang)
+{
+    Lang L;
+    int rc;
+
+    if (!word || !headword)
+        return -1;
+    pc_init();
+    L = resolve_lang(word, lang);
+    pc_lock();
+    rc = alias_add_nl(L, word, headword);
+    pc_unlock();
+    return rc;
+}
+
+/* Dot product in 8 lanes: the compiler may not reorder a plain float sum. */
+PC_HOT static float dot_f(const float *PC_RESTRICT x, const float *PC_RESTRICT y, size_t n)
+{
+    float l[8] = { 0 };
+    size_t k, j;
+
+    for (k = 0; k + 8 <= n; k += 8)
+        for (j = 0; j < 8; j++)
+            l[j] += x[k + j] * y[k + j];
+    for (; k < n; k++)
+        l[0] += x[k] * y[k];
+    return (l[0] + l[4]) + (l[1] + l[5]) + (l[2] + l[6]) + (l[3] + l[7]);
+}
+
+PC_HOT static float dot_fq(const float *PC_RESTRICT x, const signed char *PC_RESTRICT y, size_t n)
+{
+    float l[8] = { 0 };
+    size_t k, j;
+
+    for (k = 0; k + 8 <= n; k += 8)
+        for (j = 0; j < 8; j++)
+            l[j] += x[k + j] * (float)y[k + j];
+    for (; k < n; k++)
+        l[0] += x[k] * (float)y[k];
+    return (l[0] + l[4]) + (l[1] + l[5]) + (l[2] + l[6]) + (l[3] + l[7]);
+}
+
 /* Cosine of two entries (rows are unit length): the dot product. */
 static double vec_cos(size_t ea, size_t eb)
 {
-    const float *x = vec_data + ea * vec_dim, *y = vec_data + eb * vec_dim;
-    float acc = 0.0f;
-    size_t k;
-
-    for (k = 0; k < vec_dim; k++)
-        acc += x[k] * y[k];
-    return (double)acc;
+    return (double)dot_f(vec_data + ea * vec_dim, vec_data + eb * vec_dim, vec_dim);
 }
 
 /* ---------- vocabulary lookup ---------- */
@@ -4883,20 +7038,11 @@ static double vec_dot(const VecRef *a, const VecRef *b)
 {
     size_t k;
 
-    if (a->f && b->f) {
-        float acc = 0.0f;
-
-        for (k = 0; k < vec_dim; k++)
-            acc += a->f[k] * b->f[k];
-        return (double)acc;
-    }
+    if (a->f && b->f)
+        return (double)dot_f(a->f, b->f, vec_dim);
     if (a->f || b->f) {
         const VecRef *fr = a->f ? a : b, *qr = a->f ? b : a;
-        float acc = 0.0f;
-
-        for (k = 0; k < vec_dim; k++)
-            acc += fr->f[k] * (float)qr->q[k];
-        return (double)acc * qr->scale;
+        return (double)dot_fq(fr->f, qr->q, vec_dim) * qr->scale;
     }
     {
         long acc = 0;
@@ -4904,6 +7050,83 @@ static double vec_dot(const VecRef *a, const VecRef *b)
         for (k = 0; k < vec_dim; k++)
             acc += (long)a->q[k] * (long)b->q[k];
         return (double)acc * a->scale * b->scale;
+    }
+}
+
+static double topic_cos(unsigned a, unsigned b)
+{
+    VecRef ra, rb;
+
+    return vec_ref(a, &ra) && vec_ref(b, &rb) ? vec_dot(&ra, &rb) : 0.0;
+}
+
+/* Chooses among the senses left the one closest to the rest of the phrase. */
+static void senses_by_topic(Ctrl *c)
+{
+    size_t k, j;
+
+    if (!vec_data || c->n < 2)
+        return;
+    for (k = 0; k < c->n; k++) {
+        unsigned *a = c->alt + k * CURVE_ALT_MAX, id[CURVE_ALT_MAX + 1];
+        double sc[CURVE_ALT_MAX + 1], best = -1.0;
+        size_t n = 0, i, b = 0, m;
+
+        if (!a[0] || !c->eid[k] || c->eid[k] > ENGLISH_WORD_COUNT)
+            continue;
+        id[n++] = c->eid[k];
+        for (i = 0; i < CURVE_ALT_MAX && a[i]; i++)
+            id[n++] = a[i];
+        for (i = 0; i < n; i++) {
+            double t1 = 0.0, t2 = 0.0;
+            int seen = 0;
+
+            for (j = 0; j < c->n; j++) {
+                double v = 0.0;
+                const unsigned *o = c->alt + j * CURVE_ALT_MAX;
+
+                if (j == k || !c->eid[j] || (c->flag[j] & (CURVE_FLAG_FUNCTION | CURVE_FLAG_AUX)) ||
+                    (c->eid[j] <= ENGLISH_WORD_COUNT &&
+                     entry_is_stopword(&english_words[c->eid[j] - 1])))
+                    continue;
+                v = topic_cos(id[i], c->eid[j]);
+                for (m = 0; m < CURVE_ALT_MAX && o[m]; m++) {
+                    double w = 0.9 * topic_cos(id[i], o[m]);
+
+                    if (w > v)
+                        v = w;
+                }
+                seen++;
+                if (v > t1) {
+                    t2 = t1;
+                    t1 = v;
+                } else if (v > t2) {
+                    t2 = v;
+                }
+            }
+            sc[i] = (seen > 1 ? (t1 + 0.5 * t2) / 1.5 : t1) + (i ? 0.0 : CTX_PRIOR);
+            if (sc[i] > best) {
+                best = sc[i];
+                b = i;
+            }
+        }
+        if (best < CTX_MIN)
+            continue;
+        if (b) {                                       /* another sense leads */
+            const BasicWord *w = &english_words[id[b] - 1];
+
+            c->eid[k] = id[b];
+            c->pts[k].x = w->x;
+            c->pts[k].y = w->y;
+            c->dom[k] = word_domain(w);
+            c->kind[k] = word_kind(w);
+            c->pos[k] = w->part_of_speach & (CURVE_POS_NOUN | CURVE_POS_VERB);
+        }
+        for (i = m = 0; i < n; i++)
+            if (i != b && best - sc[i] <= CTX_DROP)
+                a[m++] = id[i];
+        while (m < CURVE_ALT_MAX)
+            a[m++] = 0;
     }
 }
 
@@ -4935,8 +7158,13 @@ static double vocab_sim(const Wd *a, const Wd *b)
 
 static double oppose(const Wd *a, const Wd *b);
 
-/* Similarity in [0,1] of two words. */
-static double word_sim(const Wd *a, const Wd *b)
+/* Similarity in [0,1] of two words, each in the sense given. */
+static int entry_added(unsigned eid)
+{
+    return eid > ADDED_START && eid <= RO_ONLY_START;
+}
+
+static double sense_sim(const Wd *a, const Wd *b)
 {
     /* beyond this distance the kernel is under CURVE_WORD_FLOOR anyway */
     static const double cutoff = CURVE_WORD_SIGMA * 2.31; /* ~ ln(1/0.10) */
@@ -4946,8 +7174,11 @@ static double word_sim(const Wd *a, const Wd *b)
     if (ua || ub) {
         /* a word without a dictionary entry matches by spelling, and by its
          * vocabulary vector when it has one: the better of the two counts */
-        double sv = vocab_sim(a, b);
+        double sv;
 
+        if (a->eid >= NAME_ID && b->eid >= NAME_ID)    /* two names */
+            return a->eid == b->eid && strcmp(a->key, b->key) == 0 ? 1.0 : 0.0;
+        sv = vocab_sim(a, b);
         if (ua && ub && a->key[0] && b->key[0]) {
             size_t p = 0, la = strlen(a->key), lb = strlen(b->key);
             size_t mn = la < lb ? la : lb, mx = la < lb ? lb : la;
@@ -5012,6 +7243,11 @@ static double word_sim(const Wd *a, const Wd *b)
             double cs = vec_cos((size_t)a->eid - 1, (size_t)b->eid - 1);
             double sv;
 
+            /* The entries added later were placed on the chart by their word
+             * vector, wherever there was room: the vectors decide, and the
+             * distance to their other neighbours means nothing. */
+            if (entry_added(a->eid) || entry_added(b->eid))
+                s = 0.0;
             if (a->dom && a->dom == b->dom)
                 cs += CURVE_VEC_DOMAIN_BOOST;     /* same field of use */
             sv = (cs - CURVE_VEC_FLOOR) / (1.0 - CURVE_VEC_FLOOR);
@@ -5046,9 +7282,267 @@ static double word_sim(const Wd *a, const Wd *b)
             for (li = 0; m; li++, m >>= 1)
                 if ((m & 1ULL) && link_pos[li].sim > s)
                     s = link_pos[li].sim;
+            if (a->tp & b->tp) {                  /* courier / mail */
+                double t = topic_sim(a->tp, b->tp);
+
+                s = t > s ? t : s;
+            }
         }
         return s;
     }
+}
+
+/* ---------- words that sound alike ---------- */
+
+#define FIX_MAXCP      32     /* longest word / joined pair considered   */
+
+/* mask: one bit per letter present, for a cheap lower bound of the distance */
+typedef struct { unsigned c[FIX_MAXCP]; int n; unsigned mask; } FixKey;
+
+/* A word of the input or of a candidate list: text and folded key. */
+typedef struct { const char *t; size_t len; FixKey k; } FixWord;
+
+static unsigned fix_mask(const unsigned *c, int n)
+{
+    unsigned m = 0;
+    int i;
+
+    for (i = 0; i < n; i++)
+        m |= 1u << (c[i] & 31u);
+    return m;
+}
+
+/* Distance cannot be lower than this: every letter that one key has and the
+ * other lacks needs its own edit, and no such edit costs less than 0.35. */
+static double fix_bound(const FixKey *a, const FixKey *b)
+{
+    unsigned x = a->mask & ~b->mask, y = b->mask & ~a->mask;
+    int nx = 0, ny = 0;
+
+    for (; x; x &= x - 1)
+        nx++;
+    for (; y; y &= y - 1)
+        ny++;
+    return 0.35 * (nx > ny ? nx : ny);
+}
+
+static void fix_key(const char *t, size_t len, FixKey *k)
+{
+    char f[128];
+    size_t n = len < 60 ? lang_normalize(t, len, f, sizeof f, 1) : 0, i = 0;
+
+    k->n = 0;
+    while (i < n && k->n < FIX_MAXCP) {
+        int l;
+        unsigned cp = utf8_decode(f + i, n - i, &l);
+        i += (size_t)l;
+        if (cp != ' ' && cp != '-' && cp != '\'')
+            k->c[k->n++] = cp;
+    }
+    k->mask = fix_mask(k->c, k->n);
+}
+
+static double fix_sub_slow(unsigned a, unsigned b)
+{
+    static const char *const NEAR[] = { "bp", "dt", "gc", "gk", "ck", "vf",
+                                        "zs", "js", "iy" };
+    static const char *const MID[] = { "bd", "mn", "bv", "pt", "lr", "cq" };
+    size_t i;
+
+    if (a == b)
+        return 0.0;
+    if (a >= 128 || b >= 128)
+        return 1.0;
+    for (i = 0; i < sizeof NEAR / sizeof *NEAR; i++)
+        if (strchr(NEAR[i], (int)a) && strchr(NEAR[i], (int)b))
+            return 0.35;
+    for (i = 0; i < sizeof MID / sizeof *MID; i++)
+        if (strchr(MID[i], (int)a) && strchr(MID[i], (int)b))
+            return 0.5;
+    if (strchr("aeiou", (int)a) && strchr("aeiou", (int)b))
+        return 0.7;
+    return 1.0;
+}
+
+/* fix_sub_slow() of every ASCII pair, filled by fix_dictionary() before the
+ * first distance is computed. */
+static double fix_sub_tab[128][128];
+
+static void fix_sub_build(void)
+{
+    unsigned a, b;
+
+    for (a = 0; a < 128; a++)
+        for (b = 0; b < 128; b++)
+            fix_sub_tab[a][b] = a && b ? fix_sub_slow(a, b)
+                                       : (a == b ? 0.0 : 1.0);
+}
+
+static double fix_sub(unsigned a, unsigned b)
+{
+    if (a < 128 && b < 128)
+        return fix_sub_tab[a][b];
+    return a == b ? 0.0 : 1.0;
+}
+
+/* Weighted Damerau-Levenshtein distance; gives up (returns 1e9) as soon as
+ * the result is certain to exceed `max`. */
+static double fix_dist(const FixKey *a, const FixKey *b, double max)
+{
+    double d[FIX_MAXCP + 1][FIX_MAXCP + 1];
+    double prev_min = 0.0;
+    int i, j;
+
+    if (fix_bound(a, b) > max + 1e-9)
+        return 1e9;
+    for (i = 0; i <= a->n; i++)
+        d[i][0] = i;
+    for (j = 0; j <= b->n; j++)
+        d[0][j] = j;
+    for (i = 1; i <= a->n; i++) {
+        double row_min = i;
+
+        for (j = 1; j <= b->n; j++) {
+            unsigned x = a->c[i - 1], y = b->c[j - 1];
+            double del = i > 1 && x == a->c[i - 2] ? 0.4 : 1.0;
+            double ins = j > 1 && y == b->c[j - 2] ? 0.4 : 1.0;
+            double v = d[i - 1][j - 1] + fix_sub(x, y);
+
+            if (d[i - 1][j] + del < v)
+                v = d[i - 1][j] + del;
+            if (d[i][j - 1] + ins < v)
+                v = d[i][j - 1] + ins;
+            if (i > 1 && j > 1 && x == b->c[j - 2] && y == a->c[i - 2] &&
+                d[i - 2][j - 2] + 0.7 < v)
+                v = d[i - 2][j - 2] + 0.7;
+            d[i][j] = v;
+            if (v < row_min)
+                row_min = v;
+        }
+        /* later rows build on this one or the one before (transposition) */
+        if (row_min > max + 1e-9 && prev_min + 0.7 > max + 1e-9)
+            return 1e9;
+        prev_min = row_min;
+    }
+    return d[a->n][b->n];
+}
+
+/* Speech recognition writes what it heard: "citira contorolui" for "citirea
+ * contorului". A word that is known neither to the dictionary nor to the
+ * vocabulary has no meaning to compare, so it is compared by sound with the
+ * words of the other phrase. With PHRASE_HEARD real words are too ("condor" /
+ * "contor"), under stricter limits and for less credit. */
+#define SND_MIN_LEN   4
+#define SND_RATIO     0.30    /* distance per letter, unknown word          */
+#define SND_SCALE     0.90
+#define SND_RATIO_K   0.17    /* ... a real word that may be misheard       */
+#define SND_SCALE_K   0.70
+
+static void snd_key(const char *key, FixKey *k)
+{
+    FixKey r;
+    int i;
+
+    fix_key(key, strlen(key), &r);
+    k->n = 0;
+    for (i = 0; i < r.n; i++) {
+        unsigned c = r.c[i], nx = i + 1 < r.n ? r.c[i + 1] : 0;
+
+        if (c == 'h' && k->n && strchr("cgpt", (int)(k->c[k->n - 1] & 127))) {
+            if (k->c[k->n - 1] == 'p')                      /* ph, ch, gh, th */
+                k->c[k->n - 1] = 'f';
+            else if (k->c[k->n - 1] == 'c')
+                k->c[k->n - 1] = 'k';
+            continue;
+        }
+        if (c == 'h' && !k->n && nx)                        /* silent, or added */
+            continue;
+        if (c == 'w')
+            c = 'v';
+        else if (c == 'y')
+            c = 'i';
+        if (k->n && k->c[k->n - 1] == c)                    /* doubled letter */
+            continue;
+        k->c[k->n++] = c;
+    }
+    k->mask = fix_mask(k->c, k->n);
+}
+
+/* Similarity by sound, 0 when the two do not sound alike (or should not be
+ * compared that way). Does not depend on the sense of the words. */
+static double sound_sim(const Wd *a, const Wd *b)
+{
+    FixKey ka, kb;
+    int ua = !a->eid && a->dom == DOMAIN_UNKNOWN, ub = !b->eid && b->dom == DOMAIN_UNKNOWN;
+    double lim, d, scale, mx;
+    size_t la, lb;
+
+    if (!ua && !ub && !((a->flag | b->flag) & CURVE_FLAG_HEARD))
+        return 0.0;
+    if (a->fn || b->fn || (a->eid >= NAME_ID && b->eid >= NAME_ID))
+        return 0.0;
+    lim = ua || ub ? SND_RATIO : SND_RATIO_K;
+    scale = ua || ub ? SND_SCALE : SND_SCALE_K;
+    la = strlen(a->key);
+    lb = strlen(b->key);
+    if (la < SND_MIN_LEN || lb < SND_MIN_LEN || la > 2 * lb || lb > 2 * la ||
+        (a->key[0] >= '0' && a->key[0] <= '9') || (b->key[0] >= '0' && b->key[0] <= '9'))
+        return 0.0;
+    snd_key(a->key, &ka);
+    snd_key(b->key, &kb);
+    if (ka.n < SND_MIN_LEN - 1 || kb.n < SND_MIN_LEN - 1)
+        return 0.0;
+    mx = ka.n > kb.n ? ka.n : kb.n;
+    d = fix_dist(&ka, &kb, lim * mx);
+    if (d > lim * mx)
+        return 0.0;
+    return scale * (1.0 - d / mx);
+}
+
+/* Similarity in [0,1] of two words: that of their closest senses. A word with
+ * several meanings (mare = sea / great / big) is read in the one that fits the
+ * other word; a sense that is not the first one counts slightly less. */
+static double word_sim(const Wd *a, const Wd *b)
+{
+    double s = sense_sim(a, b), t = sound_sim(a, b);
+    Wd sa, sb;
+    size_t i, j;
+
+    if (t > s)
+        s = t;
+    if ((!a->alt && !b->alt) || s >= CURVE_ALT_SCALE)
+        return s;
+    for (j = 0; wd_sense(b, j, &sb); j++) {
+        t = CURVE_ALT_SCALE * sense_sim(a, &sb);
+        if (t > s)
+            s = t;
+    }
+    for (i = 0; wd_sense(a, i, &sa); i++) {
+        t = CURVE_ALT_SCALE * sense_sim(&sa, b);
+        if (t > s)
+            s = t;
+        for (j = 0; wd_sense(b, j, &sb); j++) {
+            t = CURVE_ALT_SCALE * sense_sim(&sa, &sb);
+            if (t > s)
+                s = t;
+        }
+    }
+    return s;
+}
+
+/* 1 when two matched words say opposite things: a verb negated on one side
+ * only, or a word carried by an auxiliary with different polarity ("am
+ * internet" / "nu am internet"). */
+static int polarity_clash(const Wd *a, const Wd *b)
+{
+    int d = a->flag ^ b->flag;
+
+    if ((a->flag | b->flag) & CURVE_FLAG_AUX)
+        return 0;                 /* judged on the word they carry */
+    if ((d & CURVE_FLAG_NEG) && a->verb && b->verb)
+        return 1;
+    return ((a->flag & CURVE_FLAG_AUXNEG) && (b->flag & CURVE_FLAG_AUXPOS)) ||
+           ((a->flag & CURVE_FLAG_AUXPOS) && (b->flag & CURVE_FLAG_AUXNEG));
 }
 
 /* How strongly two words sit on opposite poles of the chart, in [0,1].
@@ -5076,6 +7570,7 @@ typedef struct {
     double cov_ab, cov_ba;     /* soft coverage a->b, b->a, in [0,1]     */
     double lcs;                /* soft LCS mass                          */
     double ia, ib;             /* importance mass of each phrase         */
+    int    neg;                /* 1 = a matched verb is negated on one side */
 } Feat;
 
 /* Contradictions inside one slot of the alignment: the words a[ia0..ia1) and
@@ -5123,12 +7618,15 @@ static void slot_contrast(const Wd *a, const double *besta, size_t ia0,
     }
 }
 
-/* Gain of pairing word i of a with word j of b in the soft LCS. */
-static double pair_gain(const Wd *x, const Wd *y, double *s_out, int pattern)
-{
-    double s = word_sim(x, y);
+/* Table of word similarities: that of a[i] and b[j] is s[i * da + j * db]. */
+typedef struct {
+    const double *s;
+    size_t da, db;
+} SimM;
 
-    *s_out = s;
+/* Gain of pairing word i of a with word j of b in the soft LCS. */
+static double pair_gain(const Wd *x, const Wd *y, double s, int pattern)
+{
     if (s <= 0.0)
         return 0.0;
     /* pattern mode: the pattern's own weight bounds the credit, so a heavier
@@ -5136,40 +7634,32 @@ static double pair_gain(const Wd *x, const Wd *y, double *s_out, int pattern)
     return pattern ? s * x->imp : s * sqrt(x->imp * y->imp);
 }
 
-/* Computes the features of the pair (ca, cb); 0 when either curve is not a
- * phrase curve (see extract_words). */
-static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
+/* Computes the features of the word lists a and b; 0 = out of memory. */
+static int features(const Wd *a, size_t na, const Wd *b, size_t nb, SimM m,
+                    Feat *f, int pattern)
 {
-    Wd sa[WD_STACK], sb[WD_STACK], *a = sa, *b = sb;
-    double sdp[(WD_STACK + 1) * (WD_STACK + 1)];
-    double sba[WD_STACK], sbb[WD_STACK];
-    size_t sia[WD_STACK], sib[WD_STACK];
+    double sdp[(WD_STACK / 2 + 1) * (WD_STACK / 2 + 1)];
+    double sba[WD_STACK / 2], sbb[WD_STACK / 2];
+    size_t sia[WD_STACK / 2], sib[WD_STACK / 2];
     double *dp = sdp, *besta = sba, *bestb = sbb;
     size_t *anc_a = sia, *anc_b = sib;
-    size_t na = ca->n_ctrl, nb = cb->n_ctrl, i, j, w, nanc = 0, minn;
+    size_t i, j, w, nanc = 0, minn;
     void *heap = NULL;
-    int ok = 0;
 
-    pc_init();
     minn = na < nb ? na : nb;
     w = nb + 1;
-    if (na > WD_STACK || nb > WD_STACK) {
-        size_t bytes = (na + nb) * sizeof(Wd) +
-                       ((na + 1) * (nb + 1) + na + nb) * sizeof(double) +
+    if (na > WD_STACK / 2 || nb > WD_STACK / 2) {
+        size_t bytes = ((na + 1) * (nb + 1) + na + nb) * sizeof(double) +
                        2 * minn * sizeof(size_t);
         char *p = heap = malloc(bytes);
         if (!p)
             return 0;
-        a = (Wd *)p;            p += na * sizeof(Wd);
-        b = (Wd *)p;            p += nb * sizeof(Wd);
         dp = (double *)p;       p += (na + 1) * (nb + 1) * sizeof(double);
         besta = (double *)p;    p += na * sizeof(double);
         bestb = (double *)p;    p += nb * sizeof(double);
         anc_a = (size_t *)p;    p += minn * sizeof(size_t);
         anc_b = (size_t *)p;
     }
-    if (!extract_words(ca, a) || !extract_words(cb, b))
-        goto done;
 
     for (j = 0; j <= nb; j++)
         dp[j] = 0.0;
@@ -5177,6 +7667,7 @@ static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
         bestb[j] = 0.0;
     f->cov_ab = f->cov_ba = f->ia = f->ib = 0.0;
     f->opp_a = f->opp_b = 0.0;
+    f->neg = 0;
 
     /* one pass: best partner per word (soft coverage) and the soft LCS table
      * (monotone pairing; gain = s * sqrt(imp_i * imp_j)) */
@@ -5187,7 +7678,8 @@ static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
         cur[0] = 0.0;
         f->ia += a[i - 1].imp;
         for (j = 1; j <= nb; j++) {
-            double s, g = pair_gain(&a[i - 1], &b[j - 1], &s, pattern);
+            double s = m.s[(i - 1) * m.da + (j - 1) * m.db];
+            double g = pair_gain(&a[i - 1], &b[j - 1], s, pattern);
             double best = prv[j - 1] + g;
 
             if (s > best_i)
@@ -5216,8 +7708,11 @@ static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
     i = na;
     j = nb;
     while (i > 0 && j > 0) {
-        double s, g = pair_gain(&a[i - 1], &b[j - 1], &s, pattern);
+        double s = m.s[(i - 1) * m.da + (j - 1) * m.db];
+        double g = pair_gain(&a[i - 1], &b[j - 1], s, pattern);
         if (g > 0.0 && dp[i * w + j] == dp[(i - 1) * w + (j - 1)] + g) {
+            if (s >= CURVE_NEG_SIM && polarity_clash(&a[i - 1], &b[j - 1]))
+                f->neg = 1;
             if (s >= CURVE_LEFTOVER_SIM) {
                 anc_a[nanc] = i - 1;
                 anc_b[nanc] = j - 1;
@@ -5241,21 +7736,71 @@ static int features(const Curve *ca, const Curve *cb, Feat *f, int pattern)
         }
         slot_contrast(a, besta, pa, na, b, bestb, pb, nb, f);
     }
-    ok = 1;
-done:
     free(heap);
-    return ok;
+    return 1;
+}
+
+/* The words of two curves and the table of their similarities. */
+typedef struct {
+    Wd     sw[WD_STACK], *a, *b;
+    double ss[WD_STACK * WD_STACK / 4];
+    SimM   m;
+    void  *heap;
+} WdPair;
+
+/* 0 when a curve is not a phrase curve (see extract_words) or out of memory. */
+static int pair_init(WdPair *p, const Curve *ca, const Curve *cb)
+{
+    size_t na = ca->n_ctrl, nb = cb->n_ctrl, i, j;
+    double *s = p->ss;
+
+    p->heap = NULL;
+    p->a = p->sw;
+    if (na + nb > WD_STACK) {
+        p->heap = malloc((na + nb) * sizeof(Wd) + na * nb * sizeof(double));
+        if (!p->heap)
+            return 0;
+        s = p->heap;
+        p->a = (Wd *)(s + na * nb);
+    }
+    p->b = p->a + na;
+    if (!extract_words(ca, p->a) || !extract_words(cb, p->b)) {
+        free(p->heap);
+        p->heap = NULL;
+        return 0;
+    }
+    for (i = 0; i < na; i++)
+        for (j = 0; j < nb; j++)
+            s[i * nb + j] = word_sim(&p->a[i], &p->b[j]);
+    p->m.s = s;
+    p->m.da = nb;
+    p->m.db = 1;
+    return 1;
+}
+
+/* Divisor (>= 1) for the contradicted share `opp` of a phrase. */
+static double contradiction(double opp, const Feat *f)
+{
+    if (f->neg)
+        opp += CURVE_NEG_SHARE;
+    return 1.0 + CURVE_CONTRAST_STRENGTH * (opp < 1.0 ? opp : 1.0);
 }
 
 double curve_similarity(const Curve *a, const Curve *b)
 {
+    WdPair p;
     Feat f;
     double cov, ord;
+    int ok;
 
     if (!a || !b || a->n == 0 || b->n == 0)
         return 0.0;
-    if (!features(a, b, &f, 0))
+    if (!pair_init(&p, a, b))
         return legacy_curve_similarity(a, b);
+    ok = features(p.a, a->n_ctrl, p.b, b->n_ctrl, p.m, &f, 0);
+    free(p.heap);
+    if (!ok)
+        return 0.0;
 
     /* symmetric and mass-weighted (soft Dice): words left unmatched on
      * either side lower the score */
@@ -5263,24 +7808,34 @@ double curve_similarity(const Curve *a, const Curve *b)
     ord = 2.0 * f.lcs / (f.ia + f.ib);
     if (ord > 1.0)
         ord = 1.0;
-    return 0.5 * (cov + ord) /
-           (1.0 + CURVE_CONTRAST_STRENGTH * (f.opp_a + f.opp_b) / (f.ia + f.ib));
+    return 0.5 * (cov + ord) / contradiction((f.opp_a + f.opp_b) / (f.ia + f.ib), &f);
 }
 
-double polyline_similarity(const Curve *a, const Curve *b)
+/* polyline_similarity() on word lists; *div (may be NULL) receives the
+ * divisor that was applied for contradictions, 1.0 = none. */
+static double similarity_wd(const Wd *a, size_t na, const Wd *b, size_t nb,
+                            SimM m, double *div)
 {
     Feat f;
-    const Curve *sh, *lg;
-    double cov, ord, rev, opp;
+    double cov, ord, rev, opp, dv;
 
-    if (!a || !b || a->n == 0 || b->n == 0)
+    if (div)
+        *div = 1.0;
+    if (nb < na) {       /* the phrase with fewer words is the pattern (a on ties) */
+        const Wd *t = a;
+        size_t n = na, d = m.da;
+
+        a = b;
+        b = t;
+        na = nb;
+        nb = n;
+        m.da = m.db;
+        m.db = d;
+    }
+    if (!features(a, na, b, nb, m, &f, na != nb))
         return 0.0;
-    /* the phrase with fewer words is the pattern (a on ties) */
-    if (b->n_ctrl < a->n_ctrl) { sh = b; lg = a; } else { sh = a; lg = b; }
-    if (!features(sh, lg, &f, sh->n_ctrl != lg->n_ctrl))
-        return legacy_polyline_similarity(a, b);
 
-    if (sh->n_ctrl == lg->n_ctrl) {       /* same size: symmetric */
+    if (na == nb) {                       /* same size: symmetric */
         cov = 0.5 * (f.cov_ab + f.cov_ba);
         ord = 2.0 * f.lcs / (f.ia + f.ib);
         rev = cov;
@@ -5293,32 +7848,36 @@ double polyline_similarity(const Curve *a, const Curve *b)
     }
     if (ord > 1.0)
         ord = 1.0;
+    dv = contradiction(opp, &f);
+    if (div)
+        *div = dv;
     return (cov + CURVE_POLY_ORDER * ord + CURVE_POLY_REVERSE * rev) /
-           (1.0 + CURVE_POLY_ORDER + CURVE_POLY_REVERSE) /
-           (1.0 + CURVE_CONTRAST_STRENGTH * opp);
+           (1.0 + CURVE_POLY_ORDER + CURVE_POLY_REVERSE) / dv;
+}
+
+static double polyline_score(const Curve *a, const Curve *b, double *div)
+{
+    WdPair p;
+    double s;
+
+    if (div)
+        *div = 1.0;
+    if (!a || !b || a->n == 0 || b->n == 0)
+        return 0.0;
+    if (!pair_init(&p, a, b))
+        return legacy_polyline_similarity(a, b);
+    s = similarity_wd(p.a, a->n_ctrl, p.b, b->n_ctrl, p.m, div);
+    free(p.heap);
+    return s;
+}
+
+double polyline_similarity(const Curve *a, const Curve *b)
+{
+    return polyline_score(a, b, NULL);
 }
 
 /* ---------- best segment ---------- */
 
-/* A window of c: words [start, start+len) as a Curve that shares c's
- * arrays (no copy, nothing to free). Only for polylines (n == n_ctrl). */
-static Curve curve_view(const Curve *c, size_t start, size_t len)
-{
-    Curve v;
-
-    v.pts  = c->pts + start;
-    v.w    = c->w    ? c->w    + start : NULL;
-    v.dom  = c->dom  ? c->dom  + start : NULL;
-    v.kind = c->kind ? c->kind + start : NULL;
-    v.pos  = c->pos  ? c->pos  + start : NULL;
-    v.eid  = c->eid  ? c->eid  + start : NULL;
-    v.word = c->word ? c->word + start : NULL;
-    v.n = v.n_ctrl = len;
-    return v;
-}
-
-/* Best segment of `src` (lengths minw..maxw, never the whole of src) against
- * `other`. Returns the best raw score (0 when there was no valid segment). */
 /* Function words that may stand at either end of a segment: "nu" (no / not)
  * and "da" (yes) change the meaning of what follows or precedes them. Add
  * more here (folded, lowercase, no diacritics). */
@@ -5339,35 +7898,39 @@ static int is_keep_word(const char *t)
 }
 
 /* A function word that may not start or end a segment. */
-static int is_blocked_edge(const char *t)
+static int is_blocked_edge(const Curve *c, size_t k)
 {
-    return is_function_text(t) && !is_keep_word(t);
+    if (c->flag)
+        return (c->flag[k] & (CURVE_FLAG_FUNCTION | CURVE_FLAG_KEEP)) ==
+               CURVE_FLAG_FUNCTION;
+    return is_function_text(c->word[k]) && !is_keep_word(c->word[k]);
 }
 
-static int window_has_noun_verb(const Curve *src, size_t st, size_t len)
+/* Can the words w[0..len) be a segment? */
+static int window_ok(const Wd *w, size_t len, int need_pos)
 {
     size_t k, cn = 0, cv = 0, cu = 0;   /* nouns, verbs, noun-or-verb words */
 
-    for (k = st; k < st + len; k++) {
-        int fn = src->word && is_function_text(src->word[k]);
-        /* auxiliaries ("am", "sunt", "is") are verbs; function words are
-         * never the noun ("nu" is listed as a noun in the dictionary) */
-        int nn = !fn && (src->pos[k] & CURVE_POS_NOUN) != 0;
-        int vv = (src->pos[k] & CURVE_POS_VERB) != 0;
-
-        cn += nn;
-        cv += vv;
-        cu += (nn || vv);
+    if (w[0].edge || w[len - 1].edge)
+        return 0;                       /* must start and end on content words */
+    if (!need_pos || !POLYSEG_NEED_NOUN_VERB)
+        return 1;
+    for (k = 0; k < len; k++) {
+        cn += w[k].nn != 0;
+        cv += w[k].vv != 0;
+        cu += w[k].nn || w[k].vv;
     }
     /* a noun and a verb that are two different words */
     return cn >= 1 && cv >= 1 && cu >= 2;
 }
 
-static double best_window(const Curve *src, int src_is_a, const Curve *other,
-                          size_t minw, size_t maxw, int need_pos,
-                          size_t *out_st, size_t *out_len)
+/* Best segment of src (lengths minw..maxw, never the whole of it) against
+ * other; m is the table (src, other). Returns the best raw score. */
+static double best_window(const Wd *src, size_t n, const Wd *other, size_t no,
+                          SimM m, int src_is_a, size_t minw, size_t maxw,
+                          int need_pos, size_t *out_st, size_t *out_len)
 {
-    size_t n = src->n_ctrl, len, st;
+    size_t len, st;
     double best = 0.0;
 
     *out_len = 0;
@@ -5375,18 +7938,20 @@ static double best_window(const Curve *src, int src_is_a, const Curve *other,
         if (len == n)
             continue;                 /* the whole text is not a segment */
         for (st = 0; st + len <= n; st++) {
-            Curve win;
+            SimM v = m;
             double s;
 
-            if (src->word &&
-                (is_blocked_edge(src->word[st]) ||
-                 is_blocked_edge(src->word[st + len - 1])))
-                continue;             /* must start and end on content words */
-            if (need_pos && src->pos && !window_has_noun_verb(src, st, len))
-                continue;             /* needs a noun and a verb */
-            win = curve_view(src, st, len);
-            s = src_is_a ? polyline_similarity(&win, other)
-                         : polyline_similarity(other, &win);
+            if (!window_ok(src + st, len, need_pos))
+                continue;
+            v.s = m.s + st * m.da;
+            if (src_is_a) {
+                s = similarity_wd(src + st, len, other, no, v, NULL);
+            } else {
+                size_t t = v.da;
+                v.da = v.db;
+                v.db = t;
+                s = similarity_wd(other, no, src + st, len, v, NULL);
+            }
             /* strictly better, or equal and longer */
             if (s > best + 1e-9 ||
                 (*out_len && s > best - 1e-9 && len > *out_len)) {
@@ -5399,44 +7964,45 @@ static double best_window(const Curve *src, int src_is_a, const Curve *other,
     return best;
 }
 
-double polyline_similarity_ex(const Curve *a, const Curve *b,
-                              double segmentation_threshold,
-                              double *segment_ratio, PolySegment *seg)
+/* polyline_similarity_ex() on word lists. */
+static double similarity_ex_wd(const Wd *a, size_t na, const Wd *b, size_t nb,
+                               SimM m, double segmentation_threshold,
+                               double *segment_ratio, PolySegment *seg)
 {
-    double whole, best = 0.0;
-    size_t na, nb, minn, minw, maxw, st = 0, len = 0, bst = 0, blen = 0;
+    double whole = similarity_wd(a, na, b, nb, m, NULL), best = 0.0;
+    size_t minn, minw, maxw, st = 0, len = 0, bst = 0, blen = 0;
     int best_in_a = 1, need_pos;
 
-    whole = polyline_similarity(a, b);
     if (segment_ratio)
         *segment_ratio = 1.0;
     if (seg) {
         seg->start = 0;
-        seg->len = a ? a->n_ctrl : 0;
+        seg->len = na;
         seg->in_a = 1;
         seg->whole = whole;
     }
-    if (!a || !b || a->n == 0 || b->n == 0 || !(whole < segmentation_threshold))
+    if (!(whole < segmentation_threshold))
         return whole;
-    if (a->n != a->n_ctrl || b->n != b->n_ctrl)   /* splines: no segments */
-        return whole;
-
-    na = a->n_ctrl;
-    nb = b->n_ctrl;
     minn = na < nb ? na : nb;
     maxw = minn < POLYSEG_MAX_WORDS ? minn : POLYSEG_MAX_WORDS;
     minw = minn == 1 ? 1 : POLYSEG_MIN_WORDS;
     if (maxw < minw)
         return whole;
-    need_pos = POLYSEG_NEED_NOUN_VERB && minw >= 2;
+    need_pos = minw >= 2;
 
     /* segments come from the longer text (from both when equal) */
     if (na >= nb) {
-        double s = best_window(a, 1, b, minw, maxw, need_pos, &st, &len);
+        double s = best_window(a, na, b, nb, m, 1, minw, maxw, need_pos, &st, &len);
         if (len && s > best) { best = s; bst = st; blen = len; best_in_a = 1; }
     }
     if (nb >= na) {
-        double s = best_window(b, 0, a, minw, maxw, need_pos, &st, &len);
+        SimM t;
+        double s;
+
+        t.s = m.s;
+        t.da = m.db;
+        t.db = m.da;
+        s = best_window(b, nb, a, na, t, 0, minw, maxw, need_pos, &st, &len);
         if (len && s > best) { best = s; bst = st; blen = len; best_in_a = 0; }
     }
     if (!blen || best < whole + POLYSEG_MIN_GAIN)
@@ -5450,6 +8016,37 @@ double polyline_similarity_ex(const Curve *a, const Curve *b,
         seg->in_a = best_in_a;
     }
     return (1.0 - POLYSEG_WHOLE_BLEND) * best + POLYSEG_WHOLE_BLEND * whole;
+}
+
+double polyline_similarity_ex(const Curve *a, const Curve *b,
+                              double segmentation_threshold,
+                              double *segment_ratio, PolySegment *seg)
+{
+    WdPair p;
+    double s;
+
+    if (segment_ratio)
+        *segment_ratio = 1.0;
+    if (seg) {
+        seg->start = 0;
+        seg->len = a ? a->n_ctrl : 0;
+        seg->in_a = 1;
+        seg->whole = 0.0;
+    }
+    if (!a || !b || a->n == 0 || b->n == 0)
+        return 0.0;
+    if (a->n != a->n_ctrl || b->n != b->n_ctrl)   /* splines: no segments */
+        segmentation_threshold = 0.0;
+    if (!pair_init(&p, a, b)) {
+        s = legacy_polyline_similarity(a, b);
+        if (seg)
+            seg->whole = s;
+        return s;
+    }
+    s = similarity_ex_wd(p.a, a->n_ctrl, p.b, b->n_ctrl, p.m,
+                         segmentation_threshold, segment_ratio, seg);
+    free(p.heap);
+    return s;
 }
 
 /* ---------- best match in a list ---------- */
@@ -5654,7 +8251,6 @@ static void sb_add(SBuf *sb, const char *s)
 
 /* ---------- typo / mishearing correction (see phrase_curve.h) ---------- */
 
-#define FIX_MAXCP      32     /* longest word / joined pair considered   */
 #define FIX_MIN_LEN    4      /* shorter keys are never rewritten        */
 #define FIX_RATIO_CTX  0.30   /* max cost / length, context candidate    */
 #define FIX_RATIO_DICT 0.20   /* max cost / length, dictionary candidate */
@@ -5662,139 +8258,6 @@ static void sb_add(SBuf *sb, const char *s)
 #define FIX_KEEP_SUSPECT 0.35 /* ... a known word absent from context    */
 #define FIX_BOUNDARY   0.10   /* joining or splitting words              */
 #define FIX_DICT_BIAS  0.15   /* context wins over dictionary            */
-
-/* mask: one bit per letter present, for a cheap lower bound of the distance */
-typedef struct { unsigned c[FIX_MAXCP]; int n; unsigned mask; } FixKey;
-
-/* A word of the input or of a candidate list: text and folded key. */
-typedef struct { const char *t; size_t len; FixKey k; } FixWord;
-
-static unsigned fix_mask(const unsigned *c, int n)
-{
-    unsigned m = 0;
-    int i;
-
-    for (i = 0; i < n; i++)
-        m |= 1u << (c[i] & 31u);
-    return m;
-}
-
-/* Distance cannot be lower than this: every letter that one key has and the
- * other lacks needs its own edit, and no such edit costs less than 0.35. */
-static double fix_bound(const FixKey *a, const FixKey *b)
-{
-    unsigned x = a->mask & ~b->mask, y = b->mask & ~a->mask;
-    int nx = 0, ny = 0;
-
-    for (; x; x &= x - 1)
-        nx++;
-    for (; y; y &= y - 1)
-        ny++;
-    return 0.35 * (nx > ny ? nx : ny);
-}
-
-static void fix_key(const char *t, size_t len, FixKey *k)
-{
-    char f[128];
-    size_t n = len < 60 ? lang_normalize(t, len, f, sizeof f, 1) : 0, i = 0;
-
-    k->n = 0;
-    while (i < n && k->n < FIX_MAXCP) {
-        int l;
-        unsigned cp = utf8_decode(f + i, n - i, &l);
-        i += (size_t)l;
-        if (cp != ' ' && cp != '-' && cp != '\'')
-            k->c[k->n++] = cp;
-    }
-    k->mask = fix_mask(k->c, k->n);
-}
-
-static double fix_sub_slow(unsigned a, unsigned b)
-{
-    static const char *const NEAR[] = { "bp", "dt", "gc", "gk", "ck", "vf",
-                                        "zs", "js", "iy" };
-    static const char *const MID[] = { "bd", "mn", "bv", "pt", "lr", "cq" };
-    size_t i;
-
-    if (a == b)
-        return 0.0;
-    if (a >= 128 || b >= 128)
-        return 1.0;
-    for (i = 0; i < sizeof NEAR / sizeof *NEAR; i++)
-        if (strchr(NEAR[i], (int)a) && strchr(NEAR[i], (int)b))
-            return 0.35;
-    for (i = 0; i < sizeof MID / sizeof *MID; i++)
-        if (strchr(MID[i], (int)a) && strchr(MID[i], (int)b))
-            return 0.5;
-    if (strchr("aeiou", (int)a) && strchr("aeiou", (int)b))
-        return 0.7;
-    return 1.0;
-}
-
-/* fix_sub_slow() of every ASCII pair, filled by fix_dictionary() before the
- * first distance is computed. */
-static double fix_sub_tab[128][128];
-static int fix_sub_ready;
-
-static void fix_sub_build(void)
-{
-    unsigned a, b;
-
-    for (a = 0; a < 128; a++)
-        for (b = 0; b < 128; b++)
-            fix_sub_tab[a][b] = a && b ? fix_sub_slow(a, b)
-                                       : (a == b ? 0.0 : 1.0);
-    fix_sub_ready = 1;
-}
-
-static double fix_sub(unsigned a, unsigned b)
-{
-    if (a < 128 && b < 128)
-        return fix_sub_tab[a][b];
-    return a == b ? 0.0 : 1.0;
-}
-
-/* Weighted Damerau-Levenshtein distance; gives up (returns 1e9) as soon as
- * the result is certain to exceed `max`. */
-static double fix_dist(const FixKey *a, const FixKey *b, double max)
-{
-    double d[FIX_MAXCP + 1][FIX_MAXCP + 1];
-    double prev_min = 0.0;
-    int i, j;
-
-    if (fix_bound(a, b) > max + 1e-9)
-        return 1e9;
-    for (i = 0; i <= a->n; i++)
-        d[i][0] = i;
-    for (j = 0; j <= b->n; j++)
-        d[0][j] = j;
-    for (i = 1; i <= a->n; i++) {
-        double row_min = i;
-
-        for (j = 1; j <= b->n; j++) {
-            unsigned x = a->c[i - 1], y = b->c[j - 1];
-            double del = i > 1 && x == a->c[i - 2] ? 0.4 : 1.0;
-            double ins = j > 1 && y == b->c[j - 2] ? 0.4 : 1.0;
-            double v = d[i - 1][j - 1] + fix_sub(x, y);
-
-            if (d[i - 1][j] + del < v)
-                v = d[i - 1][j] + del;
-            if (d[i][j - 1] + ins < v)
-                v = d[i][j - 1] + ins;
-            if (i > 1 && j > 1 && x == b->c[j - 2] && y == a->c[i - 2] &&
-                d[i - 2][j - 2] + 0.7 < v)
-                v = d[i - 2][j - 2] + 0.7;
-            d[i][j] = v;
-            if (v < row_min)
-                row_min = v;
-        }
-        /* later rows build on this one or the one before (transposition) */
-        if (row_min > max + 1e-9 && prev_min + 0.7 > max + 1e-9)
-            return 1e9;
-        prev_min = row_min;
-    }
-    return d[a->n][b->n];
-}
 
 /* Best candidate for key k in list; returns its cost or 1e9. `joined` allows
  * candidates made of two consecutive list words (context phrases). */
@@ -5850,6 +8313,13 @@ static int fix_is_known(Lang L, const char *t, size_t len)
         return 1;                       /* never rewrite these */
     if (vocab_find(t, len))
         return 1;
+    {
+        char key[NAME_KEY];
+        size_t n;
+
+        if (name_key(t, len, key, sizeof key) && name_find(L, key, &n))
+            return 1;
+    }
     return (L == L_EN ? find_word_en(t, len)
                       : find_word_lang(L, t, len, &isnum)) != NULL ||
            compound_number(L, t, len) > 0;
@@ -5866,8 +8336,6 @@ static const FixWord *fix_dictionary(Lang L, size_t *count)
     if (!pc_aload(&fix_dic_ready[L])) {
         pc_lock();
         if (!pc_aload(&fix_dic_ready[L])) {
-            if (!fix_sub_ready)
-                fix_sub_build();
             FixWord *d = malloc(ENGLISH_WORD_COUNT * sizeof *d);
             size_t i, n = 0;
             size_t end = L == L_EN ? RO_ONLY_START : ENGLISH_WORD_COUNT;
@@ -6599,7 +9067,6 @@ static int pd_putc(PdBuf *b, char c)
     return 0;
 }
 
-#ifndef PHRASE_NO_RICH_TEXT   /* only the rich-text extractors use it */
 static int pd_put(PdBuf *b, const char *s, size_t n)
 {
     if (pd_reserve(b, n))
@@ -6609,7 +9076,6 @@ static int pd_put(PdBuf *b, const char *s, size_t n)
     b->p[b->n] = 0;
     return 0;
 }
-#endif
 
 static char *pd_dup(const char *s, size_t n)
 {
@@ -11562,6 +14028,9 @@ typedef struct { size_t off, len; } StTok;
 
 typedef struct { char w[48]; int k; double v; } StFz;
 
+/* The name that starts at a token; len 0 = none, or inside one. */
+typedef struct StName { NameHit h; unsigned char len, in, person, reg; unsigned used; } StName;
+
 typedef struct {
     const char    *text;
     size_t         tlen;
@@ -11573,9 +14042,26 @@ typedef struct {
     unsigned char *have;
     unsigned char *claim;            /* token already used by another key  */
     int            fuzzy;            /* numeral words may be misspelled    */
+    struct StName *nm;               /* names, [n]                         */
     StFz          *fz;               /* numeral spellings to compare with  */
     size_t         nfz;
 } StDoc;
+
+static int st_gap_plain(const StDoc *d, size_t a);
+static unsigned st_name_types(const StDoc *d, size_t i);
+
+static size_t st_tokfold(const StDoc *d, size_t i, char *out, size_t cap);
+static int st_has_digit(const StDoc *d, size_t i);
+static const BasicWord *st_bw(const StDoc *d, size_t i);
+static int st_name_lead(const StDoc *d, size_t i);
+static void st_regions(StDoc *d);
+
+static int dt_type(const char *s, size_t n);
+static int st_mii_ron(const StDoc *d, size_t i);
+static int st_word_quality(const StDoc *d, size_t i);
+static int st_region_word(const StDoc *d, size_t i);
+static int st_name_negated(const StDoc *d, size_t i);
+static size_t st_word_is(const StDoc *d, size_t i, const char *w);
 
 typedef struct { char **v; size_t n, cap; } StList;
 
@@ -11584,12 +14070,17 @@ typedef struct {
     StList  ex;                      /* expressions that select it         */
 } StOpt;
 
-enum { ST_STRING, ST_ENUM, ST_NUMBER, ST_BOOL, ST_ARRAY };
+enum { ST_STRING, ST_ENUM, ST_NUMBER, ST_BOOL, ST_ARRAY, ST_NAME, ST_DATE };
 
 typedef struct {
     char          *label;
+    char          *spoken;           /* key[...]: how to call it, or NULL  */
+    int            had;              /* value given by the caller          */
     StList         cue;              /* the ( ) part of the key            */
     int            type;
+    unsigned       names;            /* "@judet": kinds of names           */
+    int            person;           /* "@nume" 1, surname 2, first names 3 */
+    int            dt;               /* "@data", "@ora": DT_*              */
     StOpt         *opt;
     size_t         nopt;
     int            found;            /* 0 = missing                        */
@@ -11602,13 +14093,14 @@ typedef struct {
 } StKey;
 
 typedef struct { double score; size_t start, len; int ok; } StHit;
-typedef struct { double v; size_t t0, t1; int text; } StNum;
+typedef struct { double v; size_t t0, t1; int text; double mul; } StNum;
 typedef struct { StNum *a; size_t n, cap; } StNums;
 
 typedef struct {
     StDoc *raw;                      /* the text as given                  */
     StDoc *cor;                      /* the text after phrase_correct()    */
     SBuf   words;                    /* " word word ": words already used  */
+    size_t pers[3];                  /* the person found: tokens from, to   */
 } StCtx;
 
 /* ---------- small helpers ---------- */
@@ -11855,6 +14347,7 @@ static void st_key_free(StKey *k)
     size_t i;
 
     free(k->label);
+    free(k->spoken);
     st_list_free(&k->cue);
     for (i = 0; i < k->nopt; i++) {
         free(k->opt[i].val);
@@ -11901,6 +14394,26 @@ static int st_add_options(StKey *k, const char *str)
     return rc;
 }
 
+/* "suma[suma dorita](cat doriti)": cuts the [ ] part out of the key text. */
+static int st_take_spoken(char *t, char **spoken)
+{
+    char *o = strchr(t, '['), *par = strchr(t, '('), *c, *a, *b;
+
+    if (!o || o == t || (par && par < o) || !(c = strchr(o, ']')))
+        return 0;
+    for (a = o + 1; a < c && (*a == ' ' || *a == '\t'); a++)
+        ;
+    for (b = c; b > a && (b[-1] == ' ' || b[-1] == '\t'); b--)
+        ;
+    if (a == b)
+        return 0;
+    *spoken = st_dup(a, (size_t)(b - a));
+    if (!*spoken)
+        return -1;
+    memmove(o, c + 1, strlen(c + 1) + 1);
+    return 0;
+}
+
 /* Tolerant reader: comments, trailing commas, missing commas, "1/0" values
  * and junk between the entries are accepted. */
 static int st_parse_template(const char *json, StKey **keys, size_t *nkeys)
@@ -11944,7 +14457,12 @@ static int st_parse_template(const char *json, StKey **keys, size_t *nkeys)
         if (!ktxt)
             goto fail;
         memset(&key, 0, sizeof key);
-        if (st_parse_item(ktxt, &key.label, &key.cue, 0)) {
+        if (st_take_spoken(ktxt, &key.spoken) ||
+            st_parse_item(ktxt, &key.label, &key.cue, 0) ||
+            /* without ( ) both names are what to listen for */
+            (key.spoken && !key.cue.n &&
+             (st_list_push(&key.cue, st_dup(key.label, strlen(key.label))) ||
+              st_list_push(&key.cue, st_dup(key.spoken, strlen(key.spoken)))))) {
             free(ktxt);
             st_key_free(&key);
             goto fail;
@@ -11962,7 +14480,27 @@ static int st_parse_template(const char *json, StKey **keys, size_t *nkeys)
                 st_key_free(&key);
                 goto fail;
             }
-            if (v[0]) {
+            if (v[0] == '@' && (key.dt = dt_type(v + 1, strlen(v + 1))) != 0) {
+                key.type = ST_DATE;
+            } else if (v[0] == '@') {          /* "@judet", "@oras|@judet" */
+                const char *q2 = v;
+
+                while (*q2 == '@') {
+                    size_t n2 = strcspn(++q2, "|");
+                    int person = 0;
+
+                    key.names |= name_type(q2, n2, &person);
+                    key.person = person ? person : key.person;
+                    q2 += n2 + (q2[n2] == '|');
+                }
+                if (*q2)
+                    key.names = 0;             /* something else in the list */
+                if (key.names)
+                    key.type = key.person ? ST_STRING : ST_NAME;
+                else
+                    key.person = 0;
+            }
+            if (v[0] && !key.names && !key.dt) {
                 key.type = ST_ENUM;
                 if (st_add_options(&key, v)) {
                     free(v);
@@ -12028,6 +14566,223 @@ fail:
     return -1;
 }
 
+/* ---------- values collected before ---------- */
+
+static size_t st_fold_alnum(const char *s, size_t n, char *out, size_t cap);
+
+typedef struct { int kind; char *str; double num; StList list; } StVal;
+enum { SV_NONE, SV_STR, SV_NUM, SV_BOOL, SV_LIST };
+
+/* Reads one JSON value at p; objects are skipped (SV_NONE). Returns the
+ * position after it, NULL when it is broken or out of memory. */
+static const char *st_read_val(const char *p, const char *end, StVal *v)
+{
+    const char *s;
+    size_t n;
+
+    memset(v, 0, sizeof *v);
+    if (p >= end)
+        return NULL;
+    if (*p == '"') {
+        p = st_scan_str(p, end, &s, &n);
+        if (s + n >= end)
+            return NULL;                          /* no closing quote */
+        v->str = st_unescape(s, n);
+        v->kind = SV_STR;
+        return v->str ? p : NULL;
+    }
+    if (*p == '[' || *p == '{') {
+        int depth = 0, list = *p == '[';
+
+        while (p < end) {
+            if (*p == '"') {
+                p = st_scan_str(p, end, &s, &n);
+                if (s + n >= end)
+                    return NULL;
+                if (list && depth == 1 && st_list_push(&v->list, st_unescape(s, n)))
+                    return NULL;
+                continue;
+            }
+            if (*p == '[' || *p == '{')
+                depth++;
+            else if ((*p == ']' || *p == '}') && --depth == 0) {
+                v->kind = list && v->list.n ? SV_LIST : SV_NONE;
+                return p + 1;
+            }
+            p++;
+        }
+        return NULL;
+    }
+    s = p;
+    while (p < end && !strchr(",}] \t\r\n", *p))
+        p++;
+    n = (size_t)(p - s);
+    if (!n)
+        return NULL;
+    if (word_equals(s, n, "true") || word_equals(s, n, "false")) {
+        v->kind = SV_BOOL;
+        v->num = lower(s[0]) == 't';
+    } else if (!word_equals(s, n, "null")) {
+        size_t i = 0;                             /* not strtod(): locale */
+        double x = 0.0, f = 1.0;
+        int neg = s[0] == '-', ex = 0, eneg = 0, dig = 0;
+
+        for (i = (size_t)neg; i < n && is_digit_ch(s[i]); i++, dig = 1)
+            x = x * 10.0 + (s[i] - '0');
+        if (i < n && s[i] == '.')
+            for (i++; i < n && is_digit_ch(s[i]); i++, dig = 1)
+                x += (s[i] - '0') * (f /= 10.0);
+        if (dig && i < n && (s[i] == 'e' || s[i] == 'E')) {
+            i++;
+            if (i < n && (s[i] == '+' || s[i] == '-'))
+                eneg = s[i++] == '-';
+            for (; i < n && is_digit_ch(s[i]); i++)
+                ex = ex < 400 ? ex * 10 + (s[i] - '0') : ex;
+            x *= pow(10.0, eneg ? -ex : ex);
+        }
+        if (!dig || i != n)
+            return NULL;
+        v->kind = SV_NUM;
+        v->num = neg ? -x : x;
+        v->str = st_dup(s, n);                    /* as it was written */
+        if (!v->str)
+            return NULL;
+    }
+    return p;
+}
+
+static void st_val_free(StVal *v)
+{
+    free(v->str);
+    st_list_free(&v->list);
+}
+
+static int st_opt_index(const StKey *k, const char *v)
+{
+    char a[128], b[128];
+    size_t i;
+
+    if (!st_fold_alnum(v, strlen(v), a, sizeof a))
+        return -1;
+    for (i = 0; i < k->nopt; i++)
+        if (strcmp(v, k->opt[i].val) == 0 ||
+            (st_fold_alnum(k->opt[i].val, strlen(k->opt[i].val), b, sizeof b) &&
+             strcmp(a, b) == 0))
+            return (int)i;
+    return -1;
+}
+
+/* Takes over a value when it is one the key can have. */
+static void st_take_known(StKey *k, StVal *v)
+{
+    int i;
+    size_t j;
+
+    if (k->had)
+        return;
+    if (k->type == ST_BOOL) {
+        int one = (v->kind == SV_BOOL || v->kind == SV_NUM) ? v->num == 1.0
+                  : v->kind == SV_STR && (!strcmp(v->str, "1") || !strcmp(v->str, "true"));
+        int zero = (v->kind == SV_BOOL || v->kind == SV_NUM) ? v->num == 0.0
+                   : v->kind == SV_STR && (!strcmp(v->str, "0") || !strcmp(v->str, "false"));
+
+        if (!one && !zero)
+            return;
+        k->rtype = 2;
+        k->rbool = one;
+    } else if (k->type == ST_NAME) {
+        if (v->kind != SV_STR || !v->str[0])
+            return;
+        k->rstr = v->str;
+        v->str = NULL;
+        k->rtype = 0;
+    } else if (k->type == ST_ENUM) {
+        if ((v->kind != SV_STR && v->kind != SV_NUM) || (i = st_opt_index(k, v->str)) < 0)
+            return;
+        k->rstr = st_dup(k->opt[i].val, strlen(k->opt[i].val));
+        k->rtype = 0;
+        if (!k->rstr)
+            return;
+    } else if (k->type == ST_ARRAY) {
+        int any = 0;
+
+        k->rsel = (unsigned char *)calloc(k->nopt + 1, 1);
+        if (!k->rsel)
+            return;
+        for (j = 0; v->kind == SV_LIST && j < v->list.n; j++)
+            if ((i = st_opt_index(k, v->list.v[j])) >= 0)
+                k->rsel[i] = 1, any = 1;
+        if (v->kind == SV_STR && (i = st_opt_index(k, v->str)) >= 0)
+            k->rsel[i] = 1, any = 1;
+        if (!any) {
+            free(k->rsel);
+            k->rsel = NULL;
+            return;
+        }
+        k->rtype = 3;
+    } else if (k->type == ST_NUMBER && v->kind == SV_LIST) {
+        k->list = v->list;                        /* PHRASE_STRUCT_NUM_ARRAY */
+        memset(&v->list, 0, sizeof v->list);
+        k->rtype = 5;
+    } else if ((v->kind == SV_STR && v->str[0]) || v->kind == SV_NUM) {
+        /* the number as it was written; a string key gets a string */
+        k->rtype = v->kind == SV_NUM && k->type == ST_NUMBER ? 6 : 0;
+        k->rstr = v->str;
+        v->str = NULL;
+    } else {
+        return;
+    }
+    k->had = k->found = 1;
+}
+
+/* Fills the keys with the values of `known`, a JSON object: a former result
+ * or any other. Keys the template does not have, empty values and what cannot
+ * be read are ignored. Returns 1 when it names a key of the template, also
+ * with an empty value: then a question has been asked already. */
+static int st_read_known(const char *known, StKey *keys, size_t nk)
+{
+    const char *p, *end;
+    int asked = 0;
+
+    if (!known || !(p = strchr(known, '{')))
+        return 0;
+    end = known + strlen(known);
+    p++;
+    while (p < end && *p != '}') {
+        const char *s;
+        size_t n, k;
+        char *name;
+        StVal v;
+
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+        p = st_scan_str(p, end, &s, &n);
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            p++;
+        if (p >= end || *p != ':')
+            break;
+        for (p++; p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'); p++)
+            ;
+        name = st_unescape(s, n);
+        if (!name)
+            break;
+        p = st_read_val(p, end, &v);
+        for (k = 0; k < nk && p; k++)
+            if (strcmp(keys[k].label, name) == 0) {
+                asked = 1;
+                st_take_known(&keys[k], &v);
+                break;
+            }
+        free(name);
+        st_val_free(&v);
+        if (!p)
+            break;
+    }
+    return asked;
+}
+
 /* ---------- document: tokens, window curves ---------- */
 
 static void st_doc_free(StDoc *d)
@@ -12043,6 +14798,7 @@ static void st_doc_free(StDoc *d)
     free(d->cv);
     free(d->have);
     free(d->claim);
+    free(d->nm);
     free(d->fz);
     free(d->t);
     free(d);
@@ -12067,7 +14823,8 @@ static StDoc *st_doc_new(const char *text, const char *lang)
     d->cv = (Curve *)calloc(n * ST_MAXW + 1, sizeof *d->cv);
     d->have = (unsigned char *)calloc(n * ST_MAXW + 1, 1);
     d->claim = (unsigned char *)calloc(n + 1, 1);
-    if (!d->t || !d->cv || !d->have || !d->claim) {
+    d->nm = (StName *)calloc(n + 1, sizeof *d->nm);
+    if (!d->t || !d->cv || !d->have || !d->claim || !d->nm) {
         st_doc_free(d);
         return NULL;
     }
@@ -12076,7 +14833,87 @@ static StDoc *st_doc_new(const char *text, const char *lang)
         d->t[d->n].len = tl;
         d->n++;
     }
+    {   /* proper names */
+        NameTrk tr;
+        size_t i, k;
+
+        memset(&tr, 0, sizeof tr);
+        for (i = 0; i < d->n; i++) {
+            StName *m = &d->nm[i];
+
+            tok = text + d->t[i].off;
+            m->person = (unsigned char)(tr.person > 0);
+            if (!name_here(d->L, &tr, text, tok, d->t[i].len, end, &m->h))
+                continue;
+            for (k = i; k < d->n && text + d->t[k].off < m->h.end; k++)
+                d->nm[k].in = 1;
+            m->len = (unsigned char)(k - i);
+            i = k - 1;
+        }
+        st_regions(d);
+        for (i = 1; i < d->n; i++)                /* "4 miron": 4000 ron, no name */
+            if (st_mii_ron(d, i))
+                memset(&d->nm[i], 0, sizeof d->nm[i]);
+        for (i = 1; i + 1 < d->n; i++) {          /* "din gal ati" */
+            char f[80], j[NAME_KEY];
+            size_t o = 0, w;
+
+            if (!st_tokfold(d, i - 1, f, sizeof f) ||
+                !(in_list(NAME_PREP[d->L], f) || in_list(NAME_CITY_WORD, f) ||
+                  in_list(NAME_REGION_WORD, f)) || (d->nm[i].in && d->nm[i].len > 1))
+                continue;
+            for (k = i; k < i + 3 && k < d->n; k++) {
+                const NameEnt *e;
+                size_t cnt;
+
+                if ((k > i && !st_gap_plain(d, k - 1)) ||
+                    !(w = lang_normalize(text + d->t[k].off, d->t[k].len, j + o, sizeof j - o, 1)) ||
+                    o + w + 1 >= sizeof j)
+                    break;
+                o += w;
+                j[o] = '\0';
+                if (k == i || o < 6 || !(e = name_find(d->L, j, &cnt)) ||
+                    strcmp(e->key, j) != 0 || !(e->type & (NAME_CITY | NAME_REGION)))
+                    continue;
+                memset(&d->nm[i], 0, (k - i + 1) * sizeof *d->nm);
+                d->nm[i].h.e = e;
+                d->nm[i].h.n = cnt;
+                for (w = 0; w < cnt; w++)
+                    d->nm[i].h.types |= e[w].type;
+                d->nm[i].len = (unsigned char)(k - i + 1);
+                for (w = i; w <= k; w++)
+                    d->nm[w].in = 1;
+                break;
+            }
+        }
+        /* "aura olteanu": the surname tells that this Aura is a person */
+        for (i = 0; i < d->n; i++) {
+            StName *m = &d->nm[i];
+
+            if (m->in || !(st_name_types(d, i) & NAME_FIRST) ||
+                !((i + 1 < d->n && st_gap_plain(d, i) &&
+                   ((st_name_types(d, i + 1) & NAME_LAST) ||
+                    (!d->nm[i + 1].in && d->t[i + 1].len > 3 && !st_has_digit(d, i + 1) &&
+                     !st_bw(d, i + 1) && (i == 0 || st_name_lead(d, i - 1))))) ||
+                  (i > 0 && st_gap_plain(d, i - 1) && (st_name_types(d, i - 1) & NAME_LAST))))
+                continue;
+            tok = text + d->t[i].off;
+            if (name_at(d->L, tok, end, &m->h) && m->h.words == 1)
+                m->len = m->in = 1;
+        }
+    }
     return d;
+}
+
+/* phrase_structurize() judges negation itself (st_negated()): the similarity
+ * must find "nu pot veni" for "pot veni", so its own negation is switched off. */
+static void st_no_polarity(Curve *c)
+{
+    size_t i;
+
+    if (c->flag)
+        for (i = 0; i < c->n_ctrl; i++)
+            c->flag[i] &= (unsigned char)~CURVE_FLAG_POLARITY;
 }
 
 /* Curve of the window of `len` tokens starting at token i, or NULL if empty. */
@@ -12092,6 +14929,7 @@ static Curve *st_win(StDoc *d, size_t i, size_t len)
         memset(&d->cv[k], 0, sizeof d->cv[k]);
         if (tmp) {
             phrase_to_polyline(tmp, &d->cv[k], d->lang, POLY_SKIP_STOPWORDS);
+            st_no_polarity(&d->cv[k]);
             free(tmp);
         }
     }
@@ -12205,6 +15043,8 @@ static int st_known(const StDoc *d, size_t i)
 {
     if (st_has_digit(d, i))
         return 1;
+    if (d->nm[i].in && (!d->nm[i].len || (d->nm[i].h.types & NAME_FIRST)))
+        return 0;                             /* vasile: not a vessel */
     return st_bw(d, i) != NULL ||
            compound_number(d->L, d->text + d->t[i].off, d->t[i].len) > 0;
 }
@@ -12218,15 +15058,15 @@ static int st_is_neg(const StDoc *d, size_t i)
                    "wont", "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
                    "wouldnt", "couldnt", "shouldnt", "havent", "hasnt", NULL },
         /* ro */ { "nu", "nici", "nicio", "niciun", "niciodata", "n", "nam", "nai",
-                   "nau", "nar", NULL },
-        /* fr */ { "ne", "n", "pas", "jamais", "non", "aucun", "aucune", "ni", NULL },
-        /* de */ { "nicht", "kein", "keine", "keinen", "nie", "niemals", "nein", NULL },
-        /* es */ { "no", "nunca", "ni", "ninguno", "ninguna", "nada", NULL },
+                   "nau", "nar", "fara", NULL },
+        /* fr */ { "ne", "n", "pas", "jamais", "non", "aucun", "aucune", "ni", "sans", NULL },
+        /* de */ { "nicht", "ohne", "kein", "keine", "keinen", "nie", "niemals", "nein", NULL },
+        /* es */ { "no", "nunca", "ni", "ninguno", "ninguna", "nada", "sin", NULL },
         /* hu */ { "nem", "nincs", "ne", "soha", "sosem", NULL },
-        /* sv */ { "inte", "aldrig", "ingen", "inget", "nej", NULL },
+        /* sv */ { "inte", "aldrig", "ingen", "inget", "nej", "utan", NULL },
         /* tr */ { "degil", "yok", "hayir", "asla", NULL },
-        /* nl */ { "niet", "geen", "nooit", "nee", NULL },
-        /* pt */ { "nao", "nunca", "nem", "nenhum", "nenhuma", NULL },
+        /* nl */ { "niet", "geen", "nooit", "nee", "zonder", NULL },
+        /* pt */ { "nao", "nunca", "nem", "nenhum", "nenhuma", "sem", NULL },
         /* ar */ { "\xD9\x84\xD8\xA7", "\xD9\x84\xD9\x8A\xD8\xB3", "\xD9\x84\xD9\x85",
                    "\xD9\x84\xD9\x86", NULL }
     };
@@ -12240,6 +15080,9 @@ static int st_is_neg(const StDoc *d, size_t i)
         return 1;                                    /* can't, don't, isn't */
     if (!st_tokfold(d, i, f, sizeof f))
         return 0;
+    if (d->L == L_TR && (in_list(NEG_VERB[L_TR], f) ||
+                         tr_word_negated(f, d->text + d->t[i].off + d->t[i].len)))
+        return 1;                                    /* gelmiyorum */
     for (k = 0; NEG[d->L][k]; k++)
         if (strcmp(f, NEG[d->L][k]) == 0)
             return 1;
@@ -12253,6 +15096,27 @@ static int st_negated(const StDoc *d, size_t start, size_t len)
 {
     size_t j = start, k;
 
+    if (d->L == L_TR) {                    /* the negation follows: "gelmek
+                                              istemiyorum", "mutlu degilim" */
+        size_t after = 5;                  /* as far as the verb, which ends
+                                              the clause */
+        for (j = start; j < start + len + after && j < d->n; j++) {
+            const BasicWord *bw;
+
+            if (j >= start + len && !st_gap_clear(d, j - 1))
+                break;
+            if (st_is_neg(d, j))
+                return 1;
+            bw = find_word_lang(L_TR, d->text + d->t[j].off, d->t[j].len, NULL);
+            if (bw && (bw->part_of_speach & BASIC_WORD_VERB) &&
+                !(bw->part_of_speach & BASIC_WORD_NOUN)) {
+                if (j >= start + len)
+                    break;
+                after = 2;
+            }
+        }
+        return 0;
+    }
     for (k = 0; k < 3 && j > 0; k++) {
         if (!st_gap_clear(d, j - 1))
             break;
@@ -12321,6 +15185,7 @@ static StHit st_find(StDoc *d, const char *expr)
         curve_free(&pat);
         return best;
     }
+    st_no_polarity(&pat);
     lo = et > 1 ? et - 1 : 1;
     hi = et + 2;
     if (hi > ST_MAXW)
@@ -12412,17 +15277,76 @@ static StHit st_find_lit(StDoc *d, const char *val)
 }
 
 /* Best hit among the expressions of an option (and its literal spelling). */
+static int st_is_ad(char c);
+
+/* ">=4000", ">4000", "<1600", "1600-3999": 1 and the limits, else 0 */
+static int st_range(const char *e, double *lo, double *hi)
+{
+    double v[2] = { 0, 0 };
+    int n = 0, op = 0, eq = 0;
+    const char *p = e;
+
+    while (*p == ' ')
+        p++;
+    if (*p == '<' || *p == '>') {
+        op = *p++;
+        if (*p == '=') {
+            eq = 1;
+            p++;
+        }
+    }
+    for (; n < 2; n++) {
+        double f = 1.0;
+        int dig = 0;
+
+        while (*p == ' ')
+            p++;
+        for (; st_is_ad(*p); p++, dig = 1)
+            v[n] = v[n] * 10 + (*p - '0');
+        if (*p == '.')
+            for (p++; st_is_ad(*p); p++)
+                v[n] += (*p - '0') * (f /= 10);
+        if (!dig)
+            return 0;
+        while (*p == ' ')
+            p++;
+        if (op || *p != '-')
+            break;
+        p++;
+    }
+    if (*p || (!op && n != 1))
+        return 0;
+    if (op) {
+        *lo = op == '>' ? v[0] + (eq ? 0.0 : 1e-6) : -1e300;
+        *hi = op == '<' ? v[0] - (eq ? 0.0 : 1e-6) : 1e300;
+    } else {
+        *lo = v[0];
+        *hi = v[1];
+    }
+    return 1;
+}
+
 static StHit st_find_opt(StDoc *d, const StOpt *o)
 {
     StHit best, h;
-    size_t i;
+    size_t i, ranges = 0;
 
     memset(&best, 0, sizeof best);
     for (i = 0; i < o->ex.n; i++) {
+        double lo, hi;
+
+        if (st_range(o->ex.v[i], &lo, &hi)) {
+            ranges++;
+            continue;
+        }
         h = st_find(d, o->ex.v[i]);
+        if (h.ok && st_expr_has_neg(d, o->ex.v[i]) && !st_negated(d, h.start, h.len))
+            continue;                             /* "nu am venit" / "am venit" */
         if (h.ok && (!best.ok || h.score > best.score))
             best = h;
     }
+    if (ranges && ranges == o->ex.n)
+        return best;                              /* only a number selects it */
     h = st_find_lit(d, o->val);
     if (h.ok && h.score >= PHRASE_STRUCT_SPELLING &&
         (!best.ok || h.score > best.score))
@@ -12560,6 +15484,45 @@ static void st_fuzzy_init(StDoc *d)
     }
 }
 
+/* "patru mii ron", heard as "patru mironi" */
+static int st_mii_ron(const StDoc *d, size_t i)
+{
+    char f[64];
+
+    return d->L == L_RO && i > 0 && i < d->n && st_tokfold(d, i, f, sizeof f) &&
+           strncmp(f, "miron", 5) == 0 && strlen(f) <= 6 &&
+           (st_has_digit(d, i - 1) || numeral_value(st_bw(d, i - 1)) > 0);
+}
+
+/* Swedish "tjugotva", Dutch "eenentwintig": 21 .. 99 in one word; 0 = no */
+static int st_tens_word(Lang L, const char *f)
+{
+    static const char *const SV[8] = { "tjugo", "trettio", "fyrtio", "femtio", "sextio",
+                                       "sjuttio", "attio", "nittio" };
+    static const char *const SU[9] = { "ett", "tva", "tre", "fyra", "fem", "sex", "sju",
+                                       "atta", "nio" };
+    static const char *const NL[8] = { "twintig", "dertig", "veertig", "vijftig", "zestig",
+                                       "zeventig", "tachtig", "negentig" };
+    static const char *const NU[9] = { "een", "twee", "drie", "vier", "vijf", "zes", "zeven",
+                                       "acht", "negen" };
+    size_t n = strlen(f), t, u;
+
+    if (L != L_SV && L != L_NL)
+        return 0;
+    for (t = 0; t < 8; t++)
+        for (u = 0; u < 9; u++) {
+            char b[32];
+
+            if (L == L_SV)
+                snprintf(b, sizeof b, "%s%s", SV[t], SU[u]);
+            else
+                snprintf(b, sizeof b, "%sen%s", NU[u], NL[t]);
+            if (strlen(b) == n && strcmp(b, f) == 0)
+                return (int)((t + 2) * 10 + u + 1);
+        }
+    return 0;
+}
+
 static int st_numword(const StDoc *d, size_t i, double *val)
 {
     char f[64];
@@ -12569,11 +15532,24 @@ static int st_numword(const StDoc *d, size_t i, double *val)
 
     if (st_has_digit(d, i) || !st_tokfold(d, i, f, sizeof f))
         return NW_NONE;
+    if (st_mii_ron(d, i)) {
+        *val = 1000;
+        return NW_BIG;
+    }
     for (k = 0; k < sizeof ST_NW / sizeof *ST_NW; k++)
         if (strcmp(f, ST_NW[k].w) == 0) {
             *val = ST_NW[k].v;
             return ST_NW[k].k;
         }
+    if (d->L == L_RO && i > 0 && strcmp(f, "doua") == 0 && st_word_is(d, i - 1, "a"))
+        return NW_NONE;                              /* "a doua": second */
+    v = st_tens_word(d->L, f);
+    if (d->L == L_PT && strcmp(f, "duas") == 0)
+        v = 2;
+    if (v > 0) {
+        *val = v;
+        return NW_UNIT;
+    }
     bw = st_bw(d, i);
     v = numeral_value(bw);
     if (v >= 0) {
@@ -12604,7 +15580,7 @@ static int st_numword(const StDoc *d, size_t i, double *val)
                 bi = k;
             }
         }
-        if (best >= (known ? 0.75 : 0.66)) {
+        if (best >= (known ? 0.80 : 0.66)) {
             *val = d->fz[bi].v;
             return d->fz[bi].k;
         }
@@ -12627,6 +15603,7 @@ static int st_nums_push(StNums *l, double v, size_t t0, size_t t1, int text)
     l->a[l->n].t0 = t0;
     l->a[l->n].t1 = t1;
     l->a[l->n].text = text;
+    l->a[l->n].mul = 1;
     l->n++;
     return 0;
 }
@@ -12651,6 +15628,29 @@ static size_t st_tok_at(const StDoc *d, size_t off)
         if (d->t[i].off + d->t[i].len > off)
             return i;
     return d->n;
+}
+
+static size_t st_word_is(const StDoc *d, size_t i, const char *w)
+{
+    return d->L == L_RO && i < d->n && d->t[i].len == strlen(w) &&
+           word_equals(d->text + d->t[i].off, d->t[i].len, w);
+}
+
+/* "mii", "milioane"; "mi" too when "de" follows ("o mi de lei") */
+static int st_big(const StDoc *d, size_t i, double *mv)
+{
+    if ((st_word_is(d, i, "mi") && st_word_is(d, i + 1, "de")) || st_mii_ron(d, i)) {
+        *mv = 1000;
+        return 1;
+    }
+    if (i < d->n && st_numword(d, i, mv) == NW_BIG)
+        return 1;
+    if (st_word_is(d, i, "milioni") || st_word_is(d, i, "miloane") || st_word_is(d, i, "milione")) {
+        *mv = 1e6;
+        return 1;
+    }
+    *mv = 0;
+    return 0;
 }
 
 /* 12345, 12 345, 12.345, 1,234.5, 2,5, 10k, 10 mii, 5 milioane */
@@ -12726,14 +15726,31 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used,
             size_t m = t1 + 1;
             double mv = 0;
 
-            if (m < d->n && d->t[m].off >= j && d->t[m].off - j <= 2 &&
-                st_numword(d, m, &mv) == NW_BIG) {
-                val *= mv;
-                t1 = m;
-                txt = 1;
+            if (m < d->n && d->t[m].off >= j && d->t[m].off - j <= 2) {
+                size_t de = st_word_is(d, m, "de");       /* "35 de mii" */
+
+                if (st_big(d, m + de, &mv)) {
+                    val *= mv;
+                    t1 = m + de;
+                    txt = 1;
+                }
+            }
+            if (val < 1e15) {                        /* else: noise */
+                st_nums_push(out, val, t0, t1, txt);
+                if (mv > 0 && out->n)
+                    out->a[out->n - 1].mul = mv;
+                if (mv > 0 && out->n > 1 && val >= 2 * mv) {   /* "3-4 mii" */
+                    StNum *b = &out->a[out->n - 2];
+                    size_t g = d->t[b->t1].off + d->t[b->t1].len;
+
+                    if (b->mul == 1 && b->v < val / mv && b->t1 + 1 == t0 &&
+                        g < n && s[g] == '-') {
+                        b->v *= mv;
+                        b->text = 1;
+                    }
+                }
             }
         }
-        st_nums_push(out, val, t0, t1, txt);
         {
             size_t t;
 
@@ -12742,6 +15759,18 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used,
         }
         i = j;
     }
+}
+
+/* "one", not an article: "twenty one", not "douazeci si un sfert" */
+static int st_one_word(const StDoc *d, size_t i)
+{
+    static const char *const ONE[] = { "one", "unu", "un", "una", "uno", "une", "um", "uma",
+                                       "bir", "egy", "ett", "een", NULL };
+    static const char *const QUARTER[] = { "sfert", "quart", "cuarto", "quarto", NULL };
+    char f[64];
+
+    return st_tokfold(d, i, f, sizeof f) && in_list(ONE, f) &&
+           !(i + 1 < d->n && st_tokfold(d, i + 1, f, sizeof f) && in_list(QUARTER, f));
 }
 
 /* A run of written-out numeral words starting at token i. Returns the number
@@ -12758,10 +15787,19 @@ static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *us
         if (used[j])
             break;
         k = st_numword(d, j, &v);
+        if (have && k != NW_BIG && st_word_is(d, j, "de") && st_big(d, j + 1, &v2) &&
+            st_gap_clear(d, j)) {
+            j++;                                  /* "douazeci de mii" */
+            k = NW_BIG;
+            v = v2;
+        } else if (k != NW_BIG && st_big(d, j, &v2)) {
+            k = NW_BIG;
+            v = v2;
+        }
         if (k == NW_UNIT) {
             double low = fmod(cur, 100.0);
 
-            if (!(cur == 0 || low == 0 || (low >= 20 && fmod(low, 10.0) == 0 && v < 10)))
+            if (!(cur == 0 || low == 0 || (low >= (d->L == L_TR ? 10 : 20) && fmod(low, 10.0) == 0 && v < 10)))
                 break;
             cur += v;
             have = 1;
@@ -12779,15 +15817,19 @@ static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *us
             cur = 0;
             have = 1;
             last = j;
+        } else if (k == NW_ONE && cur > 0 && st_one_word(d, j) && fmod(cur, 10.0) == 0 &&
+                   fmod(cur, 100.0) >= (d->L == L_TR ? 10 : 20)) {
+            cur += 1;                             /* "twenty one", "on bir" */
+            last = j;
         } else if (k == NW_ONE) {
             if (cur != 0 || j + 1 >= d->n || !st_gap_clear(d, j))
                 break;
             k2 = st_numword(d, j + 1, &v2);
-            if (k2 != NW_HUNDRED && k2 != NW_BIG)
+            if (k2 != NW_HUNDRED && k2 != NW_BIG && !st_big(d, j + 1, &v2))
                 break;
             cur = 1;
         } else if (k == NW_CONN) {
-            if (j + 1 >= d->n || !st_gap_clear(d, j))
+            if (j == i || j + 1 >= d->n || !st_gap_clear(d, j))
                 break;
             k2 = st_numword(d, j + 1, &v2);
             if (k2 != NW_UNIT && k2 != NW_HUNDRED && k2 != NW_BIG && k2 != NW_ONE)
@@ -12825,53 +15867,158 @@ static int st_find_numbers(const StDoc *d, StNums *out, int listmode)
             out->a[b] = out->a[b - 1];
         out->a[b] = x;
     }
+    for (a = 0; d->L == L_RO && a + 1 < out->n; a++) {     /* "intre sapte si opt mii" */
+        StNum *x = &out->a[a], *y = &out->a[a + 1];
+
+        if (x->t0 > 0 && (st_word_is(d, x->t0 - 1, "intre") || st_word_is(d, x->t0 - 1, "\xC3\xAEntre")) &&
+            y->t0 == x->t1 + 2 && x->v < 1000 && y->v >= 1000 && y->v <= 999000 &&
+            fmod(y->v, 1000.0) == 0 && x->v < y->v / 1000) {
+            x->v *= 1000;
+            x->text = 1;
+        }
+    }
     free(used);
     return 0;
 }
 
-/* The number that answers the key: the nearest one after the cue (then before
- * it); without a usable cue, the only number that no other key used. */
-static const StNum *st_pick_number(const StCtx *c, const StDoc *d,
-                                   const StNums *nums, const StHit *cue)
+static const char *const ST_MONEY[] = { "lei", "leu", "ron", "roni", "euro", "eur", "dolari",
+    "usd", "dollars", "pounds", "gbp", "forint", "ft", "kronor", "kr", "lira", "tl", "francs",
+    "pesos", "reais", "\xD8\xAC\xD9\x86\xD9\x8A\xD9\x87", "\xD8\xB1\xD9\x8A\xD8\xA7\xD9\x84", NULL };
+
+/* 2 = an amount of money, 0 = the number of something else ("sector 5",
+ * "strada ... numarul 39", "5 ani"), 1 = cannot be told. */
+static int st_num_kind(const StDoc *d, const StNum *x)
 {
-    const StNum *best = NULL, *only = NULL;
+    static const char *const BEFORE[] = { "sector", "sectorul", "sectoru", "numarul", "numar",
+        "nr", "strada", "bloc", "blocul", "bl", "scara", "etaj", "etajul", "apartament",
+        "apartamentul", "ap", "kilometrul", "clasa", "number", "floor", "street", "room",
+        "apartment", "nummer", "numero", "etage", "rue", "piso", "calle", "szam", "nummer",
+        "huisnummer", "andar", NULL };
+    static const char *const AFTER[] = { "ani", "an", "luni", "luna", "zile", "zi", "saptamani",
+        "ore", "minute", "copii", "persoane", "years", "year", "months", "month", "days", "day",
+        "weeks", "hours", "minutes", "children", "people", "jahre", "monate", "tage", "ans",
+        "mois", "jours", "anos", "meses", "dias", "ev", "honap", "nap", "ar", "manader", "dagar",
+        "yil", "ay", "gun", "jaar", "maanden", "dagen", "kinder", "mbps", "ian", "ianuarie",
+        "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "august", "septembrie",
+        "octombrie", "noiembrie", "decembrie", NULL };
+    char f[80];
+    size_t a = x->t1 + 1;
+
+    a += st_word_is(d, a, "de");
+    if (a < d->n && st_tokfold(d, a, f, sizeof f)) {
+        if (in_list(ST_MONEY, f))
+            return 2;
+        if (in_list(AFTER, f) && x->v < 200)      /* "1600 de ani": misheard */
+            return 0;
+        if (x->v < 20 && x->t1 + 1 == a && !is_function_text(f) && !in_list(FN_LANG[d->L], f)) {
+            const BasicWord *bw = st_bw(d, a);    /* "trei credite" */
+
+            if (bw && (bw->part_of_speach & BASIC_WORD_NOUN) && st_word_quality(d, a) == 2 &&
+                !(bw->part_of_speach & BASIC_WORD_VERB) && !entry_is_stopword(bw) &&
+                numeral_value(bw) < 0 && !d->nm[a].in && !st_region_word(d, a))
+                return 0;
+        }
+    }
+    if (x->t0 > 0 && st_tokfold(d, x->t0 - 1, f, sizeof f) && in_list(BEFORE, f))
+        return 0;
+    return 1;
+}
+
+/* 1 when the key asks for money: "suma", "credit(cat doriti)" */
+static int st_key_money(const StKey *k)
+{
+    static const char *const W[] = { "sum", "lei", "credit", "bani", "pret", "plat", "amount",
+        "money", "price", "betrag", "importe", "montant", "salari", "venit", "income", "valoare",
+        "buget", "factur", "rata", "osszeg", "belopp", "tutar", "bedrag", "valor", "preis", NULL };
+    size_t i, w;
+    char f[128];
+
+    for (i = 0; i < k->cue.n + 2; i++) {
+        const char *t = i == 0 ? k->label : i == 1 ? k->spoken : k->cue.v[i - 2];
+
+        if (!t || strlen(t) >= 100 || !lang_normalize(t, strlen(t), f, sizeof f, 1))
+            continue;
+        for (w = 0; W[w]; w++)
+            if (strstr(f, W[w]))
+                return 1;
+    }
+    return 0;
+}
+
+/* The number that answers the key: the nearest one after the cue (then before
+ * it); without a usable cue, the only number that no other key used. `alone`:
+ * it is the one number that was asked for, so one of several is taken as well.
+ * A key that asks for money leaves "sector 5" and "39 de ani" alone. */
+static const StNum *st_pick_number(const StCtx *c, const StDoc *d,
+                                   const StNums *nums, const StHit *cue,
+                                   const StKey *key, int alone)
+{
+    const StNum *best = NULL, *only = NULL, *money = NULL;
     size_t i, cand = 0, bd = (size_t)-1;
+    int amount = st_key_money(key), same = 1, pass;
 
     for (i = 0; i < nums->n; i++) {
         const StNum *x = &nums->a[i];
+        int k;
 
-        if (st_tok_claimed(c, d, x->t0))
+        if (st_tok_claimed(c, d, x->t0) || (!(k = st_num_kind(d, x)) && amount))
             continue;
         cand++;
-        only = x;
-        if (cue->ok) {
-            size_t ce = cue->start + cue->len, dist;
-
-            if (x->t0 >= cue->start) {
-                dist = x->t0 >= ce ? x->t0 - ce : 0;
-                if (dist <= PHRASE_STRUCT_NEAR && dist < bd) {
-                    bd = dist;
-                    best = x;
-                }
-            }
-        }
+        if (!only)
+            only = x;
+        else if (only->v != x->v)
+            same = 0;
+        if (k == 2 && !money)
+            money = x;
     }
-    if (!best && cue->ok) {                        /* the number before the cue */
-        bd = (size_t)-1;
+    for (i = nums->n; alone && cand > 1 && i-- > 0;) {     /* "2 000, pardon, 3 000" */
+        const StNum *x = &nums->a[i];
+        size_t k;
+
+        if (!st_tok_claimed(c, d, x->t0) && (!amount || st_num_kind(d, x)))
+            for (k = 1; k <= 3 && k <= x->t0; k++)
+                if (st_word_is(d, x->t0 - k, "pardon") || st_word_is(d, x->t0 - k, "scuze"))
+                    return x;
+    }
+    for (pass = 0; pass < 2 && cue->ok && !best &&
+                   (!alone || cue->score >= PHRASE_STRUCT_FLAG_THRESHOLD); pass++)
         for (i = 0; i < nums->n; i++) {
             const StNum *x = &nums->a[i];
+            size_t ce = cue->start + cue->len, dist;
 
-            if (st_tok_claimed(c, d, x->t0) || x->t1 >= cue->start)
+            if (st_tok_claimed(c, d, x->t0) || (amount && !st_num_kind(d, x)))
                 continue;
-            if (cue->start - x->t1 - 1 <= PHRASE_STRUCT_NEAR && cue->start - x->t1 < bd) {
-                bd = cue->start - x->t1;
+            if (pass == 0) {
+                if (x->t0 < cue->start)
+                    continue;
+                dist = x->t0 >= ce ? x->t0 - ce : 0;
+            } else {                               /* the number before the cue */
+                if (x->t1 >= cue->start)
+                    continue;
+                dist = cue->start - x->t1 - 1;
+            }
+            if (dist <= PHRASE_STRUCT_NEAR && dist < bd) {
+                bd = dist;
                 best = x;
             }
         }
-    }
     if (best)
         return best;
-    return cand == 1 ? only : NULL;
+    if (cand == 1 || (cand && same))
+        return only;
+    if (alone && amount && cand > 1) {
+        const StNum *big = NULL;
+
+        for (i = nums->n; i-- > 0;) {
+            const StNum *x = &nums->a[i];
+
+            if (!st_tok_claimed(c, d, x->t0) && st_num_kind(d, x) && x->v >= 100)
+                big = x;
+        }
+        if (big && (!only || only->v < 100) && !money)
+            return big;                           /* not the "5" of "vreo 5-6 sume" */
+    }
+    return alone || (amount && money) ? (money ? money : only) : NULL;
 }
 
 /* ---------- free strings (names, ...) ---------- */
@@ -12931,17 +16078,38 @@ static int st_pick_string(const StCtx *c, const StDoc *d, const StHit *cue,
     return 0;
 }
 
+/* A known noun that may belong to a name; not a verb form such as "cheama",
+ * which is linked to "call" (a noun as well, in English). */
+static int st_name_noun(const StDoc *d, size_t i)
+{
+    const BasicWord *bw = st_bw(d, i);
+    char f[80];
+
+    if (!bw || !(bw->part_of_speach & BASIC_WORD_NOUN))
+        return 0;
+    return !((bw->part_of_speach & BASIC_WORD_VERB) && st_tokfold(d, i, f, sizeof f) &&
+             alias_find(d->L, f, strlen(f)) == bw);
+}
+
 /* Speculation (PHRASE_STRUCT_SPECULATE): the first run of words that nothing
  * else explains -- words that are not in the dictionary, or capitalised words
  * inside a sentence -- and that no other key used. "vasile ion si vreau un
  * credit": a name, as "constanta" is already taken by the list of counties. */
-static int st_pick_unknown(const StCtx *c, const StDoc *d, size_t *vs, size_t *vl)
+static int st_place(const StDoc *d, size_t i)
+{
+    while (i > 0 && d->nm[i].in && !d->nm[i].len)
+        i--;
+    return d->nm[i].len && !(d->nm[i].h.types & NAME_FIRST);
+}
+
+static int st_pick_unknown_(const StCtx *c, const StDoc *d, int places,
+                            size_t *vs, size_t *vl)
 {
     size_t i = 0;
 
     while (i < d->n) {
         size_t e = i + 1;
-        int ok = d->t[i].len >= 2 && !st_has_digit(d, i) && !st_tok_claimed(c, d, i) &&
+        int ok = (places || !st_place(d, i)) && d->t[i].len >= 2 && !st_has_digit(d, i) && !st_tok_claimed(c, d, i) &&
                  (!st_known(d, i) ||
                   (st_cap(d, i) && i > 0 && st_gap_sentence(d, i - 1)));
 
@@ -12951,20 +16119,18 @@ static int st_pick_unknown(const StCtx *c, const StDoc *d, size_t *vs, size_t *v
         }
         while (e < d->n && e - i < 5 && st_gap_plain(d, e - 1) &&
                d->t[e].len >= 2 && !st_has_digit(d, e) && !st_tok_claimed(c, d, e) &&
+               (places || !st_place(d, e)) &&
                (!st_known(d, e) || (st_cap(d, e) && st_gap_sentence(d, e - 1))))
             e++;
         {   /* a known noun right next to unknown words is part of the name:
              * "vasile" (= vessels) in "vasile ion" */
             size_t s0 = i;
-            const BasicWord *bw;
 
             if (s0 > 0 && st_gap_plain(d, s0 - 1) && !st_tok_claimed(c, d, s0 - 1) &&
-                d->t[s0 - 1].len >= 2 && (bw = st_bw(d, s0 - 1)) != NULL &&
-                (bw->part_of_speach & BASIC_WORD_NOUN) && !st_has_digit(d, s0 - 1))
+                d->t[s0 - 1].len >= 2 && st_name_noun(d, s0 - 1) && !st_has_digit(d, s0 - 1))
                 s0--;
             if (e < d->n && st_gap_plain(d, e - 1) && !st_tok_claimed(c, d, e) &&
-                d->t[e].len >= 2 && (bw = st_bw(d, e)) != NULL &&
-                (bw->part_of_speach & BASIC_WORD_NOUN) && !st_has_digit(d, e))
+                d->t[e].len >= 2 && st_name_noun(d, e) && !st_has_digit(d, e))
                 e++;
             *vs = s0;
             *vl = e - s0;
@@ -12972,6 +16138,12 @@ static int st_pick_unknown(const StCtx *c, const StDoc *d, size_t *vs, size_t *v
         return 1;
     }
     return 0;
+}
+
+/* "maria popescu iasi": the town is no part of the name */
+static int st_pick_unknown(const StCtx *c, const StDoc *d, size_t *vs, size_t *vl)
+{
+    return st_pick_unknown_(c, d, 0, vs, vl) || st_pick_unknown_(c, d, 1, vs, vl);
 }
 
 /* ---------- output ---------- */
@@ -13066,8 +16238,2300 @@ static size_t st_dist(const StHit *a, const StHit *b)
     return 0;
 }
 
-char *phrase_structurize_ex(const char *json, const char *text, const char *lang,
-                            int flags)
+/* "please_clarify": asks for the missing fields in language L. Each sentence:
+ * before one field, after one field, before several, after several, "and". */
+static void st_clarify(SBuf *sb, Lang L, const StKey *keys, size_t nk)
+{
+    static const char *const ASK[L_COUNT][5] = {
+        { "Please specify ", "!", "Please specify ", "!", " and " },
+        { "V\xC4\x83 rug\xC4\x83m s\xC4\x83 specifica\xC8\x9Bi ", "!",
+          "V\xC4\x83 rug\xC4\x83m s\xC4\x83 specifica\xC8\x9Bi ", "!", " \xC8\x99i " },
+        { "Veuillez pr\xC3\xA9" "ciser ", " !", "Veuillez pr\xC3\xA9" "ciser ", " !", " et " },
+        { "Bitte geben Sie ", " an!", "Bitte geben Sie ", " an!", " und " },
+        { "\xC2\xA1Por favor, especifique ", "!", "\xC2\xA1Por favor, especifique ", "!", " y " },
+        { "K\xC3\xA9rj\xC3\xBCk, adja meg a k\xC3\xB6vetkez\xC5\x91t: ", "!",
+          "K\xC3\xA9rj\xC3\xBCk, adja meg a k\xC3\xB6vetkez\xC5\x91ket: ", "!", " \xC3\xA9s " },
+        { "V\xC3\xA4nligen ange ", "!", "V\xC3\xA4nligen ange ", "!", " och " },
+        { "L\xC3\xBCtfen ", " bilgisini belirtin!", "L\xC3\xBCtfen ", " bilgilerini belirtin!", " ve " },
+        { "Gelieve ", " op te geven!", "Gelieve ", " op te geven!", " en " },
+        { "Por favor, especifique ", "!", "Por favor, especifique ", "!", " e " },
+        { "\xD9\x8A\xD8\xB1\xD8\xAC\xD9\x89 \xD8\xAA\xD8\xAD\xD8\xAF\xD9\x8A\xD8\xAF ", "!",
+          "\xD9\x8A\xD8\xB1\xD8\xAC\xD9\x89 \xD8\xAA\xD8\xAD\xD8\xAF\xD9\x8A\xD8\xAF ", "!", " \xD9\x88" }
+    };
+    SBuf t;
+    size_t k, n = 0, i = 0;
+    int many;
+
+    memset(&t, 0, sizeof t);
+    for (k = 0; k < nk; k++)
+        n += !keys[k].found && (keys[k].spoken || keys[k].label[0]);
+    if (!n)
+        return;
+    many = n > 1;
+    sb_add(&t, ASK[L][many ? 2 : 0]);
+    for (k = 0; k < nk; k++) {
+        const char *w = keys[k].spoken ? keys[k].spoken : keys[k].label;
+        int us = !keys[k].spoken;
+
+        if (keys[k].found || !w[0])
+            continue;
+        if (i) {
+            const char *h = w + (w[0] == 'h' || w[0] == 'H');
+
+            if (i + 1 < n)
+                sb_add(&t, L == L_AR ? "\xD8\x8C " : ", ");
+            else if (L == L_ES && (h[0] == 'i' || h[0] == 'I') &&     /* e internet, */
+                     !(h[1] && strchr("aeo", h[1])))                  /* y hielo     */
+                sb_add(&t, " e ");
+            else
+                sb_add(&t, ASK[L][4]);
+        }
+        for (; *w; w++) {                              /* adresa_strada */
+            char one[2];
+
+            one[0] = us && *w == '_' ? ' ' : *w;
+            one[1] = 0;
+            sb_add(&t, one);
+        }
+        i++;
+    }
+    sb_add(&t, ASK[L][many ? 3 : 1]);
+    if (t.err) {
+        sb->err = 1;
+    } else {
+        sb_add(sb, ",\n\t\"please_clarify\": ");
+        st_out_str(sb, t.p);
+    }
+    free(t.p);
+}
+
+/* ---------- proper names ---------- */
+
+static size_t st_put_cp(unsigned cp, char *o)
+{
+    return (size_t)utf8_encode(cp, o);
+}
+
+/* A word of a person's name, with a capital: "popescu" -> "Popescu". */
+static void st_add_cap(SBuf *sb, Lang L, const char *w, size_t len)
+{
+    int l;
+    unsigned cp = utf8_decode(w, len, &l);
+    char b[8];
+    size_t n;
+
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7))
+        cp = L == L_TR && cp == 'i' ? 0x130 : cp - 32;
+    else if (cp == 0x131)
+        cp = 'I';
+    else if ((cp > 0x100 && cp < 0x138 && (cp & 1)) || (cp > 0x14A && cp < 0x178 && (cp & 1)) ||
+             (cp > 0x218 && cp < 0x21C && (cp & 1)) ||
+             (cp > 0x139 && cp < 0x149 && !(cp & 1)) || (cp > 0x179 && cp < 0x17F && !(cp & 1)))
+        cp--;
+    n = st_put_cp(cp, b);
+    st_sb_put(sb, b, n);
+    st_sb_put(sb, w + l, len - (size_t)l);
+}
+
+/* 1 for what stands in front of a name: "buna ziua sunt ..." */
+static int st_name_lead(const StDoc *d, size_t i)
+{
+    static const char *const LEAD[] = { "hello", "hi", "good", "daytime", "day", "evening",
+                                        "morning", "be", "am", "is", "are", "yes", "here", NULL };
+    const BasicWord *bw = st_bw(d, i);
+    char f[80];
+
+    return (bw && in_list(LEAD, bw->word)) ||
+           (st_tokfold(d, i, f, sizeof f) && (in_list(NAME_PERSON_WORD, f) ||
+                                              strcmp(f, "ziua") == 0 || strcmp(f, "alo") == 0));
+}
+
+static unsigned st_name_types(const StDoc *d, size_t i)
+{
+    char k[NAME_KEY];
+    size_t n = 0, j;
+    unsigned t = 0;
+    const NameEnt *e = NULL;
+
+    if (name_key(d->text + d->t[i].off, d->t[i].len, k, sizeof k)) {
+        j = name_lower(d->L, k);
+        for (; j < name_n && name_cmp(d->L, k, &name_v[j]) == 0; j++, n++)
+            t |= name_v[j].type;
+        e = n ? &name_v[j - 1] : NULL;
+    }
+    return e ? t : 0;
+}
+
+static int st_word_quality(const StDoc *d, size_t i)
+{
+    int q = 0;
+
+    find_word_lang(d->L, d->text + d->t[i].off, d->t[i].len, &q);
+    return q;
+}
+
+/* "din", "si": what may follow a name */
+static int st_ends_name(const StDoc *d, size_t i)
+{
+    char f[80];
+
+    return st_tokfold(d, i, f, sizeof f) &&
+           (in_list(NAME_PREP[d->L], f) || is_function_text(f) || in_list(FN_LANG[d->L], f));
+}
+
+/* 1 when token i may be the surname next to a first name. `known`: a common
+ * word is allowed ("ion rusu", "ana soare"), after "ma numesc". */
+static int st_surname(const StCtx *c, const StDoc *d, size_t i, int known)
+{
+    char f[80];
+    const BasicWord *bw;
+
+    if (d->t[i].len > 2 && !st_tok_claimed(c, d, i) && d->nm[i].len &&
+        (d->nm[i].h.types & NAME_FIRST))
+        return 1;
+    if (d->t[i].len < 2 || st_has_digit(d, i) || st_tok_claimed(c, d, i) ||
+        (st_place(d, i) && !(st_name_types(d, i) & NAME_LAST)) ||
+        !st_tokfold(d, i, f, sizeof f) ||
+        is_function_text(f) || in_list(FN_LANG[d->L], f) || in_list(NAME_PERSON_WORD, f) ||
+        in_list(NAME_PREP[d->L], f) || in_list(NAME_REGION_WORD, f) || in_list(NAME_CITY_WORD, f) ||
+        st_is_neg(d, i))
+        return 0;
+    if (d->nm[i].in || (st_name_types(d, i) & NAME_LAST))
+        return 1;
+    bw = st_bw(d, i);
+    if (!bw)
+        return 1;
+    if (entry_is_stopword(bw))
+        return 0;
+    return d->L != L_DE && st_cap(d, i) ? i > 0 && st_gap_sentence(d, i - 1)
+           : (known || (st_word_quality(d, i) < 2 && i > 0 && d->nm[i - 1].in &&
+                        (i + 1 >= d->n || !st_gap_plain(d, i) || st_ends_name(d, i + 1)))) &&
+             (bw->part_of_speach & BASIC_WORD_NOUN) &&
+             alias_find(d->L, f, strlen(f)) != bw;
+}
+
+/* "jan de vries", "ludwig van der berg": how many words come between */
+static size_t st_particles(const StDoc *d, size_t e)
+{
+    static const char *const P[] = { "de", "van", "der", "den", "von", "zu", "ter", "ten",
+        "da", "do", "dos", "das", "del", "la", "le", "du", "el", "al", "bin", NULL };
+    char f[80];
+    size_t n = 0;
+
+    if (d->L == L_RO || d->L == L_HU || d->L == L_TR || d->L == L_EN)
+        return 0;
+    while (n < 2 && e + n + 1 < d->n && st_gap_plain(d, e + n) &&
+           st_tokfold(d, e + n, f, sizeof f) && in_list(P, f))
+        n++;
+    return n;
+}
+
+/* "judetul", also as it is misheard: judecul, iudetul, radetul, vedetul */
+static int st_region_word(const StDoc *d, size_t i)
+{
+    static const char *const W[] = { "judetul", "judetului", "judet" };
+    char f[80];
+    FixKey a, b;
+    size_t k, n = st_tokfold(d, i, f, sizeof f);
+
+    if (!n)
+        return 0;
+    if (in_list(NAME_REGION_WORD, f))
+        return 1;
+    if (d->L != L_RO || n < 5 || d->nm[i].len)
+        return 0;
+    fix_key(f, n, &a);
+    for (k = 0; k < 3; k++) {
+        double m;
+
+        fix_key(W[k], strlen(W[k]), &b);
+        m = a.n > b.n ? a.n : b.n;
+        if (fix_dist(&a, &b, 0.30 * m) <= (st_bw(d, i) ? 0.20 : 0.30) * m)
+            return 1;
+    }
+    return 0;
+}
+
+static void st_set_name(StDoc *d, size_t i, size_t len, const char *canon)
+{
+    char k[NAME_KEY];
+    NameHit h;
+    size_t j;
+
+    memset(&h, 0, sizeof h);
+    if (!name_key(canon, strlen(canon), k, sizeof k) || !(h.e = name_find(d->L, k, &h.n)))
+        return;
+    for (j = 0; j < h.n; j++)
+        h.types |= h.e[j].type;
+    for (j = i; j < i + len; j++) {
+        memset(&d->nm[j], 0, sizeof *d->nm);
+        d->nm[j].in = 1;
+    }
+    d->nm[i].h = h;
+    d->nm[i].len = (unsigned char)len;
+}
+
+/* After "judetul" only a county can follow, so its sound may be far off:
+ * "judetul tellormann" = Teleorman, "judecul ilfa" = Ilfov. */
+static void st_regions(StDoc *d)
+{
+    size_t r, i, k, e;
+
+    for (r = 0; r + 1 < d->n; r++) {
+        double best = 1e9, second = 1e9;
+        const char *got = NULL;
+        size_t len = 0, j = r + 1;
+        int known;
+        char f[80];
+
+        if (!st_region_word(d, r))
+            continue;
+        d->nm[r].reg = 1;
+        while (j < d->n && j < r + 3 && st_gap_plain(d, j - 1) && st_tokfold(d, j, f, sizeof f) &&
+               (in_list(NAME_PREP[d->L], f) || strcmp(f, "este") == 0 || strcmp(f, "e") == 0 ||
+                strcmp(f, "lui") == 0 || strcmp(f, "de") == 0))
+            j++;
+        for (i = j; i < d->n && i < r + 8 && st_gap_clear(d, i - 1) &&
+                    !st_word_is(d, i, "suma") && st_word_is(d, r + 2, "care"); i++)
+            if (st_tokfold(d, i, f, sizeof f) && !d->nm[i].in &&
+                (strcmp(f, "este") == 0 || strcmp(f, "e") == 0) && i + 1 < d->n) {
+                j = i + 1;
+                break;
+            }
+        if (j >= d->n || !st_gap_plain(d, j - 1) || st_region_word(d, j) ||
+            st_has_digit(d, j))
+            continue;
+        for (k = 1; k <= 3 && j + k <= d->n; k++) {
+            char w[NAME_KEY];
+            FixKey a, b;
+
+            if ((k > 1 && !st_gap_plain(d, j + k - 2)) || st_has_digit(d, j + k - 1) ||
+                !name_key(d->text + d->t[j].off,
+                          d->t[j + k - 1].off + d->t[j + k - 1].len - d->t[j].off, w, sizeof w))
+                break;
+            fix_key(w, strlen(w), &a);
+            if (a.n < 3)
+                continue;
+            known = k == 1 && st_bw(d, j) != NULL;
+            if (known && entry_is_stopword(st_bw(d, j)))
+                continue;
+            for (e = name_lower(d->L, ""); e < name_n && name_v[e].L == d->L; e++) {
+                double m, x;
+
+                if (!(name_v[e].type & NAME_REGION))
+                    continue;
+                fix_key(name_v[e].key, strlen(name_v[e].key), &b);
+                m = a.n > b.n ? a.n : b.n;
+                x = fix_dist(&a, &b, 0.36 * m) / m;
+                if (x > (known ? 0.20 : 0.34))
+                    continue;
+                if (got && strcmp(got, name_v[e].canon) == 0) {
+                    if (x <= best) {
+                        best = x;
+                        len = k;
+                    }
+                } else if (x < best || (x == best && k > len)) {
+                    second = best;
+                    best = x;
+                    got = name_v[e].canon;
+                    len = k;
+                } else if (x < second) {
+                    second = x;
+                }
+            }
+        }
+        /* a name that is right as it is stays, unless more words fit better
+         * ("cara severin" is no Severin) */
+        for (i = j; i < j + (len ? len : 1) && !d->nm[i].len; i++)
+            ;
+        if (got && (best <= 0.10 || best + 0.04 <= second) &&
+            !(i == j && len <= d->nm[i].len && (d->nm[i].h.types & (NAME_REGION | NAME_CITY)) &&
+              best > 0.0))
+            st_set_name(d, j, len, got);
+        r = j;
+    }
+}
+
+/* What people say before their name: "buna ziua", "sotul", "domnul". */
+static int st_not_surname(const StDoc *d, size_t i)
+{
+    static const char *const W[] = { "hello", "hi", "good", "daytime", "day", "evening", "morning",
+        "bye", "goodbye", "yes", "sir", "mister", "gentleman", "lady", "madam", "mrs", "husband",
+        "wife", "mother", "father", "son", "daughter", "brother", "sister", "name", "miss",
+        "captain", "doctor", "thank", "sorry", "please", "talk", "wait", "write", "income",
+        "pension", "stop", "again", "surname", NULL };
+    const BasicWord *bw = st_bw(d, i);
+
+    return st_name_lead(d, i) || !bw || in_list(W, bw->word);
+}
+
+/* A surname without a first name: a known one ("popescu") or one that ends like
+ * one ("cotelnicescu"), as the short answer to the question or after "sunt". */
+static int st_lone_surname(const StCtx *c, const StDoc *d, size_t i, int asked)
+{
+    static const char *const END[] = { "escu", "eanu", "oiu", "aru", NULL };
+    char f[80];
+    size_t n, k, l;
+    int listed = (st_name_types(d, i) & NAME_LAST) != 0, end = 0;
+
+    if (d->L != L_RO || st_tok_claimed(c, d, i) || st_has_digit(d, i) || st_place(d, i) ||
+        !(n = st_tokfold(d, i, f, sizeof f)) || st_name_negated(d, i))
+        return 0;
+    for (k = 0; END[k]; k++) {
+        l = strlen(END[k]);
+        end |= n >= l + 3 && strcmp(f + n - l, END[k]) == 0;
+    }
+    if (st_word_quality(d, i) >= 2)               /* "lupu", "munteanu": also words */
+        return listed && asked && d->n == 1;
+    if (!listed && !(end && !st_bw(d, i)))
+        return 0;
+    if (asked && d->n <= 4)
+        return i == 0 || !st_region_word(d, i - 1);
+    return i > 0 && st_gap_plain(d, i - 1) && st_name_lead(d, i - 1) &&
+           (i + 1 == d->n || !st_gap_plain(d, i) || st_ends_name(d, i + 1));
+}
+
+/* "@nume": the first names in the text and the surname next to them. mode: 1 =
+ * all of it, 2 = the surname, 3 = the first names. */
+static char *st_person_part(const StDoc *d, size_t s, size_t e, size_t part, int mode);
+
+static char *st_find_person(StCtx *c, StDoc *d, int asked, int mode)
+{
+    size_t i, s, e, k, part = 0;
+
+    if (c->pers[1]) {                             /* found for another key */
+        if (c->pers[1] > d->n)
+            return NULL;
+        return st_person_part(d, c->pers[0], c->pers[1], c->pers[2], mode);
+    }
+
+    for (i = 0; i < d->n; i++)
+        if (d->nm[i].len && (d->nm[i].h.types & NAME_FIRST) && !st_tok_claimed(c, d, i) &&
+            (!(d->nm[i].h.types & (NAME_REGION | NAME_CITY)) || d->nm[i].person ||
+             (i + d->nm[i].len < d->n && st_gap_plain(d, i + d->nm[i].len - 1) &&
+              st_surname(c, d, i + d->nm[i].len, 0)) ||
+             (i > 0 && st_gap_plain(d, i - 1) && (st_name_types(d, i - 1) & NAME_LAST))))
+            break;
+    if (i >= d->n)                                /* "ma numesc alessia cotelnicu" */
+        for (i = 1; i < d->n; i++)
+            if (d->nm[i].person && !d->nm[i].in && !st_has_digit(d, i) &&
+                st_name_lead(d, i - 1) && st_surname(c, d, i, 0))
+                break;
+    if (i >= d->n)                                /* "popescu", "sunt popescu" */
+        for (i = 0; i < d->n; i++)
+            if (st_lone_surname(c, d, i, asked))
+                break;
+    if (i >= d->n)
+        return NULL;
+    s = i;
+    e = i + (d->nm[i].len ? d->nm[i].len : 1);
+    if (asked && d->n <= 3 && !(st_name_types(d, i) & NAME_FIRST) && e < d->n &&
+        st_gap_plain(d, e - 1) && d->t[e].len > 2 && !st_ends_name(d, e) &&
+        !st_has_digit(d, e) && st_word_quality(d, e) < 2 && !st_tok_claimed(c, d, e))
+        e++;
+    while (e < d->n && e - s < 5 && st_gap_plain(d, e - 1)) {
+        size_t w = st_particles(d, e);
+
+        if (!st_surname(c, d, e + w, w || ((d->nm[i].person || asked) && e - s < 3)))
+            break;
+        e += w;
+        part = w ? e : part;
+        e += d->nm[e].len ? d->nm[e].len : 1;
+        if (w)
+            break;
+    }
+    if (e > d->n)
+        e = d->n;
+    for (k = 0; k < 2 && s > 0 && e - s <= 3 && st_gap_plain(d, s - 1) &&
+                !(d->nm[s - 1].in && !d->nm[s - 1].len); k++) {      /* "popescu ion" */
+        /* asked for the name, a common noun in front is the surname too:
+         * "soldat gabriel", "busuioc laura" */
+        if (!st_surname(c, d, s - 1, d->L == L_HU) &&
+            !(asked && s <= 2 && st_surname(c, d, s - 1, 1) && !st_not_surname(d, s - 1)))
+            break;
+        s--;
+    }
+    c->pers[0] = s;
+    c->pers[1] = e;
+    c->pers[2] = part;
+    st_claim(c, d, s, e - s);
+    return st_person_part(d, s, e, part, mode);
+}
+
+static char *st_person_part(const StDoc *d, size_t s, size_t e, size_t part, int mode)
+{
+    SBuf sb;
+    size_t k, j, sur = 0, other = 0, last = (size_t)-1;
+
+    if (mode != 1) {
+        /* the surname: what is no first name; when all are ("ion andrei",
+         * "pavel ana"), the one that is known as a surname, the first before
+         * the last */
+        for (k = s; k < e; k++) {
+            if (!d->nm[k].in)
+                other++;
+            else if (d->nm[k].len && !(d->nm[k].h.types & NAME_FIRST))
+                other++;
+        }
+        if (other == e - s && e - s > 1) {        /* no known first name */
+            if (st_name_types(d, s) & NAME_LAST)
+                last = s;
+        } else if (!other && e - s > 1) {
+            if (st_name_types(d, s) & NAME_LAST)
+                last = s;
+            else if (st_name_types(d, e - 1) & NAME_LAST)
+                last = e - 1;
+        }
+    }
+    memset(&sb, 0, sizeof sb);
+    for (k = s; k < e; k++) {
+        int isur = last != (size_t)-1 ? k == last
+                   : !d->nm[k].in || (d->nm[k].len && !(d->nm[k].h.types & NAME_FIRST));
+
+        if (d->nm[k].in && !d->nm[k].len && k > s)
+            isur = (int)sur;
+        sur = (size_t)isur;
+        if (mode != 1 && isur != (mode == 2))
+            continue;
+        if (sb.len) {
+            const char *g = d->text + d->t[k - 1].off + d->t[k - 1].len;
+
+            if (d->nm[k].in && !d->nm[k].len)
+                continue;                         /* Ana-Maria */
+            sb_add(&sb, *g == '-' ? "-" : " ");
+        }
+        if (part && k < part && k >= s && st_particles(d, k) && !d->nm[k].in)
+            st_sb_put(&sb, d->text + d->t[k].off, d->t[k].len);       /* de */
+        else if (d->nm[k].len && (d->nm[k].h.types & NAME_FIRST) && !d->nm[k].h.infl)
+            for (j = d->nm[k].h.pick; ; j = (j + 1) % d->nm[k].h.n) {
+                if (d->nm[k].h.e[j].type & NAME_FIRST) {   /* Severin, not Drobeta- */
+                    sb_add(&sb, d->nm[k].h.e[j].canon);
+                    break;
+                }
+            }
+        else
+            st_add_cap(&sb, d->L, d->text + d->t[k].off, d->t[k].len);
+    }
+    if (sb.err || !sb.len) {
+        free(sb.p);
+        return NULL;
+    }
+    return sb.p;
+}
+
+/* Entry of kind `types` that sounds like the unknown words at s, len. */
+static const NameEnt *st_name_sound(const StDoc *d, size_t s, size_t len, unsigned types,
+                                    double ratio, double *cost)
+{
+    char f[NAME_KEY], *o;
+    const NameEnt *best = NULL;
+    FixKey a, b;
+    size_t i, lo;
+
+    *cost = 1e9;
+    if (!name_key(d->text + d->t[s].off,
+                  d->t[s + len - 1].off + d->t[s + len - 1].len - d->t[s].off, f, sizeof f))
+        return NULL;
+    for (o = f; *o; o++)
+        ;
+    fix_key(f, (size_t)(o - f), &a);
+    if (a.n < 5)
+        return NULL;
+    lo = name_lower(d->L, "");
+    for (i = lo; i < name_n && name_v[i].L == d->L; i++) {
+        double x, lim;
+
+        if (!(name_v[i].type & types))
+            continue;
+        fix_key(name_v[i].key, strlen(name_v[i].key), &b);
+        if (b.n < 4 || b.n > a.n + 2 || a.n > b.n + 2)
+            continue;
+        lim = (name_v[i].type & NAME_REGION ? ratio : 0.20) * (a.n > b.n ? a.n : b.n);
+        x = fix_dist(&a, &b, lim);
+        if (x <= lim && x < *cost) {
+            *cost = x;
+            best = &name_v[i];
+        }
+    }
+    return best;
+}
+
+/* "@judet", "@localitate" ...: value of a key whose values are names. */
+/* "nu din Iasi", "nu sunt din judetul X"; not "nici judetul Prahova" */
+static int st_name_negated(const StDoc *d, size_t i)
+{
+    size_t k;
+    char f[80];
+
+    for (k = 1; k <= 4 && k <= i; k++) {
+        if (!st_gap_clear(d, i - k))
+            return 0;
+        if (st_is_neg(d, i - k))
+            return !(st_tokfold(d, i - k, f, sizeof f) && strcmp(f, "nici") == 0);
+        if (d->nm[i - k].in)
+            return 0;
+    }
+    return 0;
+}
+
+static char *st_find_name_(StCtx *c, StDoc *d, StKey *key, int asked, int amends, int nstr,
+                           int again)
+{
+    StHit cue = st_find_cue(d, key, 1);
+    const char *got = NULL;
+    size_t i, k, at = 0, len = 0;
+    double bs = 0.0;
+
+    for (i = 0; i < d->n; i++) {
+        StName *m = &d->nm[i];
+        const NameEnt *e = NULL;
+        const char *val;
+        char f[80] = "";
+        double sc = 1.0;
+        int reg = 0, city = 0;
+
+        if (!m->len || (d->claim[i] && !m->used) || (m->used & key->names))
+            continue;
+        if (i > 0) {
+            st_tokfold(d, i - 1, f, sizeof f);
+            reg = in_list(NAME_REGION_WORD, f) || d->nm[i - 1].reg ||
+                  (i > 1 && d->nm[i - 2].reg);
+            city = in_list(NAME_CITY_WORD, f);
+        }
+        for (k = 0; k < m->h.n && !e; k++)
+            if (m->h.e[k].type & key->names)
+                e = &m->h.e[k];
+        if (e && reg && !(e->type & NAME_REGION) && (m->h.types & NAME_REGION))
+            continue;                             /* "judetul Iasi" is no town */
+        if (e && city && !(e->type & NAME_CITY))
+            e = NULL;                             /* "orasul Iasi" is no county */
+        val = e ? e->canon : NULL;
+        if (!e && (key->names & NAME_REGION)) {   /* the county of the town */
+            for (k = 0; k < m->h.n && !val; k++)
+                if (m->h.e[k].type & NAME_CITY)
+                    val = m->h.e[k].region;
+            sc = 0.4;
+        }
+        if (!val || st_name_negated(d, i))
+            continue;
+        if ((m->h.types & NAME_FIRST) && !(key->names & NAME_FIRST) &&
+            (m->person || (i > 0 && st_gap_plain(d, i - 1) &&
+                           (st_name_types(d, i - 1) & NAME_LAST))))
+            continue;                             /* "ma numesc Constanta" */
+        if (reg || city)
+            sc += 0.5;
+        if (cue.ok) {
+            StHit h;
+
+            memset(&h, 0, sizeof h);
+            h.start = i;
+            h.len = m->len;
+            if (cue.score >= PHRASE_STRUCT_THRESHOLD && i >= cue.start + cue.len &&
+                st_dist(&cue, &h) <= PHRASE_STRUCT_NEAR)
+                sc += 1.0 / (1.0 + (double)st_dist(&cue, &h));
+        }
+        if (key->had && !(amends || nstr == 0 || sc > 1.4))
+            continue;
+        if (sc > bs) {
+            bs = sc;
+            got = val;
+            at = i;
+            len = m->len;
+        }
+    }
+    if (!got && !key->had && !again && asked && d->n) {
+        /* "roman" (also: a novel), when the town is what was asked for */
+        size_t n = 0;
+
+        i = d->n - 1;
+        while (i > 0 && !(st_name_types(d, i) & key->names))
+            i--;
+        if (d->n && !d->nm[i].in && !d->claim[i] && (st_name_types(d, i) & key->names) &&
+            name_at(d->L, d->text + d->t[i].off, d->text + d->tlen, &d->nm[i].h)) {
+            for (n = i; n < d->n && d->text + d->t[n].off < d->nm[i].h.end; n++)
+                d->nm[n].in = 1;
+            d->nm[i].len = (unsigned char)(n - i);
+            return st_find_name_(c, d, key, asked, amends, nstr, 1);
+        }
+    }
+    if (!got && !key->had && !again)              /* "bucur esti" */
+        for (i = 0; i < d->n; i++) {
+            double best = 1e9;
+            size_t known = 0;
+            char f[80] = "";
+
+            if (d->nm[i].in || d->claim[i] || st_has_digit(d, i))
+                continue;
+            if (i > 0)
+                st_tokfold(d, i - 1, f, sizeof f);
+            if (!in_list(NAME_PREP[d->L], f) && !in_list(NAME_REGION_WORD, f) &&
+                !in_list(NAME_CITY_WORD, f) && !d->nm[i].person &&
+                !(asked && (d->n <= 3 || i == 0 || i + 1 == d->n)))
+                continue;
+            for (k = 1; k <= 3 && i + k <= d->n; k++) {
+                double x;
+                const NameEnt *e;
+
+                if (d->nm[i + k - 1].in || d->claim[i + k - 1] ||
+                    (k > 1 && !st_gap_plain(d, i + k - 2)))
+                    break;
+                if (st_bw(d, i + k - 1))
+                    known++;
+                if (known == k && !in_list(NAME_CITY_WORD, f) && !in_list(NAME_REGION_WORD, f))
+                    continue;                     /* words of the language */
+                e = st_name_sound(d, i, k, key->names & (NAME_REGION | NAME_CITY)
+                                  ? key->names | NAME_REGION | NAME_CITY : key->names,
+                                  asked && (key->names & NAME_REGION) ? 0.26 : 0.20, &x);
+                if (e && x < best) {
+                    char kb[NAME_KEY];
+                    NameHit *h = &d->nm[i].h;
+
+                    best = x;
+                    len = k;
+                    if (name_key(e->canon, strlen(e->canon), kb, sizeof kb) &&
+                        (h->e = name_find(d->L, kb, &h->n)) != NULL)
+                        for (h->types = 0, at = 0; at < h->n; at++)
+                            h->types |= h->e[at].type;
+                    else
+                        len = 0;
+                }
+            }
+            if (len) {                            /* now it is a name: look again */
+                for (k = i; k < i + len; k++)
+                    d->nm[k].in = 1;
+                d->nm[i].len = (unsigned char)len;
+                return st_find_name_(c, d, key, asked, amends, nstr, 1);
+            }
+        }
+    if (!got || (key->had && key->rstr && strcmp(got, key->rstr) == 0))
+        return NULL;
+    st_claim(c, d, at, len);
+    d->nm[at].used |= key->names;
+    return st_dup(got, strlen(got));
+}
+
+static char *st_find_name(StCtx *c, StDoc *d, StKey *key, int asked, int amends, int nstr)
+{
+    return st_find_name_(c, d, key, asked, amends, nstr, 0);
+}
+
+/* Answer to a question that was asked: 1 = yes, 0 = no, -1 = neither. "nu
+ * stiu" (I do not know) is not a no. */
+static int st_yes_no(const StDoc *d)
+{
+    static const char *const YES[L_COUNT][8] = {
+        { "yes", "yeah", "yep", "sure", "ok", "okay", NULL },
+        { "da", "sigur", "desigur", "bineinteles", "ok", "okay", NULL },
+        { "oui", "ouais", "ok", "bien-sur", NULL }, { "ja", "jawohl", "klar", "ok", NULL },
+        { "si", "claro", "vale", "ok", NULL }, { "igen", "persze", "ok", NULL },
+        { "ja", "jo", "javisst", "ok", NULL }, { "evet", "tamam", "olur", "ok", NULL },
+        { "ja", "jazeker", "ok", NULL }, { "sim", "claro", "ok", NULL },
+        { "\xD9\x86\xD8\xB9\xD9\x85", "\xD8\xA7\xD8\xAC\xD9\x84", NULL }
+    };
+    static const char *const NO[L_COUNT][4] = {
+        { "no", "nope", NULL }, { "nu", "ba", NULL }, { "non", NULL }, { "nein", "nee", NULL },
+        { "no", NULL }, { "nem", NULL }, { "nej", NULL }, { "hayir", "yok", NULL },
+        { "nee", "neen", NULL }, { "nao", NULL }, { "\xD9\x84\xD8\xA7", "\xD9\x83\xD9\x84\xD8\xA7", NULL }
+    };
+    static const char *const AFTER_NO[] = { "thank", "thanks", "please", "want", "wish",
+                                            "no", "not", "sir", "mister", "madam", NULL };
+    char f[80];
+    const BasicWord *bw;
+
+    if (!d->n || !st_tokfold(d, 0, f, sizeof f))
+        return -1;
+    if (in_list(YES[d->L], f))
+        return 1;
+    if (!in_list(NO[d->L], f))
+        return -1;
+    if (d->n == 1 || !st_gap_clear(d, 0))
+        return 0;                                 /* "nu", "nu, 500 de lei" */
+    bw = find_word_lang(d->L, d->text + d->t[1].off, d->t[1].len, NULL);
+    return (bw && in_list(AFTER_NO, bw->word)) ||
+           (st_tokfold(d, 1, f, sizeof f) && in_list(NO[d->L], f)) ? 0 : -1;
+}
+
+/* 1 when the text takes something back: "nu, din Cluj", "de fapt ..." */
+static int st_corrects(const StDoc *d)
+{
+    static const char *const HEAD[] = { "wrong", "change", "correct", "mistake", "error",
+        "actually", "sorry", "modify", "replace", "instead", "no", "not", NULL };
+    size_t i;
+
+    for (i = 0; i < d->n; i++) {
+        const BasicWord *bw = find_word_lang(d->L, d->text + d->t[i].off, d->t[i].len, NULL);
+
+        if (st_is_neg(d, i) || (bw && in_list(HEAD, bw->word)))
+            return 1;
+        if (d->L == L_RO && i + 1 < d->n && d->t[i].len == 2 && d->t[i + 1].len == 4 &&
+            word_equals(d->text + d->t[i].off, 2, "de") &&
+            word_equals(d->text + d->t[i + 1].off, 4, "fapt"))
+            return 1;
+    }
+    return 0;
+}
+
+/* "Pardon?": not an answer. */
+static int st_is_noise(const char *f)
+{
+    static const char *const NOISE[] = { "poftim", "alo", "pardon", "hm", "hmm", "aha",
+        "huh", "eh", "ee", "uh", "um", "bitte", "wie", "hein", "efendim", "tessek",
+        "ursakta", "diga", "como", "hallo", "allo", "hej", NULL };
+
+    return in_list(NOISE, f);
+}
+
+static int st_noise(const StDoc *d)
+{
+    char f[80];
+    size_t i;
+
+    for (i = 0; i < d->n; i++)
+        if (!st_tokfold(d, i, f, sizeof f) || !st_is_noise(f))
+            return 0;
+    return 1;
+}
+
+/* The whole text as the answer for the one string that was asked for ("strada
+ * Florilor 5"); 0 for questions, refusals and long talk. */
+static int st_bare_answer(const StDoc *d)
+{
+    static const char *const NOT[] = { "what", "who", "how", "why", "when", "where", "which",
+        "not", "no", "know", "understand", "repeat", "hello", "help", "wait", "want",
+        "sorry", "please", "thank", "again", "yes", "good", NULL };
+    size_t i;
+    int content = 0;
+    char f[80];
+
+    if (!d->n || d->n > 8 || strchr(d->text, '?') || st_yes_no(d) >= 0)
+        return 0;
+    for (i = 0; i < d->n; i++) {
+        const BasicWord *bw = find_word_lang(d->L, d->text + d->t[i].off, d->t[i].len, NULL);
+
+        if (d->claim[i] || st_is_neg(d, i) || (bw && in_list(NOT, bw->word)) ||
+            (st_tokfold(d, i, f, sizeof f) && st_is_noise(f)))
+            return 0;
+        if (i == 0 && st_tokfold(d, 0, f, sizeof f) &&
+            (is_function_text(f) || in_list(FN_LANG[d->L], f) ||
+             (bw && entry_is_stopword(bw))))
+            return 0;                             /* a sentence: "ma cheama Dan" */
+        if (!bw || !entry_is_stopword(bw))
+            content = 1;
+    }
+    return content;
+}
+
+/* "100 de milioane vechi", "50 000 lei vechi"; with PHRASE_STRUCT_OLD_LEI every
+ * amount said in millions that is not called new or a foreign currency. */
+static int st_old_lei(const StDoc *d, const StNum *x, int flags)
+{
+    static const char *const NEW[] = { "noi", "ron", "roni", "euro", "eur", "dolari", NULL };
+    size_t i;
+    char f[80];
+
+    if (d->L != L_RO || x->v < 1e5)
+        return 0;
+    for (i = x->t1 + 1; i < d->n && i <= x->t1 + 3 && st_gap_clear(d, i - 1); i++) {
+        if (st_word_is(d, i, "vechi"))
+            return 1;
+        if (st_tokfold(d, i, f, sizeof f) && in_list(NEW, f))
+            return 0;
+    }
+    return (flags & PHRASE_STRUCT_OLD_LEI) && x->v >= 1e6;
+}
+
+/* The option whose range holds the number in the text, -1 = none. */
+static int st_in_range(StCtx *c, const StDoc *d, const StKey *key, int flags, StHit *hit)
+{
+    static const char *const BELOW[] = { "sub", "pana", "putin", "under", "below", "less", "unter",
+        "weniger", "moins", "menos", "alatt", "minder", "onder", "abaixo", "mindre", NULL };
+    StNums nums;
+    const StNum *x;
+    StHit no;
+    size_t i, j, k;
+    double lo, hi, v, min;
+    int any = 0, r = -1;
+    char f[80];
+
+    for (i = 0; i < key->nopt; i++)
+        for (j = 0; j < key->opt[i].ex.n; j++)
+            any |= st_range(key->opt[i].ex.v[j], &lo, &hi);
+    if (!any || st_find_numbers(d, &nums, 0))
+        return -1;
+    memset(&no, 0, sizeof no);
+    x = st_pick_number(c, d, &nums, &no, key, 1);
+    for (i = 0, lo = 0; i < key->nopt; i++)       /* the smallest limit */
+        for (j = 0; j < key->opt[i].ex.n; j++) {
+            double a, b;
+
+            if (st_range(key->opt[i].ex.v[j], &a, &b)) {
+                a = a > 0 ? a : b < 1e299 ? b : 0;
+                lo = !lo || (a && a < lo) ? a : lo;
+            }
+        }
+    min = st_key_money(key) ? lo / 50 : 0;        /* "peste patru": ask again */
+    if (x && x->v >= min) {
+        v = st_old_lei(d, x, st_key_money(key) ? flags : 0) ? x->v / 10000 : x->v;
+        for (k = 1; k <= 3 && k <= x->t0; k++)
+            if (st_tokfold(d, x->t0 - k, f, sizeof f) && in_list(BELOW, f)) {
+                v -= 0.01;                        /* "sub 1600" */
+                break;
+            }
+        for (i = 0; i < key->nopt && r < 0; i++)
+            for (j = 0; j < key->opt[i].ex.n; j++)
+                if (st_range(key->opt[i].ex.v[j], &lo, &hi) && v >= lo && v <= hi) {
+                    r = (int)i;
+                    break;
+                }
+        if (r >= 0) {
+            memset(hit, 0, sizeof *hit);
+            hit->ok = 1;
+            hit->score = 2.0;                     /* a place in the raw text */
+            hit->start = x->t0;
+            hit->len = x->t1 - x->t0 + 1;
+        }
+    }
+    free(nums.a);
+    return r;
+}
+
+/* ---------- dates and times of day ("@data", "@ora") ---------- */
+
+enum { DT_DATE = 1, DT_TIME = 2, DT_FUTURE = 4, DT_PAST = 8 };
+enum { DU_MIN = 1, DU_HOUR, DU_DAY, DU_WEEK, DU_MONTH, DU_YEAR };
+
+typedef struct { int y, m, d, h, mi, wd; } DtNow;          /* wd: 1 = Monday */
+
+typedef struct {
+    int    y, m, d, h, mi;
+    size_t t0, t1;                   /* tokens */
+    int    tier;                     /* 3 explicit, 2 relative, 1 in the past */
+    int    neg;                      /* "nu maine" */
+    int    open;                     /* day of the month without the month */
+} DtHit;
+
+typedef struct {
+    const StDoc     *d;
+    const DateWords *w;
+    DtNow            now;
+    unsigned char   *used;           /* bit 1: part of a date, 2: of a time */
+    int             *num;            /* number that starts at a token, or -1 */
+    unsigned char   *nlen;
+    unsigned char   *hour;           /* the number can only be an hour */
+    DtHit            a[16];
+    size_t           n;
+} DtCtx;
+
+/* The type words of a template: "@data", "@date", "@ora" ...; 0 = another type. */
+static int dt_type(const char *s, size_t n)
+{
+    static const struct { const char *w; int t; } W[] = {
+        {"data", DT_DATE}, {"date", DT_DATE}, {"datum", DT_DATE}, {"fecha", DT_DATE},
+        {"tarih", DT_DATE}, {"\xD8\xAA\xD8\xA7\xD8\xB1\xD9\x8A\xD8\xAE", DT_DATE},
+        {"\xD8\xA7\xD9\x84\xD8\xAA\xD8\xA7\xD8\xB1\xD9\x8A\xD8\xAE", DT_DATE},
+        {"data_viitoare", DT_DATE | DT_FUTURE}, {"future_date", DT_DATE | DT_FUTURE},
+        {"data_trecuta", DT_DATE | DT_PAST}, {"past_date", DT_DATE | DT_PAST},
+        {"ora", DT_TIME}, {"time", DT_TIME}, {"hour", DT_TIME}, {"heure", DT_TIME},
+        {"uhrzeit", DT_TIME}, {"hora", DT_TIME}, {"ido", DT_TIME}, {"idopont", DT_TIME},
+        {"tid", DT_TIME}, {"saat", DT_TIME}, {"tijd", DT_TIME},
+        {"\xD9\x88\xD9\x82\xD8\xAA", DT_TIME}, {"\xD8\xA7\xD9\x84\xD9\x88\xD9\x82\xD8\xAA", DT_TIME},
+        {"\xD8\xA7\xD9\x84\xD8\xB3\xD8\xA7\xD8\xB9\xD9\x87", DT_TIME}
+    };
+    char f[64];
+    size_t i;
+
+    if (!lang_normalize(s, n, f, sizeof f, 1))
+        return 0;
+    for (i = 0; i < sizeof W / sizeof *W; i++)
+        if (strcmp(f, W[i].w) == 0)
+            return W[i].t;
+    return 0;
+}
+
+/* Days since 1970-01-01 and back (proleptic Gregorian calendar). */
+static long dt_days(int y, int m, int d)
+{
+    long era, yoe, doy, doe;
+
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static void dt_civil(long z, int *y, int *m, int *d)
+{
+    long era, doe, yoe, doy, mp;
+
+    z += 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = (int)(yoe + era * 400 + (*m <= 2));
+}
+
+static int dt_mdays(int y, int m)
+{
+    static const char N[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+
+    return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : N[m - 1];
+}
+
+static int dt_wday(long z)
+{
+    return (int)(((z + 3) % 7 + 7) % 7) + 1;
+}
+
+/* "2026-12-31T09:20", "2026-12-31 09:20:05", "2026-12-31" */
+static int dt_read_now(const char *s, DtNow *t)
+{
+    int v[5] = { 0, 0, 0, 0, 0 }, i, any;
+
+    for (i = 0; i < 5; i++) {
+        for (any = 0; st_is_ad(*s) && v[i] < 10000; s++, any = 1)
+            v[i] = v[i] * 10 + (*s - '0');
+        if (!any)
+            break;
+        if (!*s || !strchr(i < 2 ? "-" : i == 2 ? "T " : ":", *s)) {
+            i++;
+            break;
+        }
+        s++;
+    }
+    if (i < 3 || v[0] < 1900 || v[0] > 9999 || v[1] < 1 || v[1] > 12 || v[2] < 1 ||
+        v[2] > dt_mdays(v[0], v[1]) || v[3] > 23 || v[4] > 59)
+        return 0;
+    t->y = v[0];
+    t->m = v[1];
+    t->d = v[2];
+    t->h = v[3];
+    t->mi = v[4];
+    t->wd = dt_wday(dt_days(t->y, t->m, t->d));
+    return 1;
+}
+
+/* "$now" of the known values, else the clock of the machine (local time). */
+static void dt_now(const char *known, DtNow *t)
+{
+    const char *p = known ? strstr(known, "\"$now\"") : NULL;
+    time_t s;
+    struct tm tm;
+
+    if (p) {
+        p += 6;
+        while (*p && strchr(" \t\r\n:\"", *p))
+            p++;
+        if (dt_read_now(p, t))
+            return;
+    }
+    s = time(NULL);
+#if defined(_WIN32)
+    localtime_s(&tm, &s);
+#else
+    localtime_r(&s, &tm);
+#endif
+    t->y = tm.tm_year + 1900;
+    t->m = tm.tm_mon + 1;
+    t->d = tm.tm_mday;
+    t->h = tm.tm_hour;
+    t->mi = tm.tm_min;
+    t->wd = dt_wday(dt_days(t->y, t->m, t->d));
+}
+
+static size_t dt_edit(const char *a, size_t n, const char *b, size_t m, size_t max)
+{
+    size_t row[32], i, j;
+
+    if (n >= 32 || m >= 32 || (n > m ? n - m : m - n) > max)
+        return max + 1;
+    for (j = 0; j <= m; j++)
+        row[j] = j;
+    for (i = 1; i <= n; i++) {
+        size_t diag = row[0];
+
+        row[0] = i;
+        for (j = 1; j <= m; j++) {
+            size_t up = row[j], v = diag + (a[i - 1] != b[j - 1]);
+
+            v = row[j - 1] + 1 < v ? row[j - 1] + 1 : v;
+            row[j] = up + 1 < v ? up + 1 : v;
+            diag = up;
+        }
+    }
+    return row[m];
+}
+
+/* token i is the (folded) word w */
+static int dt_is(const DtCtx *c, size_t i, const char *w)
+{
+    char f[80];
+
+    return i < c->d->n && st_tokfold(c->d, i, f, sizeof f) && strcmp(f, w) == 0;
+}
+
+/* Tokens of the longest entry of `list` that starts at token i, 0 = none. *val:
+ * its "=n". `loose`: long words may carry an ending (Turkish, Hungarian) or be
+ * misheard by a letter or two ("noimbrie"). */
+static size_t dt_match(const DtCtx *c, const char *list, size_t i, int *val, int loose)
+{
+    const char *p = list;
+    size_t best = 0, bd = 99;
+    int suffix = loose && (c->d->L == L_TR || c->d->L == L_HU);
+    char f[80];
+
+    while (*p) {
+        const char *e = p + strcspn(p, "|"), *q = p, *ve = e;
+        size_t k = 0, dist = 0;
+        int neg = 0, v = 0;
+
+        for (; q < e; q++)
+            if (*q == '=')
+                ve = q;
+        if (ve < e) {
+            q = ve + 1;
+            if (*q == '-') {
+                neg = 1;
+                q++;
+            }
+            for (; q < e; q++)
+                v = v * 10 + (*q - '0');
+        }
+        for (q = p; q < ve; k++) {
+            size_t wl = 0, fl;
+
+            while (q + wl < ve && q[wl] != ' ')
+                wl++;
+            if (i + k >= c->d->n || (k && !st_gap_clear(c->d, i + k - 1)) ||
+                !st_tokfold(c->d, i + k, f, sizeof f))
+                break;
+            fl = strlen(f);
+            if (fl != wl || memcmp(f, q, wl)) {
+                size_t max = c->d->L == L_AR ? 0 : wl >= 8 ? 2 : wl >= 6 ? 1 : 0, x = 99;
+
+                if (suffix && wl >= 4 && fl > wl && fl <= wl + 5 && !memcmp(f, q, wl))
+                    x = 1;
+                else if (loose && max && fl >= 5 && f[0] == *q && st_word_quality(c->d, i + k) < 2)
+                    x = dt_edit(f, fl, q, wl, max);
+                if (x > max && !(x == 1 && suffix))
+                    break;
+                dist += x;
+            }
+            q += wl + (q[wl] == ' ' && q + wl < ve);
+        }
+        if (q >= ve && ve > p && k && (k > best || (k == best && dist < bd))) {
+            best = k;
+            bd = dist;
+            if (val)
+                *val = neg ? -v : v;
+        }
+        p = e + (*e == '|');
+    }
+    return best;
+}
+
+/* An entry that ends right before token i: number of its tokens. */
+static size_t dt_before(const DtCtx *c, const char *list, size_t i)
+{
+    size_t k, r = 0;
+
+    for (k = 1; k <= 4 && k <= i; k++)
+        if (st_gap_clear(c->d, i - 1) && dt_match(c, list, i - k, NULL, 0) == k)
+            r = k;
+    return r;
+}
+
+/* Digits of token i; -1 = none. *rest: what follows them in the token. */
+static int dt_digits(const DtCtx *c, size_t i, size_t *nd, const char **rest)
+{
+    const char *s;
+    size_t k = 0;
+    int v = 0;
+
+    if (i >= c->d->n)
+        return -1;
+    s = c->d->text + c->d->t[i].off;
+    while (k < c->d->t[i].len && k < 8 && st_is_ad(s[k])) {
+        v = v * 10 + (s[k] - '0');
+        k++;
+    }
+    if (nd)
+        *nd = k;
+    if (rest)
+        *rest = s + k;
+    return k ? v : -1;
+}
+
+/* The text between token a and a + 1 is exactly the character ch. */
+static int dt_sep(const DtCtx *c, size_t a, char ch)
+{
+    const StTok *t = c->d->t;
+
+    return a + 1 < c->d->n && t[a + 1].off == t[a].off + t[a].len + 1 &&
+           c->d->text[t[a + 1].off - 1] == ch;
+}
+
+/* Numbers written in words, ordinals and digits, one per token run. */
+static int dt_numbers(DtCtx *c)
+{
+    const StDoc *d = c->d;
+    static const char *const ONE[] = { "one", "unu", "una", "une", "uma", "ein", "eins",
+                                       "bir", "ett", "een", NULL };
+    StNums nums;
+    size_t i, k;
+    char f[80];
+
+    if (st_find_numbers(d, &nums, 0))
+        return 1;
+    for (i = 0; i < d->n; i++)
+        c->num[i] = -1;
+    for (k = 0; k < nums.n; k++) {
+        const StNum *x = &nums.a[k];
+
+        if (x->text && !st_has_digit(d, x->t0) && x->v >= 0 && x->v < 10000 && x->v == floor(x->v)) {
+            c->num[x->t0] = (int)x->v;
+            c->nlen[x->t0] = (unsigned char)(x->t1 - x->t0 + 1);
+        }
+    }
+    for (i = 0; i < d->n; i++) {
+        const char *rest = NULL;
+        size_t nd = 0;
+        int v = dt_digits(c, i, &nd, &rest), o = 0;
+
+        if (v >= 0) {
+            size_t rl = d->t[i].len - nd;
+
+            if (nd <= 4 && (rl == 0 || (rl <= 3 && !memchr(rest, '0', rl) &&
+                                        strspn(rest, "0123456789") == 0))) {
+                c->num[i] = v;
+                c->nlen[i] = 1;
+            }
+        } else if (c->num[i] < 0 && st_tokfold(d, i, f, sizeof f) && in_list(ONE, f) &&
+                   dt_before(c, c->w->at, i)) {
+            c->num[i] = 1;
+            c->nlen[i] = 1;
+            c->hour[i] = 1;
+        } else if (c->w->num[0] && (k = dt_match(c, c->w->num, i, &o, 0)) != 0 &&
+                   (c->num[i] < 0 || k >= c->nlen[i])) {
+            c->num[i] = o > 100 ? o - 100 : o;    /* 100 + n: an hour ("tizkor") */
+            c->nlen[i] = (unsigned char)k;
+            c->hour[i] = o > 100;
+        }
+    }
+    for (k = 0; k < nums.n; k++)                  /* "10 000" */
+        if (nums.a[k].v >= 1000 && nums.a[k].t1 > nums.a[k].t0 && st_has_digit(d, nums.a[k].t0))
+            for (i = nums.a[k].t0; i <= nums.a[k].t1; i++)
+                c->num[i] = -1;
+    free(nums.a);
+    return 0;
+}
+
+/* "2026", "twenty twenty-six" at token i */
+static int dt_year(const DtCtx *c, size_t i, size_t *len)
+{
+    if (i >= c->d->n || (i > 0 && !st_gap_clear(c->d, i - 1)) || c->num[i] < 0)
+        return 0;
+    *len = c->nlen[i];
+    if (c->num[i] >= 1900 && c->num[i] <= 2100)
+        return c->num[i];
+    if ((c->num[i] == 19 || c->num[i] == 20) && !st_has_digit(c->d, i) &&
+        i + *len < c->d->n && c->num[i + *len] >= 0 && c->num[i + *len] < 100 &&
+        !st_has_digit(c->d, i + *len)) {
+        int v = c->num[i] * 100 + c->num[i + *len];
+
+        *len += c->nlen[i + *len];
+        return v;
+    }
+    return 0;
+}
+
+/* "nu maine", "nu pe 10" */
+static int dt_negated(const DtCtx *c, size_t i)
+{
+    size_t k;
+    char f[80];
+
+    for (k = 1; k <= 3 && k <= i && st_gap_clear(c->d, i - k); k++) {
+        if (st_is_neg(c->d, i - k))
+            return !(c->d->L == L_RO && i > k && dt_is(c, i - k - 1, "ba"));
+        if (!st_tokfold(c->d, i - k, f, sizeof f) ||
+            !(is_function_text(f) || in_list(FN_LANG[c->d->L], f)) || (c->used[i - k] & 3))
+            return 0;
+    }
+    return 0;
+}
+
+static DtHit *dt_add(DtCtx *c, size_t t0, size_t len, int bit, int tier)
+{
+    DtHit *h;
+    size_t i;
+
+    for (i = t0; i < t0 + len && i < c->d->n; i++)
+        c->used[i] |= (unsigned char)bit;
+    if (c->n >= sizeof c->a / sizeof *c->a)
+        return NULL;
+    h = &c->a[c->n++];
+    memset(h, 0, sizeof *h);
+    h->t0 = t0;
+    h->t1 = t0 + len - 1;
+    h->tier = tier;
+    h->neg = dt_negated(c, t0);
+    return h;
+}
+
+static void dt_put_day(DtHit *h, long z)
+{
+    if (h)
+        dt_civil(z, &h->y, &h->m, &h->d);
+}
+
+/* Year of an explicit date without one. */
+static int dt_pick_year(const DtCtx *c, int m, int d, int flags)
+{
+    long today = dt_days(c->now.y, c->now.m, c->now.d);
+
+    if ((flags & DT_FUTURE) && dt_days(c->now.y, m, d) < today)
+        return c->now.y + 1;
+    if ((flags & DT_PAST) && dt_days(c->now.y, m, d) > today)
+        return c->now.y - 1;
+    return c->now.y;
+}
+
+static int dt_explicit(DtCtx *c, size_t i, size_t len, int y, int m, int d, int flags)
+{
+    DtHit *h;
+
+    if (m < 1 || m > 12 || d < 1 || d > dt_mdays(y ? y : 2024, m))
+        return 0;
+    if (!y) {
+        y = dt_pick_year(c, m, d, flags);
+        if (d > dt_mdays(y, m))
+            return 0;
+    }
+    h = dt_add(c, i, len, 1, 3);
+    if (h) {
+        h->y = y;
+        h->m = m;
+        h->d = d;
+    }
+    return 1;
+}
+
+/* "10.12.2026", "10/12", "2026-12-10", "10 12 2026" at token i: tokens, 0 = no */
+static size_t dt_numeric(DtCtx *c, size_t i, int flags)
+{
+    const StDoc *d = c->d;
+    size_t la, lb = 0, lc = 0;
+    int a = dt_digits(c, i, &la, NULL), b, y = 0, money = 0;
+    char f[80], sep;
+
+    if (a < 0 || la != d->t[i].len || i + 1 >= d->n)
+        return 0;
+    b = dt_digits(c, i + 1, &lb, NULL);
+    if (b < 0 || lb != d->t[i + 1].len || lb > 2)
+        return 0;
+    sep = dt_sep(c, i, '.') ? '.' : dt_sep(c, i, '/') ? '/' : dt_sep(c, i, '-') ? '-' :
+          dt_sep(c, i, ' ') ? ' ' : 0;
+    if (!sep)
+        return 0;
+    if (dt_sep(c, i + 1, sep))
+        y = dt_digits(c, i + 2, &lc, NULL);
+    if (la == 4 && lc && lc <= 2 && lc == d->t[i + 2].len)
+        return dt_explicit(c, i, 3, a, b, y, flags) ? 3 : 0;
+    if (la > 2)
+        return 0;
+    if (d->L == L_EN && sep == '/' && b > 12 && a <= 12) {
+        int t = a;                                /* 12/25 */
+
+        a = b;
+        b = t;
+    } else if (d->L == L_EN && sep == '/' && a <= 12) {
+        int t = a;                                /* month first */
+
+        a = b;
+        b = t;
+    }
+    if (lc == 4 && lc == d->t[i + 2].len && y >= 1900 && y <= 2100)
+        return dt_explicit(c, i, 3, y, b, a, flags) ? 3 : 0;
+    if (lc == 2 && lc == d->t[i + 2].len && sep != ' ' && sep != '-')
+        return dt_explicit(c, i, 3, 2000 + y, b, a, flags) ? 3 : 0;
+    if (lc || (sep != '.' && sep != '/') || lb != 2 || dt_before(c, c->w->at, i))
+        return 0;
+    if (i + 2 < d->n && st_tokfold(d, i + 2, f, sizeof f))
+        money = in_list(ST_MONEY, f) || (dt_match(c, c->w->unit, i + 2, NULL, 0) &&
+                                         !dt_match(c, c->w->at, i + 2, NULL, 0));
+    return !money && dt_explicit(c, i, 2, 0, b, a, flags) ? 2 : 0;
+}
+
+/* Little words between the parts of a date: "10th of may", "5 ale lunii mai" */
+static size_t dt_glue(const DtCtx *c, size_t i)
+{
+    static const char *const W[] = { "de", "of", "the", "a", "ale", "al", "lunii", "luna", "e",
+                                     "den", "en", "an", "th", "st", "nd", "rd", "er",
+                                     "\xD9\x85\xD9\x86", "\xD8\xB4\xD9\x87\xD8\xB1", NULL };
+    char f[80];
+    size_t k = 0;
+
+    while (k < 3 && i + k < c->d->n && st_gap_clear(c->d, i + k - 1) &&
+           st_tokfold(c->d, i + k, f, sizeof f) && in_list(W, f))
+        k++;
+    return k;
+}
+
+/* "next year", "la anul", "anul viitor", "this year": years to add, or -9 */
+static int dt_next_year(const DtCtx *c, size_t i, size_t *len)
+{
+    size_t k, u = 0;
+    int v = 0;
+
+    for (k = 0; k < 3 && i + k < c->d->n; k++) {
+        if (i + k > 0 && !st_gap_clear(c->d, i + k - 1))
+            break;
+        if (c->d->L == L_RO && dt_is(c, i + k, "la") && dt_is(c, i + k + 1, "anul")) {
+            *len = k + 2;
+            return 1;
+        }
+        if (dt_is(c, i + k, "anul") ||
+            (dt_match(c, c->w->unit, i + k, &v, 1) == 1 && v == DU_YEAR))
+            u = i + k + 1;
+        if (!u)
+            continue;
+        *len = u - i;
+        for (v = 0; v < 2; v++) {                 /* the word after, before */
+            size_t at = v ? u - 2 : u, l;
+
+            if (v && u < 2)
+                break;
+            if ((l = dt_match(c, c->w->next, at, NULL, 0)) != 0 ||
+                (l = dt_match(c, c->w->this_, at, NULL, 0)) != 0) {
+                if (!v)
+                    *len += l;
+                return dt_match(c, c->w->next, at, NULL, 0) ? 1 : 0;
+            }
+        }
+        break;
+    }
+    return -9;
+}
+
+/* "10. Dezember": the point of an ordinal */
+static int dt_dot(const DtCtx *c, size_t a)
+{
+    const StTok *t = &c->d->t[a];
+
+    return a + 1 < c->d->n && st_has_digit(c->d, a) && c->d->text[t->off + t->len] == '.' &&
+           t[1].off <= t->off + t->len + 2 && !strchr("\r\n", c->d->text[t[1].off - 1]);
+}
+
+/* A day with the name of its month, in either order. */
+static size_t dt_named(DtCtx *c, size_t i, int flags)
+{
+    size_t j, k, yl = 0;
+    int day, m = 0, y = 0, a;
+
+    if (dt_match(c, c->w->day, i, NULL, 0) ||     /* "marti" is not "martie" */
+        (c->num[i] >= 0 && dt_match(c, c->w->day, i + c->nlen[i], NULL, 0)))
+        return 0;
+    if (c->num[i] >= 1 && c->num[i] <= 31 && !c->hour[i]) {
+        day = c->num[i];
+        j = i + c->nlen[i];
+        if (j >= c->d->n || (!st_gap_sentence(c->d, j - 1) && !dt_dot(c, j - 1)))
+            return 0;
+        k = dt_match(c, c->w->mon, j, &m, 1);
+        if (!k) {
+            j += dt_glue(c, j);
+            k = j < c->d->n ? dt_match(c, c->w->mon, j, &m, 1) : 0;
+        }
+        if (!k)
+            return 0;
+        j += k;
+    } else {
+        k = dt_match(c, c->w->mon, i, &m, 1);
+        if (!k)
+            return 0;
+        j = i + k;
+        j += dt_glue(c, j);
+        if (j >= c->d->n || !st_gap_clear(c->d, j - 1) || c->num[j] < 1 || c->num[j] > 31 ||
+            dt_sep(c, j, ':') || c->hour[j])
+            return 0;
+        day = c->num[j];
+        j += c->nlen[j];
+    }
+    if (j < c->d->n) {
+        k = dt_is(c, j, "anul") || dt_is(c, j, "din") ||
+            dt_is(c, j, "del") || dt_is(c, j, "de");
+        y = dt_year(c, j + k, &yl);
+        if (y) {
+            j += k + yl;
+        } else if ((a = dt_next_year(c, j, &yl)) != -9) {
+            y = c->now.y + a;
+            j += yl;
+        }
+    }
+    for (k = 4; !y && k >= 2; k--)                /* "la anul pe 5 ianuarie" */
+        if (i >= k && !(c->used[i - k] & 1) && (a = dt_next_year(c, i - k, &yl)) != -9 &&
+            (yl == k || (yl == k - 1 && dt_match(c, c->w->on, i - 1, NULL, 0))))
+            y = c->now.y + a;
+    if (!y && i > 0 && dt_year(c, i - 1, &yl) && yl == 1) {        /* "2027 marcius 5" */
+        y = dt_year(c, i - 1, &yl);
+        i--;
+        return dt_explicit(c, i, j - i, y, m, day, flags) ? j - i - 1 : 0;
+    }
+    return dt_explicit(c, i, j - i, y, m, day, flags) ? j - i : 0;
+}
+
+/* Adds n units to now. */
+static DtHit *dt_shift(DtCtx *c, size_t t0, size_t len, double n, int unit, int bits)
+{
+    DtHit *h;
+    long z = dt_days(c->now.y, c->now.m, c->now.d);
+    int y, m, d;
+
+    if (fabs(n) > 5000)
+        return NULL;
+    if (unit <= DU_HOUR) {
+        long mins = c->now.h * 60L + c->now.mi + (long)floor(n * (unit == DU_HOUR ? 60 : 1) + 0.5);
+        long dd = mins >= 0 ? mins / 1440 : -((1439 - mins) / 1440);
+
+        h = dt_add(c, t0, len, 3, n < 0 ? 1 : 2);
+        if (!h)
+            return NULL;
+        dt_put_day(h, z + dd);
+        mins -= dd * 1440;
+        h->h = (int)(mins / 60);
+        h->mi = (int)(mins % 60);
+        h->open = bits;                           /* both a date and a time */
+        return h;
+    }
+    if (unit <= DU_WEEK) {
+        z += (long)(n * (unit == DU_WEEK ? 7 : 1));
+    } else {
+        long mm = c->now.y * 12L + c->now.m - 1 + (long)floor(n * (unit == DU_YEAR ? 12 : 1));
+
+        y = (int)(mm / 12);
+        m = (int)(mm % 12) + 1;
+        if (y < 1 || y > 9998)
+            return NULL;
+        d = c->now.d > dt_mdays(y, m) ? dt_mdays(y, m) : c->now.d;
+        z = dt_days(y, m, d);
+    }
+    h = dt_add(c, t0, len, 1, n < 0 ? 1 : 2);
+    dt_put_day(h, z);
+    return h;
+}
+
+/* "peste 3 zile", "in two weeks", "3 nap mulva", "acum doua zile" at token i.
+ * *weeks: for "luni peste doua saptamani". */
+static size_t dt_span(const DtCtx *c, size_t i, double *n, int *unit)
+{
+    const DateWords *w = c->w;
+    size_t j = i, k, in, ago;
+    double half = 0;
+
+    in = dt_match(c, w->in, i, NULL, 0);
+    ago = dt_match(c, w->ago_pre, i, NULL, 0);
+    if (ago && ago >= in)
+        in = 0;
+    else
+        ago = 0;
+    j += in + ago;
+    if (j >= c->d->n || (j > i && !st_gap_clear(c->d, j - 1)))
+        return 0;
+    if (c->d->L == L_RO && in && dt_is(c, j, "vreo"))
+        j++;
+    if (j < c->d->n && c->num[j] >= 0 && c->num[j] <= 1000) {
+        *n = c->num[j];
+        j += c->nlen[j];
+        if (c->d->L == L_RO && dt_is(c, j, "de"))
+            j++;
+    } else if ((k = dt_match(c, w->one, j, NULL, 0)) != 0) {
+        *n = 1;
+        j += k;
+        if ((k = dt_match(c, w->half, j, NULL, 0)) != 0 || (k = dt_match(c, w->quarter, j, NULL, 0)) != 0) {
+            *n = dt_match(c, w->half, j, NULL, 0) ? 0.5 : 0.25;
+            j += k;
+            j += dt_is(c, j, "de");
+        }
+    } else if ((k = dt_match(c, w->half, j, NULL, 0)) != 0 && in) {
+        *n = 0.5;
+        j += k;
+        j += dt_is(c, j, "de");
+        k = dt_match(c, w->one, j, NULL, 0);
+        j += k;
+    } else if ((k = dt_match(c, w->quarter, j, NULL, 0)) != 0 && in) {
+        *n = 0.25;
+        j += k;
+        j += dt_is(c, j, "de");
+    } else if ((in || ago) && c->d->L == L_AR) {
+        *n = 1;                                   /* "in a day", duals */
+    } else {
+        return 0;
+    }
+    if (j >= c->d->n || !st_gap_clear(c->d, j - 1))
+        return 0;
+    k = dt_match(c, w->unit, j, unit, 0);
+    if (!k && c->d->L == L_AR) {                  /* two days, two weeks ... */
+        static const char *const TWO[] = { "\xD8\xAF\xD9\x82\xD9\x8A\xD9\x82\xD8\xAA\xD9\x8A\xD9\x86",
+            "\xD8\xB3\xD8\xA7\xD8\xB9\xD8\xAA\xD9\x8A\xD9\x86", "\xD9\x8A\xD9\x88\xD9\x85\xD9\x8A\xD9\x86",
+            "\xD8\xA7\xD8\xB3\xD8\xA8\xD9\x88\xD8\xB9\xD9\x8A\xD9\x86", "\xD8\xB4\xD9\x87\xD8\xB1\xD9\x8A\xD9\x86",
+            "\xD8\xB3\xD9\x86\xD8\xAA\xD9\x8A\xD9\x86" };
+        size_t q;
+        char f[80];
+
+        if (st_tokfold(c->d, j, f, sizeof f))
+            for (q = 0; q < 6; q++)
+                if (strcmp(f, TWO[q]) == 0) {
+                    *unit = (int)q + 1;
+                    *n = 2;
+                    k = 1;
+                }
+    } else if (!k && (c->d->L == L_TR || c->d->L == L_HU)) {
+        k = dt_match(c, w->unit, j, unit, 1);
+    }
+    if (!k)
+        return 0;
+    if (*n < 1 && *unit > DU_HOUR)
+        return 0;
+    j += k;
+    /* "o ora si jumatate", "an hour and a half" */
+    if (in && j + 1 < c->d->n && st_gap_clear(c->d, j - 1) && *n >= 1 && *unit != DU_DAY) {
+        size_t a = dt_match(c, w->past, j, NULL, 0), b;
+
+        if (!a && c->d->L == L_EN && dt_is(c, j, "and"))
+            a = 1;
+        b = a ? j + a : j;
+        b += a ? dt_match(c, w->one, b, NULL, 0) : 0;
+        if (a && b < c->d->n && (k = dt_match(c, w->half, b, NULL, 0)) != 0) {
+            half = 0.5;
+            j = b + k;
+        }
+    }
+    *n += half;
+    if (half && *unit == DU_WEEK) {
+        *n = *n * 7;
+        *unit = DU_DAY;
+    }
+    if (!in && !ago) {
+        if (j >= c->d->n || !st_gap_clear(c->d, j - 1))
+            return 0;
+        if ((k = dt_match(c, w->post, j, NULL, 0)) != 0) {
+            j += k;
+        } else if ((k = dt_match(c, w->ago_post, j, NULL, 0)) != 0) {
+            j += k;
+            *n = -*n;
+        } else {
+            return 0;
+        }
+    } else if (ago || (j < c->d->n && (k = dt_match(c, w->ago_post, j, NULL, 0)) != 0 && !in)) {
+        *n = -*n;
+        j += j < c->d->n ? dt_match(c, w->ago_post, j, NULL, 0) : 0;
+    }
+    return j - i;
+}
+
+/* "saptamana viitoare", "next week", "la prochaine semaine": +1 / 0 / -1 */
+static size_t dt_week(const DtCtx *c, size_t i, int *off)
+{
+    const DateWords *w = c->w;
+    size_t k, l, j;
+    int v = 0, pre;
+
+    if (i >= c->d->n)
+        return 0;
+    for (j = i; j < i + 2 && j < c->d->n; j++) {  /* "in", "la", "de" before it */
+        for (pre = 0; pre < 3; pre++) {
+            const char *q = pre == 0 ? w->next : pre == 1 ? w->last : w->this_;
+
+            if ((k = dt_match(c, q, j, NULL, 0)) != 0 && j + k < c->d->n &&
+                st_gap_clear(c->d, j + k - 1) &&
+                (l = dt_match(c, w->unit, j + k, &v, 1)) != 0 && v == DU_WEEK) {
+                *off = pre == 0 ? 1 : pre == 1 ? -1 : 0;
+                return j + k + l - i;
+            }
+        }
+        if ((k = dt_match(c, w->unit, j, &v, 1)) != 0 && v == DU_WEEK && j + k < c->d->n &&
+            st_gap_clear(c->d, j + k - 1))
+            for (pre = 0; pre < 3; pre++)
+                if ((l = dt_match(c, pre == 0 ? w->next : pre == 1 ? w->last : w->this_,
+                                  j + k, NULL, 0)) != 0) {
+                    *off = pre == 0 ? 1 : pre == 1 ? -1 : 0;
+                    return j + k + l - i;
+                }
+        if (!st_gap_clear(c->d, j))
+            break;
+    }
+    return 0;
+}
+
+/* A weekday with "viitoare", "next", "de saptamana viitoare" ... around it. */
+static size_t dt_weekday(DtCtx *c, size_t i, int flags)
+{
+    const DateWords *w = c->w;
+    size_t len, j, k, t0 = i;
+    long z = dt_days(c->now.y, c->now.m, c->now.d);
+    int wd = 0, off = -9, next = 0, last = 0, this_ = 0, u = 0, wrel;
+    double n = 0;
+    DtHit *h;
+
+    len = dt_match(c, w->day, i, &wd, 0);
+    if (!len && !(len = dt_match(c, w->day, i, &wd, 1)))
+        return 0;
+    if (c->d->L == L_RO && wd == 1 && i > 0 && dt_is(c, i, "luni")) {   /* "3 luni": months */
+        size_t p = dt_is(c, i - 1, "de") && i > 1 ? i - 2 : i - 1;
+
+        if (dt_is(c, p, "cateva") || (st_has_digit(c->d, p) && c->num[p] < 0))
+            return 0;
+        for (j = p > 3 ? p - 3 : 0; j <= p; j++)
+            if (c->num[j] >= 0 && j + c->nlen[j] == p + 1 && !(c->used[j] & 3) &&
+                st_gap_clear(c->d, p) &&
+                /* but "la ora trei luni" */
+                (!dt_before(c, w->at, j) || c->num[j] > 24 || dt_is(c, i + 1, "dupa") || dt_is(c, i + 1, "de")))
+                return 0;
+    }
+    if (c->d->L == L_PT && len == 1 && !dt_before(c, "na|em|a|ate|nesta|esta|proxima|para|de", i) &&
+        c->d->n > 3 && wd < 6)
+        return 0;                                 /* "segunda" = second */
+    j = i + len;
+    if (j < c->d->n && st_gap_clear(c->d, j - 1)) {
+        if ((k = dt_week(c, j, &off)) != 0) {
+            j += k;
+        } else if ((k = dt_span(c, j, &n, &u)) != 0 && u == DU_WEEK && n == floor(n)) {
+            off = (int)n;
+            j += k;
+        } else if ((k = dt_match(c, w->next, j, NULL, 0)) != 0) {
+            next = 1;
+            j += k;
+        } else if ((k = dt_match(c, w->last, j, NULL, 0)) != 0) {
+            last = 1;
+            j += k;
+        } else if ((k = dt_match(c, w->this_, j, NULL, 0)) != 0) {
+            this_ = 1;
+            j += k;
+        }
+    }
+    if (off == -9 && !next && !last && !this_) {
+        if ((k = dt_before(c, w->next, i)) != 0)
+            next = 1;
+        else if ((k = dt_before(c, w->last, i)) != 0)
+            last = 1;
+        else
+            for (k = 4; k >= 2; k--) {            /* "saptamana viitoare luni" */
+                size_t l;
+
+                wrel = -9;
+                if (i < k || (c->used[i - k] & 1) || !st_gap_clear(c->d, i - 1) ||
+                    !(l = dt_week(c, i - k, &wrel)))
+                    continue;
+                if (l == k || (l == k - 1 && dt_match(c, w->on, i - 1, NULL, 0))) {
+                    off = wrel;
+                    break;
+                }
+            }
+        if (next || last || off != -9)
+            t0 = i - k;
+    }
+    h = dt_add(c, t0, j - t0, 1, 2);
+    if (off != -9) {
+        z += off * 7L + wd - c->now.wd;
+    } else if (last) {
+        z -= (c->now.wd - wd + 6) % 7 + 1;
+    } else if (next && (c->d->L == L_RO || c->d->L == L_EN) &&
+               !(c->d->L == L_RO && dt_is(c, j - 1, "urmatoare"))) {
+        z += 7 + wd - c->now.wd;                  /* the one of next week */
+    } else if ((flags & DT_PAST) && !next && !this_) {
+        z -= (c->now.wd - wd + 7) % 7;
+    } else {
+        int add = (wd - c->now.wd + 7) % 7;
+
+        z += add ? add : this_ ? 0 : 7;
+    }
+    dt_put_day(h, z);
+    if (h && z < dt_days(c->now.y, c->now.m, c->now.d))
+        h->tier = 1;
+    return j - i;
+}
+
+/* "pe 5", "le 10", "the 10th", "10-en": a day of this month or the next one. */
+static size_t dt_day_only(DtCtx *c, size_t i, int flags, int bare)
+{
+    const StDoc *d = c->d;
+    size_t j, pre, l, glue;
+    int day = c->num[i], y = c->now.y, m = c->now.m, off = -9, ord = 0, u = 0, v = 0;
+    const char *rest = "";
+    size_t nd = 0;
+    char f[80];
+    DtHit *h;
+
+    if (day < 1 || day > 31 || (c->used[i] & 3) || c->hour[i])
+        return 0;
+    if (i > 0 && (c->num[i - 1] >= 0) && c->nlen[i - 1] == 1 && st_has_digit(d, i))
+        return 0;                                 /* "5 000", "10 30" */
+    pre = dt_before(c, c->w->on, i);
+    if (dt_digits(c, i, &nd, &rest) >= 0) {
+        ord = d->t[i].len > nd;                   /* 10th, 1er */
+        if (ord && !(st_tokfold(d, i, f, sizeof f) && (d->L == L_EN || d->L == L_FR || d->L == L_NL)))
+            return 0;
+        if (ord && (strstr(f, "am") || strstr(f, "pm") || strchr(f, 'h') == f + nd))
+            return 0;
+    } else {
+        ord = dt_match(c, c->w->num, i, &v, 0) != 0 && v == day;
+        if (ord && !pre && d->L != L_HU)
+            return 0;
+    }
+    j = i + c->nlen[i];
+    if (d->L == L_HU && j < d->n && dt_sep(c, j - 1, '-') && st_tokfold(d, j, f, sizeof f) &&
+        (strcmp(f, "en") == 0 || strcmp(f, "an") == 0 || strcmp(f, "e") == 0 ||
+         strcmp(f, "ere") == 0 || strcmp(f, "ara") == 0)) {
+        ord = 1;
+        j++;
+    }
+    if (d->L == L_TR && pre && j < d->n && !st_gap_plain(d, j - 1))
+        j += d->t[j].len <= 4 && d->text[d->t[j].off - 1] == '\'';
+    if (!pre && !bare && !(d->L == L_HU && ord))
+        return 0;
+    if (d->L == L_EN && !ord && !bare)
+        return 0;
+    /* "10 luna viitoare", "5 ale lunii", "10 next month" */
+    glue = j < d->n ? dt_glue(c, j) : 0;
+    for (l = j; l < d->n && l <= j + glue && l < j + 4; l++) {
+        size_t a, b;
+
+        if (!st_gap_clear(d, l - 1))
+            break;
+        a = dt_match(c, c->w->unit, l, &u, 1);
+        if (!a && dt_is(c, l, "luna")) {
+            a = 1;
+            u = DU_MONTH;
+        }
+        if (a && u == DU_MONTH && l + a < d->n) {
+            if ((b = dt_match(c, c->w->next, l + a, NULL, 0)) != 0)
+                off = 1;
+            else if ((b = dt_match(c, c->w->last, l + a, NULL, 0)) != 0)
+                off = -1;
+            else if ((b = dt_match(c, c->w->this_, l + a, NULL, 0)) != 0)
+                off = 0;
+            if (off != -9) {
+                j = l + a + b;
+                break;
+            }
+        }
+        if ((b = dt_match(c, c->w->next, l, NULL, 0)) != 0 && l + b < d->n &&
+            dt_match(c, c->w->unit, l + b, &u, 1) && u == DU_MONTH) {
+            off = 1;
+            j = l + b + 1;
+            break;
+        }
+    }
+    if (off == -9 && glue && (dt_is(c, j + glue - 1, "lunii")))
+        j += glue;
+    else if (off == -9 && j < d->n && st_gap_clear(d, j - 1)) {     /* what is counted? */
+        const BasicWord *bw = find_word_lang(d->L, d->text + d->t[j].off, d->t[j].len, NULL);
+
+        if (!st_tokfold(d, j, f, sizeof f) || in_list(ST_MONEY, f) || c->num[j] >= 0 ||
+            dt_match(c, c->w->unit, j, NULL, 1))
+            return 0;
+        if (bw && (bw->part_of_speach & BASIC_WORD_NOUN) && !is_function_text(f) &&
+            !in_list(FN_LANG[d->L], f) && !dt_match(c, c->w->at, j, NULL, 0) &&
+            !dt_match(c, c->w->am, j, NULL, 0) && !dt_match(c, c->w->eve, j, NULL, 0) &&
+            !dt_match(c, c->w->day, j, NULL, 0) && !entry_is_stopword(bw) &&
+            !(bw->part_of_speach & BASIC_WORD_VERB))
+            return 0;
+    }
+    if (off != -9) {
+        m += off;
+    } else if ((flags & DT_PAST) ? day > c->now.d : day < c->now.d) {
+        m += (flags & DT_PAST) ? -1 : 1;
+    }
+    y += m > 12 ? 1 : m < 1 ? -1 : 0;
+    m = m > 12 ? m - 12 : m < 1 ? m + 12 : m;
+    if (day > dt_mdays(y, m)) {
+        if (off != -9 || (flags & DT_PAST))
+            return 0;
+        m = m == 12 ? 1 : m + 1;                  /* "pe 31": the month that has it */
+    }
+    h = dt_add(c, i, j - i, 1, 3);
+    if (h) {
+        h->y = y;
+        h->m = m;
+        h->d = day;
+        h->open = off == -9;
+    }
+    return j - i;
+}
+
+static int dt_scan_dates(DtCtx *c, int flags, int bare)
+{
+    const StDoc *d = c->d;
+    size_t i, k, l;
+    int v = 0, u = 0, off = 0;
+    double n;
+
+    for (i = 0; i < d->n; i++)                    /* explicit dates first */
+        if (!c->used[i] && ((k = dt_numeric(c, i, flags)) != 0 || (k = dt_named(c, i, flags)) != 0))
+            i += k - 1;
+    for (i = 0; i < d->n; i++) {
+        if (c->used[i])
+            continue;
+        if (d->L == L_RO && dt_is(c, i, "sfarsitul") && dt_is(c, i + 1, "lunii")) {
+            DtHit *h = dt_add(c, i, 2, 1, 3);
+
+            dt_put_day(h, dt_days(c->now.y, c->now.m, dt_mdays(c->now.y, c->now.m)));
+            i++;
+            continue;
+        }
+        l = dt_match(c, c->w->rel, i, &v, 0);
+        if (!l)
+            l = dt_match(c, c->w->rel, i, &v, 1);
+        if (l && d->L == L_DE && v == 1 && l == 1 &&     /* "am Morgen", "heute morgen" */
+            (dt_before(c, "am|jeden|guten|heute|diesen", i)))
+            l = 0;
+        if (l && d->L == L_ES && v == 1 && l == 1 && dt_before(c, "la|esta|cada", i))
+            l = 0;
+        if (l && d->L == L_NL && v == 1 && l == 1 && dt_before(c, "goede", i))
+            l = 0;
+        if (l) {
+            dt_put_day(dt_add(c, i, l, 1, v < 0 ? 1 : 2),
+                       dt_days(c->now.y, c->now.m, c->now.d) + v);
+            i += l - 1;
+            continue;
+        }
+        l = dt_span(c, i, &n, &u);
+        if (l && dt_shift(c, i, l, n, u, 1)) {
+            i += l - 1;
+            continue;
+        }
+        l = dt_weekday(c, i, flags);
+        if (l) {
+            i += l - 1;
+            continue;
+        }
+        l = dt_week(c, i, &off);                  /* a week is no date */
+        if (l && i + l < d->n && dt_match(c, c->w->day, i + l, NULL, 0) == 0)
+            i += l - 1;
+    }
+    for (i = 0; i < d->n; i++)
+        if (!c->used[i] && c->num[i] >= 0 && (l = dt_day_only(c, i, flags, bare)) != 0)
+            i += l - 1;
+    /* "de pe 5 pana pe 10 ianuarie": the month of the second one */
+    for (k = 0; k < c->n; k++)
+        if (c->a[k].open == 1 && c->a[k].tier == 3)
+            for (l = 0; l < c->n; l++)
+                if (!c->a[l].open && c->a[l].tier == 3 && c->a[l].t0 > c->a[k].t1 &&
+                    c->a[l].t0 - c->a[k].t1 <= 4 && c->a[k].d <= c->a[l].d) {
+                    c->a[k].y = c->a[l].y;
+                    c->a[k].m = c->a[l].m;
+                    c->a[k].open = 0;
+                }
+    return 0;
+}
+
+/* The part of the day around tokens [a, b]: 1 morning, 2 afternoon, 3 evening,
+ * 4 night, 0 none. *end: last token when it follows the hour. */
+static int dt_daypart(const DtCtx *c, size_t a, size_t b, size_t *end)
+{
+    const char *const W[4] = { c->w->am, c->w->pm, c->w->eve, c->w->night };
+    size_t i, l, bl = 0;
+    int p, r = 0;
+
+    for (i = b + 1; i <= b + 2 && i < c->d->n && st_gap_plain(c->d, i - 1) && !r; i++)
+        for (p = 0; p < 4; p++)
+            if ((l = dt_match(c, W[p], i, NULL, 0)) > bl) {
+                bl = l;
+                r = p + 1;
+                *end = i + l - 1;
+            }
+    if (r)
+        return r;
+    for (i = a > 5 ? a - 5 : 0; i < a; i++)
+        for (p = 0; p < 4; p++)
+            if ((l = dt_match(c, W[p], i, NULL, 0)) > bl && i + l <= a) {
+                bl = l;
+                r = p + 1;
+            }
+    return r;
+}
+
+static void dt_put_time(DtCtx *c, size_t t0, size_t t1, int h, int mi, int exact, int said)
+{
+    size_t e = t1;
+    int p;
+    DtHit *x;
+
+    if (h > 24 || mi < 0 || mi > 59 || h < 0)
+        return;
+    p = dt_daypart(c, t0, t1, &e);
+    if (p == 1)
+        h = h == 12 ? 0 : h;
+    else if (p == 2)
+        h = h < 12 ? h + 12 : h;
+    else if (p == 3)
+        h = h == 12 ? 0 : h >= 4 && h < 12 ? h + 12 : h;
+    else if (p == 4)
+        h = h == 12 ? 0 : h >= 8 && h < 12 ? h + 12 : h;
+    else if (!exact && said >= 1 && said <= 6)
+        h += 12;                                  /* "la 3": in the afternoon */
+    x = dt_add(c, t0, e - t0 + 1, 2, 2);
+    if (x) {
+        x->h = h % 24;
+        x->mi = mi;
+    }
+}
+
+/* Minutes that follow the hour: "si jumatate", "fara un sfert", "30", "past" */
+static size_t dt_minutes(const DtCtx *c, size_t j, int range, int *mi)
+{
+    const DateWords *w = c->w;
+    size_t k, l, i = j;
+    int to = 0, link = 0, v = 0;
+    char f[80];
+
+    if (j >= c->d->n || !st_gap_clear(c->d, j - 1))
+        return 0;
+    if (c->d->L != L_EN && c->d->L != L_DE && c->d->L != L_NL && c->d->L != L_SV) {
+        if ((k = dt_match(c, w->to, i, NULL, 0)) != 0) {
+            to = 1;
+            i += k;
+        } else if ((k = dt_match(c, w->past, i, NULL, 0)) != 0) {
+            link = 1;
+            i += k;
+        }
+    }
+    if (i >= c->d->n)
+        return 0;
+    if (c->d->L == L_AR && to) {
+        if (st_tokfold(c->d, i, f, sizeof f) && strstr(f, "\xD8\xB1\xD8\xA8\xD8\xB9")) {
+            *mi = -15;
+            return i + 1 - j;
+        }
+        return 0;
+    }
+    if ((k = dt_match(c, w->half, i, NULL, 0)) != 0 && !to && c->d->L != L_DE &&
+        c->d->L != L_NL && c->d->L != L_SV && c->d->L != L_HU) {
+        *mi = 30;
+        return i + k - j;
+    }
+    l = i;
+    if ((k = dt_match(c, w->quarter, i, NULL, 0)) != 0 && c->d->L != L_EN) {
+        *mi = to ? -15 : 15;
+        return i + k - j;
+    }
+    if (c->num[l] >= 1 && c->num[l] <= 59 && !range && !(c->used[l] & 1)) {
+        v = c->num[l];
+        i = l + c->nlen[l];
+        if (dt_is(c, i, "de"))
+            i++;
+        if (i < c->d->n && st_gap_clear(c->d, i - 1) && !(c->used[i] & 1)) {
+            int u = 0;
+
+            k = dt_match(c, w->unit, i, &u, 0);
+            if (k && u == DU_MIN) {
+                i += k;
+            } else if (k || (st_tokfold(c->d, i, f, sizeof f) && in_list(ST_MONEY, f)) || c->num[i] >= 0) {
+                return 0;
+            } else if (dt_is(c, i - 1, "de")) {
+                i--;
+            }
+        }
+        if (!to && !link && v < 10 && !(dt_digits(c, l, &k, NULL) >= 0 && k == 2))
+            return 0;                             /* "la 10 5" */
+        *mi = to ? -v : v;
+        return i - j;
+    }
+    return 0;
+}
+
+static int dt_scan_times(DtCtx *c, int bare)
+{
+    static const char *const RANGE[] = { "intre", "between", "entre", "zwischen", "tussen",
+                                         "mellan", NULL };
+    const StDoc *d = c->d;
+    const DateWords *w = c->w;
+    size_t i, j, k, l;
+    char f[80];
+
+    for (i = 0; i < d->n; i++) {
+        const char *rest = NULL;
+        size_t nd = 0, nd2 = 0, t0 = i;
+        int h = 0, mi = 0, v, cue = 0, strong = 0, range = 0;
+
+        if (c->used[i] & 3)
+            continue;
+        if ((k = dt_match(c, w->pm, i, NULL, 0)) != 0) {     /* "dupa pranz" is no noon */
+            i += k - 1;
+            continue;
+        }
+        if ((k = dt_match(c, w->midnight, i, NULL, 0)) != 0) {
+            dt_put_time(c, i, i + k - 1, 0, 0, 1, h);
+            i += k - 1;
+            continue;
+        }
+        if ((k = dt_match(c, w->noon, i, NULL, 0)) != 0) {
+            DtHit *x = dt_add(c, i, k, 2, 2);
+
+            if (x)
+                x->h = 12;
+            i += k - 1;
+            continue;
+        }
+        h = dt_digits(c, i, &nd, &rest);
+        if (h >= 0 && nd <= 2 && d->t[i].len == nd && (dt_sep(c, i, ':') || dt_sep(c, i, '.'))) {
+            v = dt_digits(c, i + 1, &nd2, NULL);
+            if (nd2 == 2 && v < 60 && h <= 24 &&
+                (dt_sep(c, i, ':') || dt_before(c, w->at, i) || dt_match(c, w->oclock, i + 2, NULL, 0))) {
+                j = i + 1;
+                if (nd2 < d->t[i + 1].len) {      /* 10:30pm */
+                    const char *s = d->text + d->t[i + 1].off + nd2;
+
+                    h += (*s == 'p' || *s == 'P') && h < 12 ? 12 : 0;
+                    nd = 2;
+                }
+                if (dt_sep(c, j, ':') && dt_digits(c, j + 1, &nd2, NULL) >= 0 && nd2 == 2)
+                    j++;
+                l = j + 1 < d->n ? dt_match(c, w->oclock, j + 1, NULL, 0) : 0;
+                j += l;
+                dt_put_time(c, i, j, h, v, nd == 2, h);
+                i = j;
+                continue;
+            }
+        }
+        if (h >= 0 && nd <= 2 && d->t[i].len > nd) {         /* 3pm, 10h30, 18h */
+            size_t rl = d->t[i].len - nd;
+
+            if (rl == 2 && (rest[1] == 'm' || rest[1] == 'M') && strchr("aApP", *rest) && h <= 12) {
+                h = h % 12 + (*rest == 'p' || *rest == 'P' ? 12 : 0);
+                dt_put_time(c, i, i, h, 0, 1, h);
+                continue;
+            }
+            if ((*rest == 'h' || *rest == 'H') && (rl == 1 || (rl == 3 && st_is_ad(rest[1])))) {
+                mi = rl == 3 ? (rest[1] - '0') * 10 + (rest[2] - '0') : 0;
+                dt_put_time(c, i, i, h, mi, 1, h);
+                continue;
+            }
+        }
+        /* "halb elf", "half past ten", "quarter to ten", "tien over drie" */
+        if ((k = dt_match(c, w->half, i, NULL, 0)) != 0 || (l = dt_match(c, w->quarter, i, NULL, 0)) != 0 ||
+            c->num[i] >= 1 || dt_match(c, w->to, i, NULL, 0)) {
+            int half = k != 0, q = 0, dir = 0;
+
+            j = i + k;
+            if (!half && (l = dt_match(c, w->to, i, NULL, 0)) != 0 && d->L == L_HU) {
+                q = 15;                           /* haromnegyed */
+                dir = -1;
+                j = i + l;
+            } else if (!half && (l = dt_match(c, w->quarter, i, NULL, 0)) != 0) {
+                q = 15;
+                j = i + l;
+            } else if (!half && c->num[i] >= 1 && c->num[i] < 60) {
+                q = c->num[i];
+                j = i + c->nlen[i];
+                if (j < d->n && dt_match(c, w->unit, j, &v, 0) && v == DU_MIN)
+                    j++;
+            }
+            if (j < d->n && (half || q) && st_gap_clear(d, j - 1) &&
+                (d->L == L_EN || d->L == L_DE || d->L == L_NL || d->L == L_SV || d->L == L_HU ||
+                 (d->L == L_PT && q))) {
+                if (d->L == L_HU) {
+                    dir = dir ? dir : half ? -2 : q == 15 && dt_match(c, w->quarter, i, NULL, 0) ? -3 : 0;
+                } else if (d->L == L_PT) {
+                    if (dt_is(c, j, "para") && dt_is(c, j + 1, "as")) {
+                        dir = -1;
+                        j += 2;
+                    }
+                } else if (half && d->L != L_EN) {
+                    dir = -2;                     /* half of the hour before */
+                } else if ((l = dt_match(c, w->to, j, NULL, 0)) != 0 && !half) {
+                    dir = -1;
+                    j += l;
+                } else if ((l = dt_match(c, w->past, j, NULL, 0)) != 0) {
+                    dir = half ? 2 : 1;
+                    j += l;
+                } else if (half) {
+                    dir = 2;                      /* "half ten" */
+                }
+                if (dir && j < d->n && c->num[j] >= 1 && c->num[j] <= 24 &&
+                    !dt_match(c, w->unit, j + c->nlen[j], &v, 0)) {
+                    size_t j0 = j;
+
+                    h = c->num[j];
+                    mi = dir == 2 ? 30 : dir == 1 ? q : 0;
+                    if (dir < 0) {
+                        mi = dir == -1 ? 60 - q : dir == -2 ? 30 : 15;
+                        h = h == 1 ? 12 : h - 1;
+                    }
+                    j += c->nlen[j] - 1;
+                    if (j + 1 < d->n && (l = dt_match(c, w->oclock, j + 1, NULL, 0)) != 0)
+                        j += l;
+                    dt_put_time(c, i, j, h, mi, 0, c->num[j0]);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        h = c->num[i];
+        if (h < 0 || h > 24)
+            continue;
+        k = dt_before(c, w->at, i);
+        strong = c->hour[i];                      /* "onda", "tizkor" */
+        cue = k != 0;
+        if (k) {
+            t0 = i - k;
+            strong |= !(d->L == L_RO && k == 1 && (dt_is(c, i - 1, "la") || dt_is(c, i - 1, "spre") ||
+                                                   dt_is(c, i - 1, "dupa")));
+        }
+        for (l = 1; l <= 3 && l <= i; l++)
+            if (st_tokfold(d, i - l, f, sizeof f) && in_list(RANGE, f)) {
+                range = 1;
+                t0 = i - l;
+            }
+        j = i + c->nlen[i];
+        if (d->L == L_TR && j < d->n && d->text[d->t[j].off - 1] == '\'' && d->t[j].len <= 4)
+            j++;                                  /* 10'da */
+        if (d->L == L_EN && dt_is(c, i, "one") && !k)
+            continue;
+        if (j < d->n && st_gap_clear(d, j - 1) && (l = dt_match(c, w->oclock, j, NULL, 0)) != 0) {
+            int u = 0;
+
+            /* "ora 10 ore"; "3 ore" alone is a length of time */
+            if (dt_match(c, w->unit, j, &u, 0) == 0 || cue || d->L == L_FR || d->L == L_HU || d->L == L_NL ||
+                (d->L == L_DE && !u)) {
+                strong = 1;
+                j += l;
+            }
+        }
+        l = dt_minutes(c, j, range, &mi);
+        if (l && (cue || strong || mi == 30 || mi == 15 || mi == -15 || range)) {
+            size_t e = 0;
+
+            j += l;
+            strong = 1;
+            if (j < d->n && (e = dt_match(c, w->oclock, j, NULL, 0)) != 0 && d->L != L_RO)
+                j += e;
+        } else {
+            mi = 0;
+        }
+        if (!strong) {
+            size_t e = 0;
+
+            if (dt_daypart(c, i, j - 1, &e) && e)
+                strong = 1;
+            else if (c->n && dt_daypart(c, i, j - 1, &e) && cue)
+                strong = 1;
+        }
+        if (!strong && !cue && !range && !bare)
+            continue;
+        if (!strong && j < d->n && st_gap_clear(d, j - 1) && !(c->used[j] & 1) &&
+            !dt_week(c, j, &v)) {                 /* "la 10 zile" */
+            const BasicWord *bw = find_word_lang(d->L, d->text + d->t[j].off, d->t[j].len, NULL);
+
+            if (!st_tokfold(d, j, f, sizeof f) || in_list(ST_MONEY, f) ||
+                dt_match(c, w->unit, j, NULL, 0) || st_has_digit(d, j) ||
+                (bw && (bw->part_of_speach & BASIC_WORD_NOUN) && !is_function_text(f) &&
+                 !in_list(FN_LANG[d->L], f) && !entry_is_stopword(bw) &&
+                 !(bw->part_of_speach & BASIC_WORD_VERB)))
+                continue;
+            if (d->L == L_RO && dt_is(c, j, "la") && dt_is(c, j + 1, "suta"))
+                continue;
+        }
+        if (mi < 0) {
+            mi += 60;
+            h = h <= 1 ? h + 11 : h - 1;
+        }
+        dt_put_time(c, t0, j - 1, h, mi, dt_digits(c, i, &nd, NULL) >= 0 && nd == 2 && h < 10, c->num[i]);
+        i = j - 1;
+    }
+    return 0;
+}
+
+/* Value of a "@data" / "@ora" key: malloc'd ISO text, NULL = not in the text.
+ * bare: it is all that was asked for, so "10" alone is an answer. */
+static char *dt_find(StCtx *x, const StKey *key, const DtNow *now, const StHit *cue, int bare,
+                     int fix)
+{
+    StDoc *d = x->raw;
+    DtCtx c;
+    const DtHit *best = NULL;
+    long today = dt_days(now->y, now->m, now->d);
+    double bs = 0;
+    size_t i;
+    char b[32];
+    char *r = NULL;
+    int want = key->dt & (DT_DATE | DT_TIME);
+
+    memset(&c, 0, sizeof c);
+    c.d = d;
+    c.w = &DATE_WORDS[d->L];
+    c.now = *now;
+    if (!d->n)
+        return NULL;
+    c.used = (unsigned char *)calloc(d->n + 4, 1);
+    c.nlen = (unsigned char *)calloc(d->n + 4, 1);
+    c.hour = (unsigned char *)calloc(d->n + 4, 1);
+    c.num = (int *)malloc((d->n + 4) * sizeof *c.num);
+    if (!c.used || !c.nlen || !c.hour || !c.num || dt_numbers(&c))
+        goto done;
+    dt_scan_dates(&c, key->dt, bare && want == DT_DATE);
+    if (want == DT_TIME) {
+        size_t w = 0;
+
+        for (i = 0; i < c.n; i++)                 /* "peste doua ore" */
+            if (c.used[c.a[i].t0] == 3)
+                c.a[w++] = c.a[i];
+        c.n = w;
+        dt_scan_times(&c, bare);
+    }
+    for (i = 0; i < c.n; i++) {
+        const DtHit *h = &c.a[i];
+        double s = h->tier;
+        size_t e = cue->start + cue->len;
+
+        if (st_tok_claimed(x, d, h->t0) && d->claim[h->t0] != 2)
+            continue;
+        if (want == DT_DATE) {
+            long z = dt_days(h->y, h->m, h->d);
+
+            if (((key->dt & DT_FUTURE) && z < today) || ((key->dt & DT_PAST) && z > today))
+                continue;
+            if (key->dt & DT_PAST)
+                s = h->tier == 3 ? 3 : 2;
+        }
+        if (h->neg)
+            s -= 10;
+        if (cue->ok && h->t0 >= cue->start && h->t0 <= e + PHRASE_STRUCT_NEAR)
+            s += 5 - 0.1 * (double)(h->t0 > e ? h->t0 - e : 0);
+        if (fix && !h->neg)
+            s += 0.5 * (double)i + 3;             /* "marti, ba nu, joi" */
+        if (!best || s > bs) {
+            best = h;
+            bs = s;
+        }
+    }
+    if (best && best->neg)
+        best = NULL;
+    if (best) {
+        if (want == DT_DATE)
+            snprintf(b, sizeof b, "%04d-%02d-%02d", (unsigned)best->y % 10000u, (unsigned)best->m % 100u,
+                     (unsigned)best->d % 100u);
+        else
+            snprintf(b, sizeof b, "%02u:%02u", (unsigned)best->h % 100u, (unsigned)best->mi % 100u);
+        r = st_dup(b, strlen(b));
+        for (i = best->t0; i <= best->t1 && i < d->n; i++)
+            d->claim[i] |= c.used[best->t0] == 3 ? 2 : 1;
+    }
+done:
+    free(c.used);
+    free(c.nlen);
+    free(c.hour);
+    free(c.num);
+    return r;
+}
+
+char *phrase_structurize_known(const char *json, const char *text, const char *lang,
+                               int flags, const char *known)
 {
     StKey *keys = NULL;
     size_t nk = 0, k, i, nctx = 0;
@@ -13078,6 +18542,11 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
     const char **ctx = NULL;
     StNums nums;
     int nums_ok = 0, any_missing = 0;
+    int asked, amends;
+    size_t kk, nmiss = 0, nstr = 0, nnum = 0, npers = 0, ndt = 0, only = 0;
+    int now_ok = 0;
+    DtNow now;
+    Lang ask;                      /* language of "please_clarify" */
     SBuf sb;
 
     memset(&c, 0, sizeof c);
@@ -13090,11 +18559,22 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
         text = "";
     if (st_parse_template(json, &keys, &nk))
         return NULL;
+    asked = st_read_known(known, keys, nk);
+    for (k = 0; k < nk; k++)
+        if (!keys[k].had) {
+            nmiss++;
+            nstr += keys[k].type == ST_STRING && !keys[k].person;    /* "strada Cluj 5" */
+            nnum += keys[k].type == ST_NUMBER;
+            npers += keys[k].person != 0;
+            ndt += keys[k].type == ST_DATE;
+            only = k;
+        }
 
     if (!lang || !lang[0] || (lower(lang[0]) == 'a' && word_equals(lang, strlen(lang), "auto")))
-        lang = phrase_detect_language(text);
-    strncpy(lc, lang, sizeof lc - 1);
+        lang = NULL;
+    strncpy(lc, lang ? lang : phrase_detect_language(text), sizeof lc - 1);
     lc[sizeof lc - 1] = 0;
+    ask = lang_from_code(lc);
     {
         static const char *const CODE[L_COUNT] = { "en", "ro", "fr", "de", "es", "hu",
                                                    "sv", "tr", "nl", "pt", "ar" };
@@ -13130,6 +18610,19 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
             }
         }
         ctx[m] = NULL;
+        if (!lang && raw->n < 3) {   /* "500", "da": the template tells more */
+            SBuf all;
+
+            memset(&all, 0, sizeof all);
+            for (k = 0; k < m; k++)
+                if (ctx[k]) {
+                    sb_add(&all, ctx[k]);
+                    sb_add(&all, ". ");
+                }
+            if (all.p && !all.err)
+                ask = lang_from_code(phrase_detect_language(all.p));
+            free(all.p);
+        }
         fixed = phrase_correct(text, lc, ctx, 0);
     }
     if (fixed && strcmp(fixed, text) != 0) {
@@ -13140,23 +18633,103 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
     c.raw = raw;
     c.cor = cor ? cor : raw;
 
-    /* pass 1: values chosen by their meaning (enumerations, lists, flags) */
-    for (k = 0; k < nk; k++) {
-        StKey *key = &keys[k];
+    /* a template of nothing but the name, or one place, day or hour, is a question
+     * already asked: "Popescu", "10" are answers on the first call too */
+    if (!asked && raw->n <= 4 && nk && nmiss == nk &&
+        (npers == nk || (nk == 1 && (keys[0].type == ST_NAME || keys[0].type == ST_DATE))))
+        asked = 1;
+    amends = asked && st_corrects(raw);
+
+    /* dates and times first: their numbers belong to nothing else */
+    for (kk = 0; kk < 2 * nk; kk++) {
+        StKey *key = &keys[k = kk % nk];
+        size_t open = 0;
+        StHit cue;
+        char *v;
+
+        if (key->type != ST_DATE || key->had != (kk >= nk))
+            continue;
+        if (!now_ok) {
+            dt_now(known, &now);
+            now_ok = 1;
+        }
+        for (i = 0; i < nk; i++)
+            open += keys[i].type == ST_DATE && !keys[i].had && keys[i].dt == key->dt;
+        if (key->had && open)
+            continue;
+        cue = st_find_cue(raw, key, 1);
+        v = dt_find(&c, key, &now, &cue,
+                    asked && !key->had && (nmiss == 1 || (raw->n <= 3 && open == 1 && ndt == 1)),
+                    st_corrects(raw));
+        if (v) {
+            free(key->rstr);
+            key->rstr = v;
+            key->rtype = 0;
+            key->found = 1;
+        }
+    }
+
+    /* pass 1: values chosen by their meaning (enumerations, lists, flags).
+     * The missing keys choose first; a value that is known changes only when
+     * the text says so. */
+    for (kk = 0; kk < 2 * nk; kk++) {
+        StKey *key = &keys[k = kk % nk];
         StDoc *d = c.cor;
 
-        if (key->type == ST_ENUM) {
+        if (key->had != (kk >= nk))
+            continue;
+
+        if (key->person && key->had) {
+            /* a known name changes when the text says so: "nu, ma numesc ...",
+             * "prenumele este Vasile" */
+            char *v = st_find_person(&c, raw, amends && raw->n <= 4, key->person);
+            size_t at = c.pers[0];
+
+            if (v && (amends || (at > 0 && st_gap_clear(raw, at - 1) && st_name_lead(raw, at - 1)))) {
+                free(key->rstr);
+                key->rstr = v;
+                key->rtype = 0;
+            } else {
+                free(v);
+            }
+        } else if (key->person) {
+            char *v = st_find_person(&c, raw, asked && (npers == nmiss || raw->n <= 3), key->person);
+
+            if (v) {
+                key->rstr = v;
+                key->rtype = 0;
+                key->found = 1;
+            }
+        } else if (key->type == ST_NAME) {
+            char *v = st_find_name(&c, raw, key, asked, amends, nstr);
+
+            if (v) {
+                free(key->rstr);
+                key->rstr = v;
+                key->rtype = 0;
+                key->found = 1;
+            }
+        } else if (key->type == ST_ENUM) {
             StHit cue = st_find_cue(d, key, 1), bh;
             double bs = 0;
             int bi = -1;
 
             memset(&bh, 0, sizeof bh);
-            for (i = 0; i < key->nopt; i++) {
+            bi = st_in_range(&c, raw, key, flags, &bh);
+            for (i = bi < 0 ? 0 : key->nopt; i < key->nopt; i++) {
                 StHit h = st_find_opt(d, &key->opt[i]);
                 double sc;
 
                 if (!h.ok)
                     continue;
+                if (key->had && (st_tok_claimed(&c, d, h.start) ||
+                                 !(amends || nstr == 0 ||
+                                   (cue.ok && cue.score >= PHRASE_STRUCT_THRESHOLD &&
+                                    st_dist(&cue, &h) <= PHRASE_STRUCT_NEAR))))
+                    continue;
+                if (key->had && st_negated(d, h.start, h.len) &&
+                    strcmp(key->opt[i].val, key->rstr) == 0)
+                    continue;                     /* "nu Constanta, Cluj" */
                 sc = h.score;
                 if (cue.ok && st_dist(&cue, &h) <= PHRASE_STRUCT_NEAR)
                     sc += 0.10;
@@ -13166,7 +18739,7 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
                     bh = h;
                 }
             }
-            if (bi < 0 && cue.ok && cue.score >= PHRASE_STRUCT_THRESHOLD) {
+            if (bi < 0 && !key->had && cue.ok && cue.score >= PHRASE_STRUCT_THRESHOLD) {
                 for (i = 0; i < key->nopt; i++)        /* "other" */
                     if (st_is_other(key->opt[i].val)) {
                         bi = (int)i;
@@ -13176,16 +18749,21 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
             if (bi >= 0) {
                 key->found = 1;
                 key->rtype = 0;
+                free(key->rstr);
                 key->rstr = st_dup(key->opt[bi].val, strlen(key->opt[bi].val));
                 if (bh.ok)
-                    st_claim(&c, d, bh.start, bh.len);
+                    st_claim(&c, bh.score > 1.0 ? raw : d, bh.start, bh.len);
             }
         } else if (key->type == ST_ARRAY) {
-            key->rsel = (unsigned char *)calloc(key->nopt + 1, 1);
+            if (!key->rsel)
+                key->rsel = (unsigned char *)calloc(key->nopt + 1, 1);
             for (i = 0; i < key->nopt && key->rsel; i++) {
                 StHit h = st_find_opt(d, &key->opt[i]);
 
-                if (h.ok && !st_negated(d, h.start, h.len)) {
+                if (h.ok && key->had && st_negated(d, h.start, h.len)) {
+                    key->rsel[i] = 0;             /* no longer wanted */
+                    key->found = memchr(key->rsel, 1, key->nopt) != NULL;
+                } else if (h.ok && !st_negated(d, h.start, h.len)) {
                     key->rsel[i] = 1;
                     key->found = 1;
                     key->rtype = 3;
@@ -13216,13 +18794,19 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
         }
     }
 
-    /* pass 2: values read from the words around the key (numbers, names) */
-    for (k = 0; k < nk; k++) {
-        StKey *key = &keys[k];
+    /* pass 2: values read from the words around the key (numbers, names). Known
+     * keys go first here: they only take what the text gives them by name
+     * ("suma este 600"), which must not go to the age that is still open. */
+    for (kk = 0; kk < 2 * nk; kk++) {
+        StKey *key = &keys[k = kk % nk];
+
+        if (key->had != (kk < nk))
+            continue;
 
         if (key->type == ST_NUMBER) {
             StHit cue;
             const StNum *nm;
+            int old;
             int listmode = (flags & (PHRASE_STRUCT_NUM_CONCAT | PHRASE_STRUCT_NUM_ARRAY)) != 0;
 
             if (!nums_ok) {
@@ -13230,6 +18814,8 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
                     goto done;
                 nums_ok = 1;
             }
+            if (listmode && key->had)
+                continue;
             if (listmode) {                       /* every number of the text */
                 SBuf cat;
                 size_t q;
@@ -13268,8 +18854,20 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
                 continue;
             }
             cue = st_find_cue(c.raw, key, 1);
-            nm = st_pick_number(&c, c.raw, &nums, &cue);
+            if (key->had && (!cue.ok || cue.score < PHRASE_STRUCT_FLAG_THRESHOLD))
+                continue;
+            nm = st_pick_number(&c, c.raw, &nums, &cue, key,
+                                asked && nnum == 1 && !key->had);
+            if (nm && key->had) {                 /* right next to its name */
+                size_t e = cue.start + cue.len;
+
+                if (nm->t0 >= e ? nm->t0 - e > 2 : nm->t1 + 1 != cue.start)
+                    nm = NULL;
+            }
+            old = nm && st_old_lei(c.raw, nm, st_key_money(key) ? flags : 0);
             if (nm) {
+                free(key->rstr);
+                key->rstr = NULL;
                 key->found = 1;
                 if (nm->text && !(flags & PHRASE_STRUCT_NUM_TRANSLATE)) {
                     size_t a2 = c.raw->t[nm->t0].off,
@@ -13279,7 +18877,7 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
                     key->rstr = st_dup(text + a2, b2 - a2);
                 } else {
                     key->rtype = 1;
-                    key->rnum = nm->v;
+                    key->rnum = old ? nm->v / 10000 : nm->v;
                 }
                 st_claim(&c, c.raw, nm->t0, nm->t1 - nm->t0 + 1);
             }
@@ -13287,10 +18885,15 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
             StHit cue = st_find_cue(c.raw, key, 1);
             size_t vs, vl;
 
+            if (key->person)
+                continue;
+            if (key->had && (!cue.ok || cue.score < PHRASE_STRUCT_FLAG_THRESHOLD))
+                continue;
             if (st_pick_string(&c, c.raw, &cue, &vs, &vl)) {
                 size_t a = c.raw->t[vs].off,
                        b = c.raw->t[vs + vl - 1].off + c.raw->t[vs + vl - 1].len;
 
+                free(key->rstr);
                 key->rstr = st_dup(text + a, b - a);
                 if (key->rstr) {
                     key->found = 1;
@@ -13301,13 +18904,42 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
         }
     }
 
+    /* a bare "da" / "nu" answers the one flag that is still open */
+    if (asked) {
+        StKey *b = NULL;
+        size_t nb = 0;
+        int yn = st_yes_no(raw);
+
+        for (k = 0; k < nk; k++)
+            if (keys[k].type == ST_BOOL && !keys[k].found) {
+                b = &keys[k];
+                nb++;
+            }
+        if (nb == 1 && yn >= 0) {
+            b->found = 1;
+            b->rtype = 2;
+            b->rbool = yn;
+        }
+    }
+
     /* pass 3 (optional): strings that nothing else explains */
-    if (flags & PHRASE_STRUCT_SPECULATE) {
+    if ((flags & PHRASE_STRUCT_SPECULATE) && !(asked && st_noise(raw))) {
+        /* the only thing that was asked for: the answer is the value */
+        if (asked && nmiss == 1 && keys[only].type == ST_STRING && !keys[only].found &&
+            (!keys[only].person || (raw->n <= 3 && !st_bw(raw, 0) && raw->t[0].len > 2)) &&
+            st_bare_answer(raw)) {
+            size_t a2 = raw->t[0].off, b2 = raw->t[raw->n - 1].off + raw->t[raw->n - 1].len;
+
+            keys[only].rstr = st_dup(text + a2, b2 - a2);
+            keys[only].rtype = 0;
+            keys[only].found = keys[only].rstr != NULL;
+        }
         for (k = 0; k < nk; k++) {
             StKey *key = &keys[k];
             size_t vs, vl;
 
             if (key->type != ST_STRING || key->found ||
+                key->person ||
                 !st_pick_unknown(&c, c.raw, &vs, &vl))
                 continue;
             {
@@ -13339,6 +18971,8 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
             st_out_num(&sb, key->rnum);
         } else if (key->rtype == 2) {
             sb_add(&sb, key->rbool ? "1" : "0");
+        } else if (key->rtype == 6) {                /* a known number */
+            sb_add(&sb, key->rstr);
         } else if (key->rtype == 4) {                /* digits of all numbers */
             if (key->rstr[0] != '0' && strlen(key->rstr) <= 15)
                 sb_add(&sb, key->rstr);
@@ -13377,6 +19011,7 @@ char *phrase_structurize_ex(const char *json, const char *text, const char *lang
                 first = 0;
             }
         sb_add(&sb, "]");
+        st_clarify(&sb, ask, keys, nk);
     }
     sb_add(&sb, "\n}");
     if (!sb.err)
@@ -13396,7 +19031,1274 @@ done:
     return out;
 }
 
+char *phrase_structurize_ex(const char *json, const char *text, const char *lang,
+                            int flags)
+{
+    return phrase_structurize_known(json, text, lang, flags, NULL);
+}
+
 char *phrase_structurize(const char *json, const char *text, const char *lang)
 {
     return phrase_structurize_ex(json, text, lang, 0);
+}
+
+/* ====================================================================== */
+/*  Label matching: several expressions per label, sentence vectors       */
+/* ====================================================================== */
+
+/* Headwords that say little about the subject of a sentence, whatever the
+ * language: they hardly move the sentence vector. */
+static const char *const GENERIC_HEAD[] = {
+    "want", "wish", "please", "thank", "hello", "hi", "good", "daytime",
+    "which", "what", "how", "when", "where", "who", "much", "must", "need",
+    "rather", "know", "say", "make", "would", "like", NULL
+};
+
+static double sentence_weight(const Curve *c, size_t k)
+{
+    unsigned id = c->eid[k];
+
+    if (c->flag && (c->flag[k] & (CURVE_FLAG_FUNCTION | CURVE_FLAG_AUX)))
+        return 0.1;
+    if (id && id <= ENGLISH_WORD_COUNT &&
+        (entry_is_stopword(&english_words[id - 1]) ||
+         in_list(GENERIC_HEAD, english_words[id - 1].word)))
+        return 0.1;
+    return 1.0;
+}
+
+/* Vector id of word k of c in the sense closest to a content word of o. */
+static unsigned best_sense(const Curve *c, size_t k, const Curve *o)
+{
+    unsigned best = c->eid[k];
+    double bs = -2.0;
+    size_t s, j;
+
+    if (!c->alt || !c->alt[k * CURVE_ALT_MAX])
+        return best;
+    for (s = 0; s <= CURVE_ALT_MAX; s++) {
+        unsigned id = s ? c->alt[k * CURVE_ALT_MAX + s - 1] : c->eid[k];
+        VecRef a, b;
+
+        if (!vec_ref(id, &a))
+            continue;
+        for (j = 0; j < o->n_ctrl; j++) {
+            double d;
+
+            if (sentence_weight(o, j) < 1.0 || !vec_ref(o->eid[j], &b))
+                continue;
+            d = vec_dot(&a, &b);
+            if (d > bs) {
+                bs = d;
+                best = id;
+            }
+        }
+    }
+    return best;
+}
+
+/* Adds the weighted word vectors of c to v[0..vec_dim); returns the norm. */
+static double sentence_vec(const Curve *c, const Curve *other, float *v)
+{
+    double n = 0.0;
+    size_t k, i;
+
+    for (i = 0; i < vec_dim; i++)
+        v[i] = 0.0f;
+    for (k = 0; k < c->n_ctrl; k++) {
+        VecRef r;
+        float w;
+
+        if (!vec_ref(best_sense(c, k, other), &r))
+            continue;
+        w = (float)sentence_weight(c, k) * r.scale;
+        for (i = 0; i < vec_dim; i++)
+            v[i] += w * (r.f ? r.f[i] : (float)r.q[i]);
+    }
+    for (i = 0; i < vec_dim; i++)
+        n += (double)v[i] * v[i];
+    return sqrt(n);
+}
+
+double phrase_sentence_similarity(const Curve *a, const Curve *b)
+{
+    float stack[2 * 512], *va = stack, *vb, *heap = NULL;
+    double na, nb, d = 0.0;
+    size_t i;
+
+    if (!a || !b || !a->n_ctrl || !b->n_ctrl || !a->eid || !b->eid)
+        return 0.0;
+    pc_init();
+    if (!vec_data)
+        return 0.0;
+    if (vec_dim > 512) {
+        va = heap = malloc(2 * vec_dim * sizeof *heap);
+        if (!heap)
+            return 0.0;
+    }
+    vb = va + vec_dim;
+    na = sentence_vec(a, b, va);
+    nb = sentence_vec(b, a, vb);
+    if (na > 1e-9 && nb > 1e-9) {
+        for (i = 0; i < vec_dim; i++)
+            d += (double)va[i] * vb[i];
+        d = vec_cos_to_sim(d / (na * nb));
+    }
+    free(heap);
+    return d;
+}
+
+/* Score of the query against one expression of a label. */
+static double match_score(const Curve *q, const Curve *e)
+{
+    double div, s, v;
+
+    s = polyline_similarity_ex(q, e, PHRASE_MATCH_SEGMENT, NULL, NULL);
+    if (!vec_data)
+        return s;
+    (void)polyline_score(q, e, &div);
+    v = phrase_sentence_similarity(q, e) / div;
+    return (1.0 - PHRASE_MATCH_SENTENCE) * s + PHRASE_MATCH_SENTENCE * v;
+}
+
+char *phrase_label_name(const char *label)
+{
+    StList ex;
+    char *val = NULL;
+
+    if (!label)
+        return NULL;
+    memset(&ex, 0, sizeof ex);
+    if (st_parse_item(label, &val, &ex, 0)) {
+        free(val);
+        val = NULL;
+    }
+    st_list_free(&ex);
+    return val;
+}
+
+char *phrase_heard_as(const char *text, const char *const *list, size_t count,
+                      const char *lang)
+{
+    const char **ctx;
+    char *fixed;
+    size_t i, n = 0;
+    SBuf all;
+
+    if (!text || !list || !count || count > PHRASE_HEARD_MAX_LIST)
+        return NULL;
+    ctx = malloc((count + 1) * sizeof *ctx);
+    if (!ctx)
+        return NULL;
+    for (i = 0; i < count; i++)
+        if (list[i] && list[i][0])
+            ctx[n++] = list[i];
+    ctx[n] = NULL;
+    memset(&all, 0, sizeof all);
+    if (!lang || !lang[0] || word_equals(lang, strlen(lang), "auto")) {
+        /* a few broken words do not tell the language, the list does */
+        for (i = 0; i < n; i++) {
+            sb_add(&all, ctx[i]);
+            sb_add(&all, ". ");
+        }
+        lang = all.p && !all.err ? phrase_detect_language(all.p) : NULL;
+    }
+    fixed = n ? phrase_correct(text, lang, ctx, 0) : NULL;
+    free(all.p);
+    free((void *)ctx);
+    if (fixed && strcmp(fixed, text) == 0) {
+        free(fixed);
+        fixed = NULL;
+    }
+    return fixed;
+}
+
+static int lang_is_auto(const char *lang)
+{
+    return !lang || !lang[0] || word_equals(lang, strlen(lang), "auto");
+}
+
+/* Labels are short and few; passages of a document are read as they are: what
+ * follows costs more than comparing them. */
+#define LABEL_MAX_BYTES 160
+#define LABEL_MAX_LIST  200
+
+static int is_label(const char *s, size_t count)
+{
+    return count <= LABEL_MAX_LIST && memchr(s, 0, LABEL_MAX_BYTES + 1) != NULL;
+}
+
+/* The language of a list of labels: `lang`, unless it is not given or the
+ * labels are plainly written in another one (a Romanian caller, English
+ * department names). "" = every phrase has its own (no list of labels). */
+static void list_lang(const char *const *list, size_t count, const char *lang, char out[8])
+{
+    SBuf all;
+    size_t i;
+    double e = 0.0;
+    const char *d = lang_is_auto(lang) ? "" : lang;
+
+    memset(&all, 0, sizeof all);
+    for (i = 0; i < count && count <= LABEL_MAX_LIST; i++)
+        if (list[i] && list[i][0] && is_label(list[i], count)) {
+            sb_add(&all, list[i]);
+            sb_add(&all, ". ");
+        }
+    if (all.p && !all.err &&
+        (lang_is_auto(lang) || (e = phrase_words_exists(all.p, lang)) < 0.8)) {
+        const char *x = phrase_detect_language(all.p);
+
+        if (lang_is_auto(lang) || phrase_words_exists(all.p, x) >= e + 0.2)
+            d = x;
+    }
+    strncpy(out, d, 7);
+    out[7] = 0;
+    free(all.p);
+}
+
+/* The language of one text next to a list in `llang`: that one, unless more
+ * of its words (by more than `more`) exist in the language it looks like.
+ * Returns the share of its words that exist there. */
+static double item_lang(const char *text, const char *llang, double more, char out[8])
+{
+    const char *d = llang;
+    double e = llang[0] ? phrase_words_exists(text, llang) : 0.0, x;
+
+    if (e < 1.0 - more) {
+        d = phrase_detect_language(text);
+        x = strcmp(d, llang) != 0 ? phrase_words_exists(text, d) : e;
+        if (llang[0] && x <= e + more)
+            d = llang;
+        else
+            e = x;
+    }
+    strncpy(out, d, 7);
+    out[7] = 0;
+    return e;
+}
+
+/* The ways to read a label: 0 as it is, 1 with its typing errors corrected (""
+ * = it has none), then each of its alternatives, "secretariat/post office".
+ * malloc'd, NULL = no more. */
+static char *label_reading(const char *label, size_t which, const char *lang, double exists)
+{
+    const char *p = label, *e;
+    char *r;
+    size_t n;
+    int fix = which > 0 && exists < 1.0;
+
+    if (which == 1 && !fix)
+        return st_dup("", 0);
+    if (which > 1) {
+        size_t k = 0;
+
+        which--;
+
+        for (e = p; ; e++) {
+            if (*e && !((*e == '/' || *e == '|') &&
+                        !(e > label && st_is_ad(e[-1]) && st_is_ad(e[1]))))
+                continue;
+            k++;
+            if (k == which) {
+                if (!*e && which == 1)
+                    return NULL;                  /* no alternatives */
+                break;
+            }
+            if (!*e)
+                return NULL;
+            p = e + 1;
+        }
+        n = (size_t)(e - p);
+    } else {
+        n = strlen(label);
+    }
+    r = st_dup(p, n);
+    if (r && fix && phrase_words_exists(r, lang) < 1.0) {
+        char *f = phrase_correct(r, lang, NULL, 0);
+
+        if (f && phrase_words_exists(f, lang) > phrase_words_exists(r, lang)) {
+            free(r);
+            r = f;
+            f = NULL;
+            which = 0;
+        }
+        free(f);
+    }
+    if (r && fix && which == 1 && n == strlen(label))
+        *r = 0;                                   /* nothing to correct */
+    return r;
+}
+
+/* 1 when the text as it was written settles the matter: no second reading. */
+static int heard_clear(double best, double second)
+{
+    return best >= PHRASE_HEARD_CLEAR && best - second >= PHRASE_HEARD_MARGIN;
+}
+
+int phrase_bestmatch(const char *text, const char *const *list, size_t count,
+                     const PhraseBestOpt *opt, double *scores, double *score,
+                     char **heard_as)
+{
+    static const PhraseBestOpt DEF = { NULL, 0, 0, 0.0, 1.0 };
+    double bests = 0.0, second = 0.0;
+    int best = -1, pass;
+    char *fixed = NULL, llang[8], qlang[8], ilang[8];
+    DetectMemo *memo;
+    size_t i, k;
+
+    if (!opt)
+        opt = &DEF;
+    if (score)
+        *score = 0.0;
+    if (heard_as)
+        *heard_as = NULL;
+    for (i = 0; scores && i < count; i++)
+        scores[i] = -1.0;
+    if (!text || !list || count > INT_MAX)
+        return -1;
+    pc_init();
+    memo = detect_begin(count);
+    list_lang(list, count, opt->lang, llang);
+    if (lang_is_auto(opt->lang)) {
+        item_lang(text, llang, 0.2, qlang);
+    } else {
+        strncpy(qlang, opt->lang, sizeof qlang - 1);
+        qlang[sizeof qlang - 1] = 0;
+    }
+    for (pass = 0; pass < 2; pass++) {
+        const char *t = text;
+        double scale = 1.0;
+        Curve a;
+        int n;
+
+        if (pass) {
+            if (!(opt->flags & PHRASE_HEARD) || heard_clear(bests, second))
+                break;
+            fixed = phrase_heard_as(text, list, count, opt->lang);
+            if (!fixed)
+                break;
+            t = fixed;
+            scale = PHRASE_HEARD_SCALE;
+        }
+        n = opt->curves ? phrase_to_curve(t, &a, qlang)
+                        : phrase_to_polyline(t, &a, qlang, opt->flags);
+        for (i = 0; n > 0 && i < count; i++) {
+            double si = -1.0, exists = 1.0;
+            char *read = NULL;
+            int label;
+
+            if (!list[i] || !list[i][0])
+                continue;
+            label = is_label(list[i], count);
+            if (label)
+                exists = item_lang(list[i], llang, 0.3, ilang);
+            for (k = 0; !k || (label && (read = label_reading(list[i], k, ilang, exists)) != NULL); k++) {
+                const char *e = k ? read : list[i], *el = label ? ilang : opt->lang;
+                double ratio = 1.0, s;
+                Curve b;
+
+                if (!*e) {
+                    free(read);
+                    read = NULL;
+                    continue;
+                }
+                if ((opt->curves ? phrase_to_curve(e, &b, el)
+                                 : phrase_to_polyline(e, &b, el, opt->flags)) > 0) {
+                    if (opt->curves)
+                        s = curve_similarity(&a, &b);
+                    else if (opt->min_ratio < 1.0)
+                        s = polyline_similarity_ex(&a, &b, opt->threshold, &ratio, NULL);
+                    else
+                        s = polyline_similarity(&a, &b);
+                    s *= scale;
+                    if (s > opt->threshold && s > si && (opt->curves || ratio >= opt->min_ratio))
+                        si = s;
+                }
+                curve_free(&b);
+                free(read);
+                read = NULL;
+            }
+            if (si < 0.0)
+                continue;
+            if (scores && si > scores[i])
+                scores[i] = si;
+            if (si > bests) {
+                if (best != (int)i)
+                    second = bests;
+                bests = si;
+                best = (int)i;
+                if (pass && heard_as && !*heard_as) {
+                    *heard_as = fixed;
+                    fixed = NULL;
+                }
+            } else if (si > second && best != (int)i) {
+                second = si;
+            }
+        }
+        curve_free(&a);
+    }
+    detect_end(memo);
+    free(fixed);
+    if (score)
+        *score = bests;
+    return best;
+}
+
+static int match_labels_as_is(const char *text, const char *const *labels,
+                              size_t count, const char *lang, int flags,
+                              PhraseMatch *out);
+
+int phrase_match_labels(const char *text, const char *const *labels,
+                        size_t count, const char *lang, int flags,
+                        PhraseMatch *out)
+{
+    PhraseMatch m, h;
+    char *fixed;
+
+    match_labels_as_is(text, labels, count, lang, flags, &m);
+    if ((flags & PHRASE_HEARD) && !heard_clear(m.score, m.second_score) &&
+        (fixed = phrase_heard_as(text, labels, count, lang)) != NULL) {
+        match_labels_as_is(fixed, labels, count, lang, flags, &h);
+        free(fixed);
+        if (h.index >= 0 && h.score * PHRASE_HEARD_SCALE > m.score) {
+            h.score *= PHRASE_HEARD_SCALE;
+            h.second_score *= PHRASE_HEARD_SCALE;
+            h.margin = h.score - h.second_score;
+            h.corrected = 1;
+            m = h;
+        }
+    }
+    if (out)
+        *out = m;
+    return m.index;
+}
+
+static int match_labels_as_is(const char *text, const char *const *labels,
+                              size_t count, const char *lang, int flags,
+                              PhraseMatch *out)
+{
+    PhraseMatch m;
+    Curve q;
+    size_t i, k;
+    char llang[8], qlang[8], ilang[8];
+
+    memset(&m, 0, sizeof m);
+    m.index = m.second = -1;
+    if (out)
+        *out = m;
+    if (!text || !labels || !count)
+        return -1;
+    pc_init();
+
+    list_lang(labels, count, lang, llang);
+    if (lang_is_auto(lang)) {
+        item_lang(text, llang, 0.2, qlang);
+    } else {
+        strncpy(qlang, lang, sizeof qlang - 1);
+        qlang[sizeof qlang - 1] = '\0';
+    }
+    if (phrase_to_polyline(text, &q, qlang, flags) <= 0) {
+        curve_free(&q);
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        StList ex;
+        char *val = NULL;
+        double best = 0.0;
+
+        if (!labels[i])
+            continue;
+        memset(&ex, 0, sizeof ex);
+        if (st_parse_item(labels[i], &val, &ex, 0) == 0) {
+            for (k = 0; k <= ex.n; k++) {          /* the name, then the ( ) */
+                const char *e = k ? ex.v[k - 1] : val;
+                char *read;
+                size_t r;
+                double exists;
+
+                if (!e || !e[0])
+                    continue;
+                if (is_label(e, count)) {
+                    exists = item_lang(e, llang, 0.3, ilang);
+                } else {
+                    exists = 1.0;
+                    strncpy(ilang, llang[0] ? llang : phrase_detect_language(e), sizeof ilang - 1);
+                    ilang[sizeof ilang - 1] = 0;
+                }
+                for (r = 0; (r < 1 || is_label(e, count)) &&
+                            (read = label_reading(e, r, ilang, exists)) != NULL; r++) {
+                    Curve c;
+
+                    if (!*read) {
+                        free(read);
+                        continue;
+                    }
+                    if (phrase_to_polyline(read, &c, ilang, flags) > 0) {
+                        double s = match_score(&q, &c);
+                        if (s > best)
+                            best = s;
+                    }
+                    curve_free(&c);
+                    free(read);
+                }
+            }
+        }
+        free(val);
+        st_list_free(&ex);
+        if (best > m.score) {
+            m.second = m.index;
+            m.second_score = m.score;
+            m.index = (int)i;
+            m.score = best;
+        } else if (best > m.second_score) {
+            m.second = (int)i;
+            m.second_score = best;
+        }
+    }
+    curve_free(&q);
+    m.margin = m.score - m.second_score;
+    if (out)
+        *out = m;
+    return m.index;
+}
+
+/* ====================================================================== */
+/*  One phrase against many: PhraseIndex                                  */
+/* ====================================================================== */
+/*
+ * Thousands of phrases use few different words, so the index keeps every
+ * distinct word once ("term") and the phrases as lists of terms. A search
+ *   1. bounds the similarity of every query word and every term from above,
+ *      with an int8 dot product and a chart distance;
+ *   2. gives every phrase an upper bound of its score from that table (what
+ *      the score would be if word order were perfect and nothing
+ *      contradicted);
+ *   3. scores phrases exactly, with word_sim(), from the highest bound down,
+ *      and stops when no bound can beat the results found so far.
+ * The scores are those of polyline_similarity_ex(), not approximations.
+ */
+
+#define PX_EDGE 1                /* may not start or end a segment */
+#define PX_NOUN 2
+#define PX_VERB 4
+#define PX_CANVERB 8
+
+typedef struct {
+    Wd       wd;                 /* imp, flag, verb ... belong to the post */
+    unsigned alt[CURVE_ALT_MAX];
+    unsigned next;               /* hash chain: term + 1 */
+} PxTerm;
+
+typedef struct {
+    double imp;
+    unsigned term;
+    unsigned char flag, bits;
+} PxPost;
+
+typedef struct {                 /* one sense of a term */
+    float x, y;
+    unsigned term;
+    unsigned char dom, vec;
+} PxSense;
+
+struct PhraseIndex {
+    char      lang[8];
+    int       flags;
+    PxTerm   *term;    size_t nterm, cterm;
+    unsigned *hash;    size_t nhash;             /* term + 1 */
+    PxSense  *sense;   size_t nsense, csense;
+    signed char *q;                              /* nsense rows of dim */
+    float    *qs;                                /* scale of every row */
+    float    *qe;                                /* rounding error of every row */
+    size_t    dim;
+    uint32_t  space;                             /* vec_hash when built */
+    PxPost   *post;    size_t npost, cpost;
+    size_t   *off;                               /* n + 1 */
+    double   *sum;                               /* importance per phrase */
+    size_t    n, cn;
+};
+
+static int px_grow(void **v, size_t *cap, size_t need, size_t size)
+{
+    size_t c = *cap ? *cap : 64;
+    void *p;
+
+    if (need <= *cap)
+        return 0;
+    while (c < need)
+        c *= 2;
+    p = realloc(*v, c * size);
+    if (!p)
+        return -1;
+    *v = p;
+    *cap = c;
+    return 0;
+}
+
+/* int8 copy of a unit vector: v = scale * q, off by at most *err (length of
+ * the difference), so a dot product is off by at most ea + eb + ea * eb. */
+static float px_quant(const VecRef *r, size_t dim, signed char *q, float *err)
+{
+    float mx = 0.0f, s;
+    double e = 0.0;
+    size_t k;
+
+    for (k = 0; k < dim; k++) {
+        float v = (r->f ? r->f[k] : (float)r->q[k]) * r->scale;
+        if (v < 0)
+            v = -v;
+        if (v > mx)
+            mx = v;
+    }
+    s = mx > 0.0f ? mx / 127.0f : 1.0f;
+    for (k = 0; k < dim; k++) {
+        float o = (r->f ? r->f[k] : (float)r->q[k]) * r->scale, v = o / s;
+        q[k] = (signed char)(v < 0 ? v - 0.5f : v + 0.5f);
+        e += ((double)o - s * q[k]) * ((double)o - s * q[k]);
+    }
+    *err = (float)sqrt(e) + 1e-6f;
+    return s;
+}
+
+PC_HOT static int px_dot(const signed char *PC_RESTRICT a, const signed char *PC_RESTRICT b, size_t n)
+{
+    int acc = 0;
+    size_t k;
+
+    for (k = 0; k < n; k++)
+        acc += (int)a[k] * (int)b[k];
+    return acc;
+}
+
+/* best[k] = max(best[k], row[k]) */
+PC_HOT static void px_max(float *PC_RESTRICT best, const float *PC_RESTRICT row, size_t n)
+{
+    size_t k;
+
+    for (k = 0; k < n; k++)
+        best[k] = best[k] > row[k] ? best[k] : row[k];
+}
+
+static unsigned px_hash(const Wd *w, const unsigned *alt)
+{
+    unsigned h = hash_bytes(w->key, strlen(w->key));
+    size_t k;
+
+    h = (h ^ w->eid) * 16777619u;
+    h = (h ^ (unsigned)(w->fn * 2 + w->dom * 4)) * 16777619u;
+    for (k = 0; k < CURVE_ALT_MAX; k++)
+        h = (h ^ alt[k]) * 16777619u;
+    return h ^ (h >> 15);
+}
+
+static int px_rehash(PhraseIndex *ix, size_t nh)
+{
+    unsigned *h = calloc(nh, sizeof *h);
+    size_t i;
+
+    if (!h)
+        return -1;
+    free(ix->hash);
+    ix->hash = h;
+    ix->nhash = nh;
+    for (i = 0; i < ix->nterm; i++) {
+        size_t s = px_hash(&ix->term[i].wd, ix->term[i].alt) & (nh - 1);
+        ix->term[i].next = h[s];
+        h[s] = (unsigned)i + 1;
+    }
+    return 0;
+}
+
+static int px_sense(PhraseIndex *ix, const Wd *w, unsigned term)
+{
+    size_t c0 = ix->csense, i = ix->nsense;
+    VecRef r;
+
+    if (px_grow((void **)&ix->sense, &ix->csense, i + 1, sizeof *ix->sense))
+        return -1;
+    if (ix->csense != c0 && ix->dim) {
+        signed char *q = realloc(ix->q, ix->csense * ix->dim);
+        float *s, *e;
+
+        if (q)
+            ix->q = q;
+        s = realloc(ix->qs, ix->csense * sizeof *s);
+        if (s)
+            ix->qs = s;
+        e = realloc(ix->qe, ix->csense * sizeof *e);
+        if (e)
+            ix->qe = e;
+        if (!q || !s || !e) {
+            ix->csense = c0;
+            return -1;
+        }
+    }
+    ix->sense[i].x = (float)w->x;
+    ix->sense[i].y = (float)w->y;
+    ix->sense[i].dom = w->dom;
+    ix->sense[i].term = term;
+    ix->sense[i].vec = 0;
+    if (ix->dim && vec_ref(w->eid, &r)) {
+        ix->sense[i].vec = 1;
+        ix->qs[i] = px_quant(&r, ix->dim, ix->q + i * ix->dim, &ix->qe[i]);
+    }
+    ix->nsense++;
+    return 0;
+}
+
+/* The term of word w (added when it is new), -1 on error. */
+static long px_term(PhraseIndex *ix, const Wd *w)
+{
+    unsigned alt[CURVE_ALT_MAX] = { 0 }, t;
+    size_t s, k;
+    PxTerm *p;
+    Wd o;
+
+    if (w->alt)
+        memcpy(alt, w->alt, sizeof alt);
+    s = px_hash(w, alt);
+    for (t = ix->hash[s & (ix->nhash - 1)]; t; t = p->next) {
+        p = &ix->term[t - 1];
+        if (p->wd.eid == w->eid && p->wd.fn == w->fn && p->wd.dom == w->dom &&
+            p->wd.x == w->x && p->wd.y == w->y &&
+            memcmp(p->alt, alt, sizeof alt) == 0 && strcmp(p->wd.key, w->key) == 0)
+            return (long)t - 1;
+    }
+    if (px_grow((void **)&ix->term, &ix->cterm, ix->nterm + 1, sizeof *ix->term))
+        return -1;
+    if (ix->nterm >= ix->nhash && px_rehash(ix, ix->nhash * 2))
+        return -1;
+    t = (unsigned)ix->nterm;
+    if (px_sense(ix, w, t))
+        return -1;
+    for (k = 0; wd_sense(w, k, &o); k++)
+        if (px_sense(ix, &o, t))
+            return -1;
+    p = &ix->term[t];
+    p->wd = *w;
+    p->wd.txt = NULL;
+    p->wd.alt = NULL;
+    memcpy(p->alt, alt, sizeof alt);
+    s = px_hash(w, alt) & (ix->nhash - 1);
+    p->next = ix->hash[s];
+    ix->hash[s] = t + 1;
+    ix->nterm++;
+    return (long)t;
+}
+
+long phrase_index_add(PhraseIndex *ix, const char *phrase)
+{
+    Curve c;
+    Wd *w = NULL;
+    size_t k, cap;
+    double sum = 0.0;
+
+    if (!ix || !phrase || ix->n >= 0x7FFFFFFEu)
+        return -1;
+    if (!ix->lang[0])
+        strcpy(ix->lang, phrase_detect_language(phrase));
+    if (phrase_to_polyline(phrase, &c, ix->lang, ix->flags) < 0)
+        return -1;
+    cap = ix->cn;
+    if (px_grow((void **)&ix->off, &cap, ix->n + 2, sizeof *ix->off))
+        goto fail;
+    if (cap != ix->cn) {
+        double *s = realloc(ix->sum, cap * sizeof *s);
+        if (!s)
+            goto fail;
+        ix->sum = s;
+        ix->cn = cap;
+    }
+    if (ix->n == 0)
+        ix->off[0] = 0;
+    if (px_grow((void **)&ix->post, &ix->cpost, ix->npost + c.n_ctrl + 1, sizeof *ix->post))
+        goto fail;
+    if (c.n_ctrl) {
+        w = malloc(c.n_ctrl * sizeof *w);
+        if (!w || !extract_words(&c, w))
+            goto fail;
+    }
+    for (k = 0; k < c.n_ctrl; k++) {
+        long t = px_term(ix, &w[k]);
+        PxPost *o = &ix->post[ix->npost + k];
+
+        if (t < 0)
+            goto fail;
+        o->term = (unsigned)t;
+        o->imp = w[k].imp;
+        o->flag = w[k].flag;
+        o->bits = (unsigned char)((w[k].edge ? PX_EDGE : 0) | (w[k].nn ? PX_NOUN : 0) |
+                                  (w[k].vv ? PX_VERB : 0) | (w[k].verb ? PX_CANVERB : 0));
+        sum += w[k].imp;
+    }
+    ix->npost += c.n_ctrl;
+    ix->sum[ix->n] = sum;
+    ix->off[++ix->n] = ix->npost;
+    free(w);
+    curve_free(&c);
+    return (long)ix->n - 1;
+fail:
+    free(w);
+    curve_free(&c);
+    return -1;
+}
+
+void phrase_index_free(PhraseIndex *ix)
+{
+    if (!ix)
+        return;
+    free(ix->term);
+    free(ix->hash);
+    free(ix->sense);
+    free(ix->q);
+    free(ix->qs);
+    free(ix->qe);
+    free(ix->post);
+    free(ix->off);
+    free(ix->sum);
+    free(ix);
+}
+
+size_t phrase_index_count(const PhraseIndex *ix)
+{
+    return ix ? ix->n : 0;
+}
+
+PhraseIndex *phrase_index_new(const char *const *phrases, size_t count,
+                              const char *lang, int flags)
+{
+    PhraseIndex *ix;
+    size_t i;
+
+    pc_init();
+    ix = calloc(1, sizeof *ix);
+    if (!ix)
+        return NULL;
+    ix->flags = flags;
+    ix->dim = vec_data ? vec_dim : 0;
+    ix->space = vec_hash;
+    if (px_rehash(ix, 4096)) {
+        phrase_index_free(ix);
+        return NULL;
+    }
+    if (lang && lang[0] && !word_equals(lang, strlen(lang), "auto")) {
+        strncpy(ix->lang, lang, sizeof ix->lang - 1);
+    } else if (phrases && count) {      /* one language for the whole list */
+        SBuf all;
+        DetectMemo *memo;
+
+        memset(&all, 0, sizeof all);
+        for (i = 0; i < count && i < 2000; i++)
+            if (phrases[i]) {
+                sb_add(&all, phrases[i]);
+                sb_add(&all, ". ");
+            }
+        memo = detect_begin(count);
+        strcpy(ix->lang, all.p ? phrase_detect_language(all.p) : "en");
+        detect_end(memo);
+        free(all.p);
+    }
+    for (i = 0; phrases && i < count; i++)
+        if (phrase_index_add(ix, phrases[i] ? phrases[i] : "") < 0) {
+            phrase_index_free(ix);
+            return NULL;
+        }
+    return ix;
+}
+
+/* Upper bound of a whole-text score from the coverages. */
+static float px_bound(float cq, float iq, float cp, float ip, int cmp)
+{
+    float cov, ord, rev;
+
+    if (cmp == 0) {
+        cov = 0.5f * (cq / iq + cp / ip);
+        ord = (cq + cp) / (iq + ip);
+        if (ord > 1.0f)
+            ord = 1.0f;
+        rev = cov;
+    } else {
+        cov = cmp < 0 ? cq / iq : cp / ip;    /* cmp < 0: the query is shorter */
+        rev = cmp < 0 ? cp / ip : cq / iq;
+        ord = cov;
+    }
+    return (float)((cov + CURVE_POLY_ORDER * ord + CURVE_POLY_REVERSE * rev) /
+                   (1.0 + CURVE_POLY_ORDER + CURVE_POLY_REVERSE));
+}
+
+/* Hits are ordered by score, then by index. */
+static int px_worse(const PhraseHit *a, const PhraseHit *b)
+{
+    return a->score != b->score ? a->score < b->score : a->index > b->index;
+}
+
+static int px_hit_cmp(const void *a, const void *b)
+{
+    return px_worse(a, b) ? 1 : px_worse(b, a) ? -1 : 0;
+}
+
+/* h[0..n) is a heap with the worst hit on top. */
+static void px_sift(PhraseHit *h, size_t n)
+{
+    size_t i = 0;
+
+    for (;;) {
+        size_t c = 2 * i + 1, m = i;
+        PhraseHit t;
+
+        if (c < n && px_worse(&h[c], &h[m]))
+            m = c;
+        if (c + 1 < n && px_worse(&h[c + 1], &h[m]))
+            m = c + 1;
+        if (m == i)
+            return;
+        t = h[i];
+        h[i] = h[m];
+        h[m] = t;
+        i = m;
+    }
+}
+
+#define PX_BUCKETS 1024
+
+/* What the bound of a word pair needs to know about a sense of the query. */
+typedef struct {
+    float x, y, scale, err;
+    size_t word;
+    const Wd *w;
+    int vec, links;
+} PxQuery;
+
+/* chart part of sense_sim() for a distance of at least i units */
+#define PX_CHART 118
+static void px_chart_table(float *t)
+{
+    int i;
+
+    for (i = 0; i < PX_CHART; i++) {
+        double s = (exp(-i / CURVE_WORD_SIGMA) - CURVE_WORD_FLOOR) / (1.0 - CURVE_WORD_FLOOR);
+
+        s = s > 0.0 ? s : 0.0;
+        t[i] = (float)(CURVE_DIFF_SHARPEN != 1.0 ? pow(s, CURVE_DIFF_SHARPEN) : s) + 1e-6f;
+    }
+}
+
+size_t phrase_index_search(const PhraseIndex *ix, const char *text,
+                           double threshold, double segmentation_threshold,
+                           PhraseHit *out, size_t max)
+{
+    Curve qc;
+    Wd *qw = NULL, *qsn = NULL, *pw = NULL;
+    size_t nq, st, i, j, k, p, nqs = 0, found = 0, cpw = 0, nwin = 0;
+    float *F = NULL, *tmax = NULL, *ub = NULL, *best = NULL, *qimp = NULL, *pre = NULL;
+    double *D = NULL, *M = NULL, iq = 0.0;
+    float chart[PX_CHART];
+    PxQuery *pq = NULL;
+    signed char *qq = NULL;
+    unsigned char *have = NULL;       /* 1: the exact row of D is filled in */
+    unsigned *head = NULL, *next = NULL;
+    struct { unsigned st, len; float imp; } *win = NULL;
+    int seg = segmentation_threshold > 0.0, b;
+    const char *lang;
+
+    if (!ix || !text || !out || !max || !ix->n)
+        return 0;
+    pc_init();
+    if (ix->dim != (vec_data ? vec_dim : 0) || ix->space != vec_hash)
+        return 0;                         /* other vectors: build it again */
+    if (threshold < 0.0)
+        threshold = 0.0;
+    lang = phrase_words_exists(text, ix->lang) >= 0.5 ? ix->lang
+                                                      : phrase_detect_language(text);
+    if (phrase_to_polyline(text, &qc, lang, ix->flags) <= 0) {
+        curve_free(&qc);
+        return 0;
+    }
+    nq = qc.n_ctrl;
+    st = (nq + 3) & ~(size_t)3;
+    qw = malloc(nq * sizeof *qw);
+    qsn = malloc(nq * (CURVE_ALT_MAX + 1) * sizeof *qsn);
+    pq = malloc(nq * (CURVE_ALT_MAX + 1) * sizeof *pq);
+    F = calloc(ix->nterm * st + 1, sizeof *F);
+    D = malloc((ix->nterm * nq + 1) * sizeof *D);
+    tmax = calloc(ix->nterm + 1, sizeof *tmax);
+    have = calloc(ix->nterm + 1, 1);
+    ub = malloc(ix->n * sizeof *ub);
+    next = malloc(ix->n * sizeof *next);
+    head = calloc(PX_BUCKETS + 1, sizeof *head);
+    best = malloc(st * sizeof *best);
+    qimp = calloc(st, sizeof *qimp);
+    pre = malloc((nq + 1) * sizeof *pre);
+    win = malloc((nq * POLYSEG_MAX_WORDS + 1) * sizeof *win);
+    if (!qw || !qsn || !pq || !F || !D || !tmax || !have || !ub || !next || !head ||
+        !best || !qimp || !pre || !win || !extract_words(&qc, qw))
+        goto done;
+
+    /* ---- 1. words of the query against the terms ---- */
+    for (i = 0; i < nq; i++) {
+        iq += qw[i].imp;
+        qimp[i] = (float)qw[i].imp;
+        qsn[nqs] = qw[i];
+        pq[nqs++].word = i;
+        for (k = 0; wd_sense(&qw[i], k, &qsn[nqs]); k++)
+            pq[nqs++].word = i;
+    }
+    qq = malloc(nqs * ix->dim + 1);
+    if (!qq)
+        goto done;
+    for (i = 0; i < nqs; i++) {
+        VecRef r;
+
+        pq[i].w = &qsn[i];
+        pq[i].x = (float)qsn[i].x;
+        pq[i].y = (float)qsn[i].y;
+        pq[i].links = (qsn[i].la | qsn[i].lb) != 0;
+        pq[i].vec = ix->dim && vec_ref(qsn[i].eid, &r);
+        if (pq[i].vec)
+            pq[i].scale = px_quant(&r, ix->dim, qq + i * ix->dim, &pq[i].err);
+    }
+    px_chart_table(chart);
+    for (i = 0; i < ix->nsense; i++) {
+        const PxSense *s = &ix->sense[i];
+        const PxTerm *tm = &ix->term[s->term];
+        size_t tl = topic_lower((int)s->x, (int)s->y);
+        unsigned long long tp = s->dom != DOMAIN_UNKNOWN && tl < topic_n &&
+                                topic_pos[tl].x == (int)s->x && topic_pos[tl].y == (int)s->y
+                                ? topic_pos[tl].m : 0;
+        float *f = F + (size_t)s->term * st, *mx = &tmax[s->term];
+        const signed char *sq = ix->q + i * ix->dim;
+
+        for (j = 0; j < nqs; j++) {
+            const PxQuery *e = &pq[j];
+            float dx = s->x - e->x, dy = s->y - e->y, d2 = dx * dx + dy * dy, u = 0.0f;
+            int unk = (s->dom == DOMAIN_UNKNOWN) + (e->w->dom == DOMAIN_UNKNOWN);
+
+            if (unk == 2) {                       /* spelling decides */
+                Wd t = tm->wd;
+
+                u = (float)sense_sim(e->w, &t) + 1e-6f;
+            } else {
+                int sd = s->dom && s->dom == e->w->dom;
+                float dc = sd ? (float)(CURVE_DOMAIN_CLOSER * PX_CHART) : (float)PX_CHART;
+
+                if (d2 < dc * dc) {
+                    if (d2 == 0.0f)
+                        u = 1.0f;                 /* the same entry */
+                    else if (unk)
+                        u = (float)CURVE_UNKNOWN_MAXSIM;
+                    else
+                        u = chart[(int)(sqrtf(d2) / (sd ? (float)CURVE_DOMAIN_CLOSER : 1.0f))
+                                  ];
+                }
+                if (e->links && (tm->wd.la | tm->wd.lb))
+                    u = 1.0f;
+                if (e->vec && s->vec && u < 1.0f) {
+                    float c = (float)px_dot(qq + j * ix->dim, sq, ix->dim) *
+                              e->scale * ix->qs[i] +
+                              e->err + ix->qe[i] + e->err * ix->qe[i];
+
+                    if (sd)
+                        c += (float)CURVE_VEC_DOMAIN_BOOST;
+                    c = (float)((c - CURVE_VEC_FLOOR) / (1.0 - CURVE_VEC_FLOOR)) + 1e-6f;
+                    if (c > 0.0f) {
+                        if (c > 1.0f)
+                            c = 1.0f;
+                        c = CURVE_VEC_SHARPEN == 1.5 ? c * sqrtf(c)
+                                                     : powf(c, (float)CURVE_VEC_SHARPEN);
+                        c += 1e-6f;
+#if CURVE_VEC_COMBINE == 2
+                        u = 1.0f - (1.0f - u) * (1.0f - c);
+#else
+                        if (c > u)
+                            u = c;
+#endif
+                    }
+                }
+            }
+            if (tp & e->w->tp) {
+                float t = (float)topic_sim(tp, e->w->tp) + 1e-6f;
+
+                u = t > u ? t : u;
+            }
+            if (u < (float)SND_SCALE) {
+                float h = (float)sound_sim(e->w, &tm->wd) + 1e-6f;
+
+                if (h > 2e-6f && h > u)
+                    u = h;
+            }
+            if (u > f[e->word]) {
+                f[e->word] = u;
+                if (u > *mx)
+                    *mx = u;
+            }
+        }
+    }
+
+    /* ---- 2. upper bounds ---- */
+    if (seg)                                      /* usable segments of the query */
+        for (k = 1; k <= POLYSEG_MAX_WORDS && k < nq; k++)
+            for (i = 0; i + k <= nq; i++)
+                if (window_ok(qw + i, k, k >= 2)) {
+                    double s = 0.0;
+
+                    for (j = i; j < i + k; j++)
+                        s += qw[j].imp;
+                    win[nwin].st = (unsigned)i;
+                    win[nwin].len = (unsigned)k;
+                    win[nwin++].imp = (float)s;
+                }
+    for (p = 0; p < ix->n; p++) {
+        const PxPost *o = ix->post + ix->off[p];
+        size_t np = ix->off[p + 1] - ix->off[p];
+        float cp = 0.0f, cq = 0.0f, ip = (float)ix->sum[p], u;
+
+        ub[p] = -1.0f;
+        for (j = 0; j < np; j++)
+            cp += (float)o[j].imp * tmax[o[j].term];
+        if (cp <= 0.0f)
+            continue;
+        memset(best, 0, st * sizeof *best);
+        for (j = 0; j < np; j++)
+            if (tmax[o[j].term] > 0.0f)
+                px_max(best, F + (size_t)o[j].term * st, st);
+        for (i = 0; i < nq; i++)
+            cq += qimp[i] * best[i];
+        u = px_bound(cq, (float)iq, cp, ip, nq < np ? -1 : nq > np);
+        if (seg) {
+            size_t mn = nq < np ? nq : np;
+            size_t maxw = mn < POLYSEG_MAX_WORDS ? mn : POLYSEG_MAX_WORDS;
+            size_t minw = mn == 1 ? 1 : POLYSEG_MIN_WORDS;
+            float uw = 0.0f, v;
+
+            if (nq >= np) {
+                pre[0] = 0.0f;
+                for (i = 0; i < nq; i++)
+                    pre[i + 1] = pre[i] + qimp[i] * best[i];
+                for (k = 0; k < nwin; k++) {
+                    if (win[k].len < minw)
+                        continue;
+                    if (win[k].len > maxw)
+                        break;
+                    v = px_bound(pre[win[k].st + win[k].len] - pre[win[k].st], win[k].imp,
+                                 cp, ip, win[k].len < np ? -1 : 0);
+                    if (v > uw)
+                        uw = v;
+                }
+            }
+            if (np >= nq)
+                for (i = 0; i < np; i++) {
+                    float c = 0.0f, m = 0.0f;
+
+                    if (o[i].bits & PX_EDGE)
+                        continue;
+                    for (k = 1; k <= maxw && i + k <= np; k++) {
+                        const PxPost *e = &o[i + k - 1];
+
+                        c += (float)e->imp * tmax[e->term];
+                        m += (float)e->imp;
+                        if (k < minw || k == np || (e->bits & PX_EDGE))
+                            continue;
+                        v = px_bound(c, m, cq, (float)iq, k < nq ? -1 : 0);
+                        if (v > uw)
+                            uw = v;
+                    }
+                }
+            uw = (float)((1.0 - POLYSEG_WHOLE_BLEND) * uw + POLYSEG_WHOLE_BLEND * u);
+            if (uw > u)
+                u = uw;
+        }
+        u += 1e-5f;                               /* float rounding */
+        if (u <= threshold)
+            continue;
+        ub[p] = u;
+        b = (int)(u * PX_BUCKETS);
+        if (b > PX_BUCKETS)
+            b = PX_BUCKETS;
+        next[p] = head[b];
+        head[b] = (unsigned)p + 1;
+    }
+
+    /* ---- 3. exact scores, best bounds first ---- */
+    for (b = PX_BUCKETS; b >= 0; b--) {
+        unsigned e;
+
+        if (found == max && b < PX_BUCKETS && (b + 1.0) / PX_BUCKETS < out[0].score)
+            break;
+        for (e = head[b]; e; e = next[e - 1]) {
+            const PxPost *o = ix->post + ix->off[e - 1];
+            size_t np = ix->off[e] - ix->off[e - 1];
+            PhraseHit h;
+            SimM sm;
+
+            if (found == max && ub[e - 1] < out[0].score)
+                continue;
+            if (np > cpw) {
+                size_t c = np + 32;
+
+                free(pw);
+                free(M);
+                pw = malloc(c * sizeof *pw);
+                M = malloc(c * nq * sizeof *M);
+                cpw = c;
+                if (!pw || !M)
+                    goto done;
+            }
+            for (j = 0; j < np; j++) {
+                const PxTerm *tm = &ix->term[o[j].term];
+
+                pw[j] = tm->wd;
+                pw[j].alt = tm->alt[0] ? tm->alt : NULL;
+                pw[j].imp = o[j].imp;
+                pw[j].flag = o[j].flag;
+                pw[j].edge = (o[j].bits & PX_EDGE) != 0;
+                pw[j].nn = (o[j].bits & PX_NOUN) != 0;
+                pw[j].vv = (o[j].bits & PX_VERB) != 0;
+                pw[j].verb = (o[j].bits & PX_CANVERB) != 0;
+                if (tmax[o[j].term] > 0.0f) {
+                    double *d = D + (size_t)o[j].term * nq;
+
+                    if (!have[o[j].term]) {
+                        const float *f = F + (size_t)o[j].term * st;
+
+                        have[o[j].term] = 1;
+                        for (k = 0; k < nq; k++)
+                            d[k] = f[k] > 0.0f ? word_sim(&qw[k], &pw[j]) : 0.0;
+                    }
+                    memcpy(M + j * nq, d, nq * sizeof *M);
+                }
+                else
+                    memset(M + j * nq, 0, nq * sizeof *M);
+            }
+            sm.s = M;
+            sm.da = 1;
+            sm.db = nq;
+            h.index = e - 1;
+            h.ratio = 1.0;
+            h.score = similarity_ex_wd(qw, nq, pw, np, sm, segmentation_threshold,
+                                       &h.ratio, NULL);
+            if (!(h.score > threshold))
+                continue;
+            if (found < max) {
+                size_t c = found++;               /* push */
+
+                out[c] = h;
+                while (c && px_worse(&out[c], &out[(c - 1) / 2])) {
+                    PhraseHit t = out[c];
+                    out[c] = out[(c - 1) / 2];
+                    out[(c - 1) / 2] = t;
+                    c = (c - 1) / 2;
+                }
+            } else if (px_worse(&out[0], &h)) {
+                out[0] = h;
+                px_sift(out, found);
+            }
+        }
+    }
+    qsort(out, found, sizeof *out, px_hit_cmp);
+done:
+    free(qw); free(qsn); free(pq); free(F); free(D); free(tmax); free(have);
+    free(ub); free(next); free(head); free(best); free(qimp); free(pre); free(win);
+    free(qq); free(pw); free(M);
+    curve_free(&qc);
+    return found;
 }

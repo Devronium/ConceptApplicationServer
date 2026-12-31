@@ -41,7 +41,29 @@ typedef struct {
                      /* NULL = unknown (hand-built curve: chart distance).   */
                      /* Vocabulary ids are only valid while that vocabulary  */
                      /* stays loaded: rebuild curves after changing it.      */
+    unsigned int *alt;   /* other senses of every control point:             */
+                     /* CURVE_ALT_MAX dictionary ids (entry + 1, 0 = none)    */
+                     /* per point, n_ctrl * CURVE_ALT_MAX entries. A word is  */
+                     /* compared in the sense that fits the other word best   */
+                     /* ("mare" = sea / great / big). NULL = none             */
+    unsigned char *flag; /* CURVE_FLAG_* bits of every control point (n_ctrl  */
+                     /* entries); NULL = unknown (hand-built curve)          */
 } Curve;
+
+/* Alternative senses kept per word (Curve.alt). */
+#define CURVE_ALT_MAX 4
+
+/* Bits of Curve.flag. */
+#define CURVE_FLAG_NEG      0x01  /* a negated verb: "nu vreau", "do not want" */
+#define CURVE_FLAG_AUXNEG   0x02  /* carried by a negated auxiliary:           */
+                                  /* "internet" in "nu am internet"            */
+#define CURVE_FLAG_AUXPOS   0x04  /* carried by an auxiliary: "am internet"    */
+#define CURVE_FLAG_AUX      0x08  /* is an auxiliary (be, have, can, will ...) */
+#define CURVE_FLAG_FUNCTION 0x10  /* function word of the phrase's language    */
+#define CURVE_FLAG_KEEP     0x20  /* function word that carries meaning (nu,   */
+                                  /* da, not, nicht ...)                       */
+#define CURVE_FLAG_HEARD    0x40  /* from speech recognition (PHRASE_HEARD)     */
+#define CURVE_FLAG_POLARITY (CURVE_FLAG_NEG | CURVE_FLAG_AUXNEG | CURVE_FLAG_AUXPOS)
 
 /* Bits of Curve.pos (same values as BASIC_WORD_NOUN / BASIC_WORD_VERB of
  * english_words.h). */
@@ -206,7 +228,8 @@ const char *phrase_detect_language(const char *phrase);
  *     also on the same const Curve. A thread must not modify or free a Curve
  *     that another thread is reading.
  *   - The configuration functions phrase_vectors_load*(),
- *     phrase_vectors_unload(), phrase_vocab_load*() and phrase_vocab_unload()
+ *     phrase_vectors_unload(), phrase_vocab_load*(), phrase_vocab_unload()
+ *     and phrase_alias_add()
  *     are serialised with each other and with the initialisation. They
  *     replace data that comparisons read, so do not call them while another
  *     thread is comparing or building curves: configure first, then start the
@@ -310,7 +333,8 @@ double phrase_vectors_coverage(void);/* share of entries that have a vector  */
  * tools/build_vectors.py (--vocab-top N, --vocab-words FILE, --vocab-out
  * FILE). Words are looked up by a folded key (lowercase, diacritics removed),
  * so "Intrerup" finds "întrerup". Only words the dictionary does not know are
- * looked up.
+ * looked up; an inflected form that is not listed is tried again as its base
+ * form (lucrati -> lucra), with the suffix rules of the language.
  *
  * A vocabulary is tied to the dictionary vectors it was built with (a
  * checksum of their rows): it is refused with -2 when they differ, and it is
@@ -348,6 +372,18 @@ size_t phrase_vocab_size(void);
  * dictionary (stemming included) nor in the vocabulary are touched.
  */
 #define PHRASE_FIX_TYPOS 0x02
+
+/*
+ * Flag for phrase_to_polyline(), phrase_match_labels() and phrase_index_new(): the text comes from speech recognition. Words of the
+ * two phrases that sound alike then match, for reduced credit, even when both
+ * are real words ("citirea condorului" / "citirea contorului"), and a phrase
+ * made of unknown words only is kept instead of giving no points. Set it for
+ * the phrase that was heard; it is enough on one side.
+ *
+ * Without the flag only words the library does not know at all are compared by
+ * sound ("contorolui" / "contorului").
+ */
+#define PHRASE_HEARD 0x04
 
 /*
  * Returns a corrected copy of `phrase` (malloc'd, free() it), or NULL on
@@ -419,6 +455,8 @@ void curve_free(Curve *c);
  * noun cannot outweigh an exact match of another word. A word's second sense
  * can be declared in english_word_links[] (english_words.h): linked headwords
  * (root / radish) are related to the given degree however far apart they sit.
+ * Words that belong together at work without meaning the same (courier, mail,
+ * address; theft, police) are listed in WORD_TOPICS[] (word_aliases.h).
  *
  * Contradictions are penalised: the chart puts opposites (happy/sad,
  * good/bad, hot/cold, big/small, male/female words) on opposite sides of its
@@ -426,7 +464,18 @@ void curve_free(Curve *c);
  * alignment as an unmatched word of the other phrase from the opposite pole
  * ("the king is happy" / "the king is sad"), the score is divided by
  * 1 + 2 * (share of the phrases' importance that is contradicted). Function
- * words never count. Negation ("not fast" vs "slow") is not understood.
+ * words never count.
+ *
+ * Negation: when a verb of one phrase is matched by the same or a similar verb
+ * of the other and only one of the two is negated ("vreau sa platesc" / "nu
+ * vreau sa platesc", "it works" / "it does not work"), or the same word is
+ * carried by an auxiliary with different polarity ("am internet" / "nu am
+ * internet"), CURVE_NEG_SHARE is added to the contradicted share, which halves
+ * the score. A phrase without a verb ("probleme cu internetul") contradicts
+ * neither. Turkish verbs carry the negation as a suffix (calismiyor, gelmedi,
+ * yapamam); a bare "-ma / -me" is taken as the noun ("fatura odeme") unless "!"
+ * follows. Not understood: opposites ("not fast" = "slow").
+ *
  * Typical values: identical 1.0, paraphrase 0.5..0.9, unrelated < 0.15,
  * same sentence with one opposite word 0.3..0.6.
  * Curves not built by phrase_to_curve()/phrase_to_polyline() (no word
@@ -592,6 +641,152 @@ int polyline_similarity_bestmatch_ex(const Curve *a, const Curve *list,
                                      double segmentation_threshold,
                                      double *best_score, double *best_ratio,
                                      PolySegment *best_seg);
+
+/* ------------------------------------------------------------------ */
+/* Choosing a label (intent, menu entry) for a text                   */
+/* ------------------------------------------------------------------ */
+
+/* Similarity in [0,1] of the overall subject of two phrases: the cosine of
+ * their mean word vectors (function words and words such as "want", "please",
+ * "how" hardly count), through the CURVE_VEC_FLOOR / CURVE_VEC_SHARPEN
+ * kernel. No word order, no negation. 0 without word vectors. */
+double phrase_sentence_similarity(const Curve *a, const Curve *b);
+
+#define PHRASE_MATCH_SENTENCE 0.5  /* share of the sentence similarity; the   */
+                                   /* rest is polyline_similarity_ex()        */
+#define PHRASE_MATCH_SEGMENT  0.7  /* its segmentation_threshold              */
+
+typedef struct {
+    int    index;          /* best label, -1 = none                           */
+    double score;          /* its score, [0,1]                                */
+    int    second;         /* runner-up, -1 = none                            */
+    double second_score;
+    double margin;         /* score - second_score: when it is small, ask     */
+                           /* ("did you mean ... or ...?")                    */
+    int    corrected;      /* 1 = it was found in the corrected text, see     */
+                           /* PHRASE_HEARD: better ask before acting on it    */
+} PhraseMatch;
+
+/*
+ * Finds the label that `text` is about. A label may list other ways of saying
+ * it in ( ), separated by |, as in phrase_structurize():
+ *
+ *   "plata facturii(vreau sa platesc|unde pot plati|achitare factura)"
+ *
+ * The score of a label is the best one among its name and its expressions:
+ * the mean of polyline_similarity_ex() and phrase_sentence_similarity(), both
+ * lowered by contradictions (negation included). The scores are not those of
+ * polyline_similarity_bestmatch(): choose the thresholds again.
+ *
+ * lang NULL / "" / "auto": one language is detected for the whole list, and
+ * the text is read in it too when at least half of its words exist there.
+ * flags: as for phrase_to_polyline(); 0 is recommended, PHRASE_HEARD for text
+ * from speech recognition: unless the text itself matches clearly, it is also
+ * read as phrase_heard_as() corrects it with the words of the labels ("in
+ * genta" -> "urgenta"). That reading counts PHRASE_HEARD_SCALE and sets
+ * out->corrected when it wins.
+ * Returns the index of the best label, -1 when nothing matched at all; no
+ * threshold is applied. *out (may be NULL) receives the details.
+ */
+int phrase_match_labels(const char *text, const char *const *labels,
+                        size_t count, const char *lang, int flags,
+                        PhraseMatch *out);
+
+#ifndef PHRASE_HEARD_SCALE
+#define PHRASE_HEARD_SCALE    0.90 /* what a score of corrected text is worth */
+#endif
+#ifndef PHRASE_HEARD_CLEAR
+#define PHRASE_HEARD_CLEAR    0.50 /* no correction when the text as it is    */
+#endif                             /* scores this much ...                    */
+#define PHRASE_HEARD_MARGIN   0.10 /* ... and leads by this much              */
+#define PHRASE_HEARD_MAX_LIST 200  /* longer lists are not used: among so many */
+                                   /* words something always sounds alike      */
+
+/* `text` corrected with phrase_correct(), the words of the list (labels,
+ * phrases, NULL entries allowed) being the expected ones. malloc'd, free() it;
+ * NULL when there is nothing to correct or the list is too long. */
+char *phrase_heard_as(const char *text, const char *const *list, size_t count,
+                      const char *lang);
+
+/* The phrase of a list most similar to `text`: as *_similarity_bestmatch(),
+ * from the texts. With PHRASE_HEARD in flags the list also serves to correct
+ * the text, as in phrase_match_labels().
+ *
+ * Both functions read a label in several ways and keep the best score: as it
+ * is, with its typing errors corrected ("aquisitions"), and each alternative of
+ * "secretariat/post office" ('/' or '|') alone. The labels may be in another
+ * language than the text. */
+typedef struct {
+    const char *lang;      /* NULL = detect                                   */
+    int    flags;          /* as for phrase_to_polyline()                     */
+    int    curves;         /* 1 = phrase_to_curve() and curve_similarity()    */
+    double threshold;      /* only scores above it count                      */
+    double min_ratio;      /* >= 1: polyline_similarity(); below 1:           */
+                           /* polyline_similarity_ex(), segments of at least  */
+                           /* this share of the words                         */
+} PhraseBestOpt;
+
+/* Returns the index, -1 = none. opt NULL: { NULL, 0, 0, 0.0, 1.0 }. scores (may
+ * be NULL) receives count values, -1 = not above the threshold. *heard_as (may
+ * be NULL) is the corrected text when the best score comes from it (free() it),
+ * else NULL. */
+int phrase_bestmatch(const char *text, const char *const *list, size_t count,
+                     const PhraseBestOpt *opt, double *scores, double *score,
+                     char **heard_as);
+
+/* Name of such a label, without the ( ) part; malloc'd, free() it. */
+char *phrase_label_name(const char *label);
+
+/* ------------------------------------------------------------------ */
+/* One phrase against many (thousands)                                */
+/* ------------------------------------------------------------------ */
+/*
+ * polyline_similarity_bestmatch() compares the query with every curve in
+ * turn. For a large list that does not change with every query, build an index
+ * once and search it: the scores are the same, the search is a hundred times
+ * faster or more, because equal words are compared once and only the phrases
+ * that can still win are scored.
+ *
+ *   PhraseIndex *ix = phrase_index_new(phrases, 10000, "ro", 0);
+ *   PhraseHit hit[5];
+ *   size_t n = phrase_index_search(ix, text, 0.3, 0.0, hit, 5);
+ *   if (n) puts(phrases[hit[0].index]);
+ *   phrase_index_free(ix);
+ *
+ * An index holds what it needs: the phrases may be freed after the call. Any
+ * number of threads may search one index at the same time; phrase_index_add()
+ * and phrase_index_free() need it for themselves. Build it after
+ * phrase_alias_add() and after loading vectors or a vocabulary; when these
+ * change, build it again.
+ */
+typedef struct PhraseIndex PhraseIndex;
+
+typedef struct {
+    size_t index;          /* position of the phrase in the list            */
+    double score;          /* polyline_similarity_ex(text, phrase), [0,1]   */
+    double ratio;          /* its segment_ratio: 1.0 = whole texts          */
+} PhraseHit;
+
+/* lang NULL / "" / "auto": one language is detected for the whole list.
+ * flags: as for phrase_to_polyline(). count may be 0 (phrases NULL): add them
+ * later. NULL entries count as empty phrases. NULL on out of memory. */
+PhraseIndex *phrase_index_new(const char *const *phrases, size_t count,
+                              const char *lang, int flags);
+
+/* Appends a phrase; returns its index, -1 on error. */
+long phrase_index_add(PhraseIndex *ix, const char *phrase);
+
+/* Finds the (at most) `max` best phrases for `text` with a score above
+ * `threshold`, best first (equal scores: lowest index first), and returns how
+ * many there are. segmentation_threshold: as in polyline_similarity_ex();
+ * 0 = whole texts only, which is faster. The text is read in the language of
+ * the index when at least half of its words exist there. */
+size_t phrase_index_search(const PhraseIndex *ix, const char *text,
+                           double threshold, double segmentation_threshold,
+                           PhraseHit *out, size_t max);
+
+size_t phrase_index_count(const PhraseIndex *ix);
+void   phrase_index_free(PhraseIndex *ix);
 
 /* ------------------------------------------------------------------ */
 /* Document splitting (txt / md) for retrieval                        */
@@ -815,6 +1010,34 @@ void phrase_document_curves_free(Curve *list, size_t count);
 int phrase_word_exists(const char *word, const char *language);
 
 /*
+ * Teaches the library a word: `word` of language `lang` (give it explicitly)
+ * becomes another name of the dictionary entry whose English headword is
+ * `headword`. Use it for the vocabulary of your field:
+ *
+ *   phrase_alias_add("robinet", "valve", "ro");
+ *   phrase_alias_add("sold", "balance", "ro");
+ *
+ * Give the base form; inflected forms ("robinetul", "soldului") are found
+ * with the suffix rules of the language. If the dictionary already knows the
+ * word (sold = hip), the new meaning is added as another sense. Adding a word
+ * again replaces its headword. A few everyday Romanian words are built in
+ * (ALIAS_BUILTIN in phrase_curve.c).
+ * Returns 0, or -1 when `headword` is not in the dictionary or out of memory.
+ * A configuration function: see "Thread safety". Curves built earlier keep
+ * the old meaning.
+ */
+int phrase_alias_add(const char *word, const char *headword, const char *lang);
+
+/* Adds a proper name. type: "prenume", "judet", "localitate" (or another word
+ * for them, see phrase_structurize()), or a kind of your own, which "@kind" in
+ * a template then stands for: phrase_name_add("strada", "Aleea Rozelor", "ro").
+ * Names equal only themselves: "din Cluj" and "din Brasov" are not similar.
+ * "~Name": also a common word, taken as the name only with a capital letter or
+ * after words such as "ma numesc", "orasul". Returns 0, or -1 on error. Call it
+ * at start-up, before other threads use the library. */
+int phrase_name_add(const char *type, const char *name, const char *lang);
+
+/*
  * Fraction of the words of `phrase` that exist in the dictionary, in
  * [0, 1]: 0 = none of them, 1 = all of them, 0.5 = half, 0.333 = a third...
  * The phrase is split into words exactly as phrase_to_curve() does, and
@@ -880,6 +1103,8 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
  *                                 value is not special; "other" (altul,
  *                                 autre, ...) is chosen when the key was
  *                                 asked but none of the values matched
+ *                                 An expression may be a range of numbers:
+ *                                 "high(>=4000)|mid(1600-3999)|none(<1600)"
  *   "amount due": 0               a number (any number except 1): digits
  *                                 (100000, 100 000, 100.000, 2,5); written
  *                                 forms (zece mii, 10 milioane, 10k) are
@@ -892,6 +1117,46 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
  *   "hobbies": ["hiking(do you like walking/hiking)", "walking"]
  *                                 an array: every listed value that matches,
  *                                 with the same ( ) notation as above
+ *
+ *   "county": "@judet"            a proper name of that kind (word_names.h, or
+ *                                 added with phrase_name_add()), in its proper
+ *                                 spelling: "din iasi" -> "Iași". Kinds:
+ *                                   @prenume  @first_name ...  a first name
+ *                                   @nume     @name ...  first name + surname
+ *                                   @nume_familie  @surname ...  the surname
+ *                                   @judet    @county @region @state ...
+ *                                   @localitate @oras @city @town ...
+ *                                 or your own ("@strada"). In Romanian the
+ *                                 county also follows from the town. A name
+ *                                 misheard after "din", "orasul" ... is
+ *                                 recognised by its sound ("bucur esti").
+ *
+ *   "when": "@data"               a date, returned as ISO "2026-12-10":
+ *                                 "maine", "peste 3 zile", "acum doua
+ *                                 saptamani", "sambata" (the next one),
+ *                                 "sambata viitoare" (the one of next week),
+ *                                 "luni saptamana viitoare", "10 decembrie"
+ *                                 (this year), "pe 5" (the next 5th),
+ *                                 "10.12.2026" (in English 12/10/2026).
+ *                                 "31 februarie", "saptamana viitoare" are no
+ *                                 dates. Names: @data @date @datum @fecha
+ *                                 @tarih. @data_viitoare / @future_date never
+ *                                 gives a day before today ("5 ianuarie" said
+ *                                 in December is next year's), @data_trecuta /
+ *                                 @past_date never one after it.
+ *   "at": "@ora"                  a time of day, returned as "HH:MM": "la ora 10
+ *                                 si jumatate", "8 fara un sfert", "diseara la
+ *                                 8", "peste doua ore", "la pranz". Hours 1 to 6
+ *                                 without a part of the day are in the afternoon
+ *                                 ("la 3" = 15:00). Names: @ora @time @hora
+ *                                 @heure @uhrzeit @saat @tijd @tid @ido.
+ *                                 "Now" is the local time of the machine; to set
+ *                                 it, pass "$now": "2026-12-31T09:20" among the
+ *                                 known values of phrase_structurize_known().
+ *   A short answer to a template that asks only for the name (or for one place,
+ *   day or hour) needs no introduction: "Popescu", "da, Popescu", "10". When the
+ *   template has other keys too, pass the asked ones as empty known values
+ *   ({"nume": ""}).
  *
  * ( ) holds the expressions to look for, separated by | (the key's own name
  * is used when there is none). They are matched by meaning, with the same
@@ -906,6 +1171,12 @@ char *phrase_curves_to_svg(const Curve *curve_list, size_t curve_list_size);
  * The result keeps the keys in the template's order, without the ( ) part.
  * A value that is not in the text is "" (for every type) and its key is
  * listed in "$missing", which is added only when something is missing.
+ * "please_clarify" is then added too: a sentence that asks for those fields, in
+ * the language used: "Va rugam sa specificati suma, contact si servicii!"
+ * (with diacritics). The fields are called by their keys, "_" read as a space.
+ * A key can carry the name to say in [ ], in front of the ( ) part:
+ * "suma[suma dorita](cat doriti)": 0 is returned as "suma" and asked for as
+ * "suma dorita". Without a ( ) part that name is also listened for.
  * Comments and other junk around the entries of the template (and trailing
  * commas) are ignored.
  *
@@ -938,6 +1209,9 @@ char *phrase_structurize(const char *json, const char *text, const char *lang);
  *   PHRASE_STRUCT_NUM_ARRAY      the same numbers as an array of strings:
  *       ["1", "2", "5", "10", "25", "40"]. Wins over NUM_CONCAT. Implies
  *       NUM_TRANSLATE.
+ *   PHRASE_STRUCT_OLD_LEI        Romanian: amounts said in millions are old
+ *       lei ("pensie de 27 de milioane" -> 2700), unless "ron", "lei noi",
+ *       "euro" follows. "... milioane vechi" is always converted.
  *   PHRASE_STRUCT_SPECULATE      a string key ("name": "") that was not found
  *       takes the first run of words that nothing else explains: words that
  *       are not in the dictionary (or capitalised words inside a sentence)
@@ -949,8 +1223,37 @@ char *phrase_structurize(const char *json, const char *text, const char *lang);
 #define PHRASE_STRUCT_NUM_CONCAT    0x02
 #define PHRASE_STRUCT_NUM_ARRAY     0x04
 #define PHRASE_STRUCT_SPECULATE     0x08
+#define PHRASE_STRUCT_OLD_LEI       0x10
 
 char *phrase_structurize_ex(const char *json, const char *text, const char *lang,
                             int flags);
+
+/*
+ * The same with what is known already: `known` is a JSON object, usually the
+ * result of the call before (or NULL). Its values are taken over, the text
+ * fills in the rest, and "$missing" / "please_clarify" name what is still open:
+ *
+ *   result = NULL;
+ *   do {
+ *       text = <what the caller says>;
+ *       result = phrase_structurize_known(template, text, "ro",
+ *                                         PHRASE_STRUCT_SPECULATE, result);
+ *       <say "please_clarify" when there is one>
+ *   } while (there was one);           (free() the former result each time)
+ *
+ *   - Keys the template does not have, empty values, and values the template
+ *     does not allow (a county that is not in the list) are ignored.
+ *   - A missing key has the first choice of what the text says. A known value
+ *     changes only when the text names it ("suma este 600") or, for a value
+ *     from a list, takes it back ("nu, din Cluj"); when no string is open, which
+ *     could contain it ("strada Cluj 5"), saying another value is enough. Lists grow, and lose what is
+ *     refused ("nu mai vreau internet").
+ *   - When `known` has a key of the template, even an empty one, a question was
+ *     asked: "da" / "nu" then answers the only flag that is still open, and with
+ *     PHRASE_STRUCT_SPECULATE a short answer is the value of the only string
+ *     that is still open ("strada Florilor 5").
+ */
+char *phrase_structurize_known(const char *json, const char *text, const char *lang,
+                               int flags, const char *known);
 
 #endif
