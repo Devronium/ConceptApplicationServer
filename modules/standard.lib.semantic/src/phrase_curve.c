@@ -15326,6 +15326,41 @@ static int st_range(const char *e, double *lo, double *hi)
     return 1;
 }
 
+/* An expression of the option is itself negative: "nu am internet" */
+static int st_opt_neg(const StDoc *d, const StOpt *o)
+{
+    size_t i;
+
+    for (i = 0; i < o->ex.n; i++)
+        if (st_expr_has_neg(d, o->ex.v[i]))
+            return 1;
+    return 0;
+}
+
+/* "nu merge internetul": what is negated is that it works; the internet is what
+ * the caller talks about. Not so in "nu vreau internet". */
+static int st_out_of_order(const StDoc *d, const StHit *h)
+{
+    static const char *const RUN[] = { "operate", "work", "function", "go", "run", "start",
+                                       "load", NULL };
+    size_t j = h->start < 3 ? 0 : h->start - 3, e = h->start + h->len + 3;
+    int neg = 0;
+
+    for (; j < e && j < d->n; j++) {
+        const BasicWord *bw = st_bw(d, j);
+
+        if (neg && j > 0 && !st_gap_clear(d, j - 1))
+            neg = 0;
+        if (st_is_neg(d, j))
+            neg = 3;
+        else if (neg && bw && in_list(RUN, bw->word))
+            return 1;
+        else if (neg)
+            neg--;
+    }
+    return 0;
+}
+
 static StHit st_find_opt(StDoc *d, const StOpt *o)
 {
     StHit best, h;
@@ -15694,7 +15729,8 @@ static void st_scan_digits(const StDoc *d, StNums *out, unsigned char *used,
                 j += sl + 3;
             }
         }
-        if (j + 1 < n && (s[j] == '.' || (!listmode && s[j] == ',')) && st_is_ad(s[j + 1])) {
+        if (j + 1 < n && (s[j] == '.' || (!listmode && s[j] == ',')) && st_is_ad(s[j + 1]) &&
+            !(first > 1 && s[i] == '0')) {           /* "0722.123.456" */
             double f = 0, sc = 0.1;
 
             j++;
@@ -15775,7 +15811,8 @@ static int st_one_word(const StDoc *d, size_t i)
 
 /* A run of written-out numeral words starting at token i. Returns the number
  * of tokens it covers, 0 if there is no number. */
-static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *used)
+static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *used,
+                        int listmode)
 {
     double total = 0, cur = 0, v, v2;
     size_t j, last = i;
@@ -15799,6 +15836,13 @@ static size_t st_numrun(const StDoc *d, size_t i, StNums *out, unsigned char *us
         if (k == NW_UNIT) {
             double low = fmod(cur, 100.0);
 
+            if (listmode && v == 0) {             /* "zero sapte doi doi": digits */
+                if (!have) {
+                    have = 1;
+                    last = j;
+                }
+                break;
+            }
             if (!(cur == 0 || low == 0 || (low >= (d->L == L_TR ? 10 : 20) && fmod(low, 10.0) == 0 && v < 10)))
                 break;
             cur += v;
@@ -15856,7 +15900,7 @@ static int st_find_numbers(const StDoc *d, StNums *out, int listmode)
     memset(out, 0, sizeof *out);
     st_scan_digits(d, out, used, listmode);
     for (i = 0; i < d->n;) {
-        size_t c = used[i] ? 0 : st_numrun(d, i, out, used);
+        size_t c = used[i] ? 0 : st_numrun(d, i, out, used, listmode);
 
         i += c ? c : 1;
     }
@@ -15904,6 +15948,8 @@ static int st_num_kind(const StDoc *d, const StNum *x)
     char f[80];
     size_t a = x->t1 + 1;
 
+    if (x->v >= 1e12)                             /* a personal code, an account */
+        return 0;
     a += st_word_is(d, a, "de");
     if (a < d->n && st_tokfold(d, a, f, sizeof f)) {
         if (in_list(ST_MONEY, f))
@@ -15954,7 +16000,7 @@ static const StNum *st_pick_number(const StCtx *c, const StDoc *d,
                                    const StKey *key, int alone)
 {
     const StNum *best = NULL, *only = NULL, *money = NULL;
-    size_t i, cand = 0, bd = (size_t)-1;
+    size_t i, cand = 0, nmoney = 0, bd = (size_t)-1;
     int amount = st_key_money(key), same = 1, pass;
 
     for (i = 0; i < nums->n; i++) {
@@ -15968,7 +16014,7 @@ static const StNum *st_pick_number(const StCtx *c, const StDoc *d,
             only = x;
         else if (only->v != x->v)
             same = 0;
-        if (k == 2 && !money)
+        if (k == 2 && nmoney++ == 0)
             money = x;
     }
     for (i = nums->n; alone && cand > 1 && i-- > 0;) {     /* "2 000, pardon, 3 000" */
@@ -16002,6 +16048,8 @@ static const StNum *st_pick_number(const StCtx *c, const StDoc *d,
                 best = x;
             }
         }
+    if (best && amount && nmoney == 1 && st_num_kind(d, best) != 2)
+        return money;                             /* "factura 1234 de 500 de lei" */
     if (best)
         return best;
     if (cand == 1 || (cand && same))
@@ -16798,6 +16846,9 @@ static char *st_find_name_(StCtx *c, StDoc *d, StKey *key, int asked, int amends
                   (i > 1 && d->nm[i - 2].reg);
             city = in_list(NAME_CITY_WORD, f);
         }
+        for (k = 0; (reg || city) && k < m->h.n && !e; k++)
+            if (m->h.e[k].type & key->names & (reg ? NAME_REGION : NAME_CITY))
+                e = &m->h.e[k];                   /* "judetul Iasi": the county */
         for (k = 0; k < m->h.n && !e; k++)
             if (m->h.e[k].type & key->names)
                 e = &m->h.e[k];
@@ -18541,7 +18592,7 @@ char *phrase_structurize_known(const char *json, const char *text, const char *l
     char *fixed = NULL, *out = NULL;
     const char **ctx = NULL;
     StNums nums;
-    int nums_ok = 0, any_missing = 0;
+    int nums_ok = 0, nums_list = 0, any_missing = 0;
     int asked, amends;
     size_t kk, nmiss = 0, nstr = 0, nnum = 0, npers = 0, ndt = 0, only = 0;
     int now_ok = 0;
@@ -18759,11 +18810,13 @@ char *phrase_structurize_known(const char *json, const char *text, const char *l
                 key->rsel = (unsigned char *)calloc(key->nopt + 1, 1);
             for (i = 0; i < key->nopt && key->rsel; i++) {
                 StHit h = st_find_opt(d, &key->opt[i]);
+                int no = h.ok && st_negated(d, h.start, h.len) && !st_out_of_order(d, &h) &&
+                         !st_opt_neg(d, &key->opt[i]);
 
-                if (h.ok && key->had && st_negated(d, h.start, h.len)) {
+                if (h.ok && key->had && no) {
                     key->rsel[i] = 0;             /* no longer wanted */
                     key->found = memchr(key->rsel, 1, key->nopt) != NULL;
-                } else if (h.ok && !st_negated(d, h.start, h.len)) {
+                } else if (h.ok && !no) {
                     key->rsel[i] = 1;
                     key->found = 1;
                     key->rtype = 3;
@@ -18797,18 +18850,29 @@ char *phrase_structurize_known(const char *json, const char *text, const char *l
     /* pass 2: values read from the words around the key (numbers, names). Known
      * keys go first here: they only take what the text gives them by name
      * ("suma este 600"), which must not go to the age that is still open. */
-    for (kk = 0; kk < 2 * nk; kk++) {
+    for (kk = 0; kk < 3 * nk; kk++) {
         StKey *key = &keys[k = kk % nk];
+        /* an amount of money is one number, never all of them joined ("5000 de lei
+         * pe 5 ani"); it is taken before the rest is */
+        int amount = key->type == ST_NUMBER && (flags & PHRASE_STRUCT_NUM_CONCAT) &&
+                     !(flags & PHRASE_STRUCT_NUM_ARRAY) && st_key_money(key);
 
-        if (key->had != (kk < nk))
+        if (key->had != (kk < nk) || (!key->had && amount != (kk < 2 * nk)))
             continue;
 
         if (key->type == ST_NUMBER) {
             StHit cue;
             const StNum *nm;
             int old;
-            int listmode = (flags & (PHRASE_STRUCT_NUM_CONCAT | PHRASE_STRUCT_NUM_ARRAY)) != 0;
+            int listmode = (flags & (PHRASE_STRUCT_NUM_CONCAT | PHRASE_STRUCT_NUM_ARRAY)) != 0 &&
+                           !amount;
 
+            if (nums_ok && nums_list != listmode) {
+                free(nums.a);
+                memset(&nums, 0, sizeof nums);
+                nums_ok = 0;
+            }
+            nums_list = listmode;
             if (!nums_ok) {
                 if (st_find_numbers(c.raw, &nums, listmode))
                     goto done;
@@ -18821,12 +18885,23 @@ char *phrase_structurize_known(const char *json, const char *text, const char *l
                 size_t q;
 
                 memset(&cat, 0, sizeof cat);
+                for (q = 0; q < nums.n; q++)      /* before "doi" claims the next "doi" */
+                    nums.a[q].mul = st_tok_claimed(&c, c.raw, nums.a[q].t0) ? -1.0 : 1.0;
                 for (q = 0; q < nums.n; q++) {
+                    const StTok *t0 = &c.raw->t[nums.a[q].t0], *t1 = &c.raw->t[nums.a[q].t1];
                     char b[48], *z;
 
-                    if (st_tok_claimed(&c, c.raw, nums.a[q].t0))
+                    if (nums.a[q].mul < 0)
                         continue;
-                    if (nums.a[q].v == floor(nums.a[q].v) && fabs(nums.a[q].v) < 1e15)
+                    if (!nums.a[q].text && text[t0->off] == '0' && nums.a[q].v >= 1 &&
+                        nums.a[q].v == floor(nums.a[q].v)) {        /* "0722 123 456" */
+                        size_t x = t0->off, o = 0;
+
+                        for (; x < t1->off + t1->len && o + 1 < sizeof b; x++)
+                            if (st_is_ad(text[x]))
+                                b[o++] = text[x];
+                        b[o] = 0;
+                    } else if (nums.a[q].v == floor(nums.a[q].v) && fabs(nums.a[q].v) < 1e15)
                         snprintf(b, sizeof b, "%.0f", nums.a[q].v);
                     else
                         snprintf(b, sizeof b, "%.10g", nums.a[q].v);
@@ -18869,7 +18944,7 @@ char *phrase_structurize_known(const char *json, const char *text, const char *l
                 free(key->rstr);
                 key->rstr = NULL;
                 key->found = 1;
-                if (nm->text && !(flags & PHRASE_STRUCT_NUM_TRANSLATE)) {
+                if (nm->text && !(flags & (PHRASE_STRUCT_NUM_TRANSLATE | PHRASE_STRUCT_NUM_CONCAT))) {
                     size_t a2 = c.raw->t[nm->t0].off,
                            b2 = c.raw->t[nm->t1].off + c.raw->t[nm->t1].len;
 

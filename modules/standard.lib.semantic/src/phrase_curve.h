@@ -1206,6 +1206,8 @@ char *phrase_structurize(const char *json, const char *text, const char *lang);
  *       it has more than 15 digits or starts with 0). A comma separates
  *       numbers here ("1,2" is 1 and 2); it is a thousands separator only
  *       before exactly three digits ("1,500"). Implies NUM_TRANSLATE.
+ *       A key that asks for money ("suma", "venit", "price") is never joined:
+ *       it gets the one number that fits ("5000 de lei pe 5 ani" -> 5000).
  *   PHRASE_STRUCT_NUM_ARRAY      the same numbers as an array of strings:
  *       ["1", "2", "5", "10", "25", "40"]. Wins over NUM_CONCAT. Implies
  *       NUM_TRANSLATE.
